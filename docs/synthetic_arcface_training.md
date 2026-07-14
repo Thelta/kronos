@@ -8,17 +8,31 @@
 
 1. Generate synthetic card classification data in `shittim` with a large enough `variants-per-identity`.
 2. Train `mobilenetv4-small` with ArcFace identity loss plus `star_value` and `assist` heads.
-The trainer consumes the raw `manifest.jsonl` directly and internally derives:
+The trainer consumes the configured WebDataset shards and internally derives:
 
 - `gallery` from the cleanest samples in the `train` split
 - `train_query` from the remaining `train` split
 - `val_query` from `val`
 - `test_query` from `test`
 
+Configure the WebDataset shards emitted by current `shittim` generators. Clear
+`manifest_path` and provide all shard paths or a glob:
+
+```json
+{
+  "data": {
+    "manifest_path": "",
+    "webdataset_shards": ["D:/datasets/cards/classification-*.tar"]
+  }
+}
+```
+
+`webdataset_shards` is a list of strings. CLI overrides do not parse list syntax,
+so set shard patterns in the config file.
+
 ```powershell
 uv run --package kronos-train kronos-train train `
   --config packages/kronos-train/configs/arcface_v1.sample.json `
-  --override data.manifest_path=D:/projects/shittim/outputs/cards/manifest.jsonl `
   --override trainer.output_dir=training_runs/kronos_arcface
 ```
 

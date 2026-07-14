@@ -23,12 +23,20 @@ Required dataset inputs:
 - `reviewed_real_dir`
 - `review_status_file`
 
+As an alternative, set `dataset.source_type` to `webdataset` and configure
+`dataset.webdataset_shards` with the detection shards produced by `shittim`. In
+this mode the directory inputs are ignored and every desired source, including
+future reviewed-real data, must already be present in the configured shards.
+
 ## Prepare Dataset
 
 ```powershell
 uv run --package kronos-train kronos-train prepare-yolo `
   --config packages/kronos-train/configs/yolo26_v1.sample.json
 ```
+
+For WebDataset inputs this command validates image, JSON, and YOLO label members
+and writes metadata only; it does not extract the archives.
 
 ## Train YOLO26
 
