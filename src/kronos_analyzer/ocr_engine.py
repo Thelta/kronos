@@ -4,8 +4,17 @@ from dataclasses import dataclass, field, replace
 import gc
 import logging
 from pathlib import Path
+import time
 from typing import Any, Callable, Literal, Protocol
 
+from .ort_runtime import (
+    OrtRuntimeConfig,
+    OrtSessionBinding,
+    TensorRTShapeProfile,
+    bind_ort_session,
+    get_available_providers,
+    preload_onnxruntime_gpu_dlls,
+)
 from .schemas import OCRDump, OCRLine
 
 RecognitionProfile = Literal["default", "digits"]
@@ -19,6 +28,11 @@ class OCRBackendConfig:
     log_level: str = "INFO"
     use_gpu: bool = True
     cuda_device_id: int = 0
+    use_tensorrt: bool = True
+    tensorrt_cache_dir: Path = Path(".cache/kronos/ort-tensorrt")
+    tensorrt_engine_cache_enable: bool = True
+    tensorrt_timing_cache_enable: bool = True
+    tensorrt_fp16_enable: bool = False
     det_lang: str = "ch"
     cls_lang: str = "ch"
     rec_lang: str = "ch"
@@ -28,6 +42,14 @@ class OCRBackendConfig:
     det_model_type: str = "mobile"
     cls_model_type: str = "mobile"
     rec_model_type: str = "mobile"
+    cls_batch_num: int = 64
+    rec_batch_num: int = 64
+
+    def __post_init__(self) -> None:
+        if self.cls_batch_num <= 0:
+            raise ValueError("OCR classification batch size must be positive")
+        if self.rec_batch_num <= 0:
+            raise ValueError("OCR recognition batch size must be positive")
 
     def with_model_types(
         self,
@@ -181,9 +203,11 @@ def build_rapidocr_params(config: OCRBackendConfig) -> dict[str, object]:
         "Cls.lang_type": _map_enum(config.cls_lang, LangCls, "cls_lang"),
         "Cls.ocr_version": _map_enum(config.cls_ocr_version, OCRVersion, "cls_ocr_version"),
         "Cls.model_type": _map_enum(config.cls_model_type, ModelType, "cls_model_type"),
+        "Cls.cls_batch_num": config.cls_batch_num,
         "Rec.lang_type": _map_enum(config.rec_lang, LangRec, "rec_lang"),
         "Rec.ocr_version": _map_enum(config.rec_ocr_version, OCRVersion, "rec_ocr_version"),
         "Rec.model_type": _map_enum(config.rec_model_type, ModelType, "rec_model_type"),
+        "Rec.rec_batch_num": config.rec_batch_num,
     }
 
 
@@ -192,7 +216,13 @@ class RapidOCREngine:
         from rapidocr import RapidOCR
 
         self.config = config
+        self._shape_log_context: str | None = None
         self._engine = RapidOCR(params=build_rapidocr_params(config))
+        self._ort_bindings = _bind_rapidocr_ort_sessions(self._engine, config)
+        _install_ocr_shape_logging(
+            self._engine,
+            context_provider=lambda: self._shape_log_context,
+        )
         self._log_execution_providers()
 
     def run(
@@ -203,7 +233,31 @@ class RapidOCREngine:
         model_preset: OCRModelPreset | None = None,
     ) -> OCRRun:
         _validate_fixed_engine_model_preset(self.config, model_preset)
-        result = self._engine(image_array)
+        started = time.perf_counter()
+        previous_context = getattr(self, "_shape_log_context", None)
+        self._shape_log_context = image_name
+        try:
+            result = self._engine(image_array)
+        finally:
+            self._shape_log_context = previous_context
+        wall_ms = (time.perf_counter() - started) * 1000.0
+        component_times = list(getattr(result, "elapse_list", []) or [])
+        component_times.extend([None] * (3 - len(component_times)))
+        det_ms, cls_ms, rec_ms = [
+            float(value) * 1000.0 if value is not None else 0.0
+            for value in component_times[:3]
+        ]
+        logger.info(
+            "OCR frame timing image=%s lines=%d det_ms=%.3f cls_ms=%.3f "
+            "rec_ms=%.3f backend_total_ms=%.3f wall_ms=%.3f",
+            image_name,
+            len(_coerce_sequence(getattr(result, "txts", None))),
+            det_ms,
+            cls_ms,
+            rec_ms,
+            det_ms + cls_ms + rec_ms,
+            wall_ms,
+        )
         dump = _build_dump(image_name, result)
         return OCRRun(
             dump=dump,
@@ -231,17 +285,41 @@ class RapidOCREngine:
         _validate_fixed_engine_model_preset(self.config, model_preset)
         if not crops:
             return []
-        if profile == "default":
-            return self._recognize_default_crops(crops)
-        if profile == "digits":
-            return [self._recognize_digits_crop(crop) for crop in crops]
-        raise ValueError(f"Unsupported recognition profile: {profile}")
+        started = time.perf_counter()
+        previous_context = getattr(self, "_shape_log_context", None)
+        self._shape_log_context = f"crop:{profile}"
+        try:
+            if profile == "default":
+                lines = self._recognize_default_crops(crops)
+            elif profile == "digits":
+                lines = [self._recognize_digits_crop(crop) for crop in crops]
+            else:
+                raise ValueError(f"Unsupported recognition profile: {profile}")
+        finally:
+            self._shape_log_context = previous_context
+        logger.info(
+            "OCR crop timing profile=%s crops=%d total_ms=%.3f",
+            profile,
+            len(crops),
+            (time.perf_counter() - started) * 1000.0,
+        )
+        return lines
 
     def _recognize_default_crops(self, crops: list[Any]) -> list[OCRLine]:
         crop_images = [_ensure_three_channel(crop) for crop in crops]
+        cls_started = time.perf_counter()
         if self._engine.use_cls:
             crop_images, _ = self._engine.cls_and_rotate(crop_images)
+        cls_ms = (time.perf_counter() - cls_started) * 1000.0
+        rec_started = time.perf_counter()
         rec_res = self._engine.recognize_txt(crop_images)
+        rec_ms = (time.perf_counter() - rec_started) * 1000.0
+        logger.info(
+            "OCR crop component timing crops=%d cls_ms=%.3f rec_ms=%.3f",
+            len(crop_images),
+            cls_ms,
+            rec_ms,
+        )
 
         txts = _coerce_sequence(getattr(rec_res, "txts", None))
         scores = _coerce_sequence(getattr(rec_res, "scores", None))
@@ -268,9 +346,9 @@ class RapidOCREngine:
 
     def _log_execution_providers(self) -> None:
         component_sessions = {
-            "det": getattr(getattr(self._engine, "text_det", None), "session", None),
-            "cls": getattr(getattr(self._engine, "text_cls", None), "session", None),
-            "rec": getattr(getattr(self._engine, "text_rec", None), "session", None),
+            "det": _unwrap_rapidocr_session(getattr(self._engine, "text_det", None)),
+            "cls": _unwrap_rapidocr_session(getattr(self._engine, "text_cls", None)),
+            "rec": _unwrap_rapidocr_session(getattr(self._engine, "text_rec", None)),
         }
         available_providers = _get_onnxruntime_available_providers()
         active_providers = {
@@ -278,10 +356,15 @@ class RapidOCREngine:
             for name, session in component_sessions.items()
             if session is not None and hasattr(session, "get_providers")
         }
+        requested_provider = _ort_runtime_config_from_ocr(self.config).preferred_provider
         logger.info(
-            "RapidOCR initialized: use_gpu=%s, cuda_device_id=%d, available_ort_providers=%s, active_component_providers=%s",
+            "RapidOCR initialized: requested_provider=%s use_gpu=%s cuda_device_id=%d "
+            "tensorrt_cache_dir=%s "
+            "available_ort_providers=%s active_component_providers=%s",
+            requested_provider,
             self.config.use_gpu,
             self.config.cuda_device_id,
+            self.config.tensorrt_cache_dir,
             available_providers,
             active_providers,
         )
@@ -338,29 +421,156 @@ def _resolve_cuda_enabled(config: OCRBackendConfig) -> bool:
 
 
 def _get_onnxruntime_available_providers() -> list[str]:
-    try:
-        import onnxruntime as ort
-    except ImportError:
-        return []
-    return list(ort.get_available_providers())
+    return get_available_providers()
 
 
 def _preload_onnxruntime_gpu_dlls() -> None:
-    try:
-        import onnxruntime as ort
-    except ImportError:
-        return
+    preload_onnxruntime_gpu_dlls()
 
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is None:
-        logger.info("onnxruntime.preload_dlls is unavailable; skipping packaged GPU DLL preload")
-        return
 
+def _ort_runtime_config_from_ocr(config: OCRBackendConfig) -> OrtRuntimeConfig:
+    if not config.use_gpu:
+        preferred_provider: Literal["tensorrt", "cuda", "cpu"] = "cpu"
+    elif config.use_tensorrt:
+        preferred_provider = "tensorrt"
+    else:
+        preferred_provider = "cuda"
+    return OrtRuntimeConfig(
+        preferred_provider=preferred_provider,
+        cuda_device_id=config.cuda_device_id,
+        cache_root=config.tensorrt_cache_dir,
+        fp16=config.tensorrt_fp16_enable,
+        engine_cache_enable=config.tensorrt_engine_cache_enable,
+        timing_cache_enable=config.tensorrt_timing_cache_enable,
+    )
+
+
+def _unwrap_rapidocr_session(component: Any) -> Any | None:
+    wrapper = getattr(component, "session", None)
+    return getattr(wrapper, "session", None)
+
+
+class _ShapeLoggingOrtSession:
+    def __init__(
+        self,
+        session: Any,
+        component_name: str,
+        context_provider: Callable[[], str | None],
+    ) -> None:
+        self._session = session
+        self._component_name = component_name
+        self._context_provider = context_provider
+
+    def run(self, output_names: Any, input_feed: Any, *args: Any, **kwargs: Any) -> Any:
+        shapes = {
+            str(name): list(getattr(value, "shape", ()))
+            for name, value in input_feed.items()
+        }
+        logger.info(
+            "OCR ORT input shape context=%s component=%s inputs=%s",
+            self._context_provider() or "unknown",
+            self._component_name,
+            shapes,
+        )
+        return self._session.run(output_names, input_feed, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _install_ocr_shape_logging(
+    rapidocr_engine: Any,
+    *,
+    context_provider: Callable[[], str | None],
+) -> None:
+    for component_name, component in (
+        ("det", getattr(rapidocr_engine, "text_det", None)),
+        ("cls", getattr(rapidocr_engine, "text_cls", None)),
+        ("rec", getattr(rapidocr_engine, "text_rec", None)),
+    ):
+        wrapper = getattr(component, "session", None)
+        session = getattr(wrapper, "session", None)
+        if session is None or isinstance(session, _ShapeLoggingOrtSession):
+            continue
+        wrapper.session = _ShapeLoggingOrtSession(
+            session,
+            component_name,
+            context_provider,
+        )
+
+
+def _bind_rapidocr_ort_sessions(
+    rapidocr_engine: Any,
+    config: OCRBackendConfig,
+) -> dict[str, OrtSessionBinding]:
+    runtime_config = _ort_runtime_config_from_ocr(config)
+    bindings: dict[str, OrtSessionBinding] = {}
+    for component_name, component in (
+        ("det", getattr(rapidocr_engine, "text_det", None)),
+        ("cls", getattr(rapidocr_engine, "text_cls", None)),
+        ("rec", getattr(rapidocr_engine, "text_rec", None)),
+    ):
+        session = _unwrap_rapidocr_session(component)
+        model_path = getattr(session, "_model_path", None)
+        if session is None or model_path is None:
+            raise RuntimeError(
+                f"RapidOCR {component_name} does not expose an ONNX Runtime session and model path"
+            )
+        profile = (
+            _rapidocr_tensorrt_profile(component_name, session)
+            if runtime_config.preferred_provider == "tensorrt"
+            else None
+        )
+        bindings[component_name] = bind_ort_session(
+            session,
+            Path(model_path),
+            runtime_config,
+            profile,
+        )
+
+    logger.info(
+        "Bound RapidOCR components through global ORT runtime: %s",
+        {name: binding.active_providers for name, binding in bindings.items()},
+    )
+    return bindings
+
+
+def _rapidocr_tensorrt_profile(
+    component_name: str,
+    session: Any,
+) -> TensorRTShapeProfile:
+    inputs = list(session.get_inputs())
+    if len(inputs) != 1 or not getattr(inputs[0], "name", None):
+        raise RuntimeError(
+            f"RapidOCR {component_name} must expose exactly one named ONNX input"
+        )
+    input_name = str(inputs[0].name)
+    shapes = {
+        "det": (
+            (1, 3, 32, 32),
+            (1, 3, 736, 736),
+            (1, 3, 2048, 2048),
+        ),
+        "cls": (
+            (1, 3, 48, 192),
+            (6, 3, 48, 192),
+            (64, 3, 48, 192),
+        ),
+        "rec": (
+            (1, 3, 48, 32),
+            (6, 3, 48, 320),
+            (64, 3, 48, 2048),
+        ),
+    }
     try:
-        preload(cuda=True, cudnn=True, msvc=True, directory="")
-        logger.info("Preloaded ONNX Runtime GPU DLLs from packaged dependencies")
-    except Exception as exc:
-        logger.warning("Failed to preload ONNX Runtime GPU DLLs: %s", exc)
+        minimum, optimum, maximum = shapes[component_name]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported RapidOCR component: {component_name}") from exc
+    return TensorRTShapeProfile(
+        min_shapes={input_name: minimum},
+        opt_shapes={input_name: optimum},
+        max_shapes={input_name: maximum},
+    )
 
 
 def _build_dump(image_name: str, result: Any) -> OCRDump:

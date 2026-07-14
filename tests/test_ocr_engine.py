@@ -23,12 +23,16 @@ from kronos_analyzer.ocr_engine import (  # noqa: E402
     OCRBackendConfig,
     OCRRun,
     RapidOCREngine,
+    _bind_rapidocr_ort_sessions,
+    _ort_runtime_config_from_ocr,
     _preload_onnxruntime_gpu_dlls,
     _resolve_cuda_enabled,
+    _ShapeLoggingOrtSession,
     build_rapidocr_params,
     create_ocr_engine,
     resolve_ocr_backend_config,
 )
+from kronos_analyzer.ort_runtime import OrtSessionBinding  # noqa: E402
 from kronos_analyzer.schemas import OCRDump, OCRLine  # noqa: E402
 
 
@@ -54,13 +58,35 @@ class FakeEngine:
 
 
 class OCREngineTests(unittest.TestCase):
+    def test_shape_logging_session_reports_component_context_and_inputs(self) -> None:
+        calls = []
+        session = SimpleNamespace(
+            run=lambda output_names, input_feed, *args, **kwargs: calls.append(
+                (output_names, input_feed)
+            )
+            or ["result"]
+        )
+        proxy = _ShapeLoggingOrtSession(session, "rec", lambda: "frame_001.png")
+
+        with self.assertLogs("kronos_analyzer.ocr_engine", level="INFO") as captured:
+            result = proxy.run(None, {"x": np.zeros((22, 3, 48, 515), dtype=np.float32)})
+
+        self.assertEqual(result, ["result"])
+        self.assertEqual(len(calls), 1)
+        joined = "\n".join(captured.output)
+        self.assertIn("context=frame_001.png", joined)
+        self.assertIn("component=rec", joined)
+        self.assertIn("[22, 3, 48, 515]", joined)
+
     def test_build_rapidocr_params_defaults_use_configured_weights(self) -> None:
         with patch("kronos_analyzer.ocr_engine._get_onnxruntime_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
             params = build_rapidocr_params(OCRBackendConfig())
 
-        self.assertEqual(params["Det.model_type"].value, "server")
+        self.assertEqual(params["Det.model_type"].value, "mobile")
         self.assertEqual(params["Cls.model_type"].value, "mobile")
         self.assertEqual(params["Rec.model_type"].value, "mobile")
+        self.assertEqual(params["Cls.cls_batch_num"], 64)
+        self.assertEqual(params["Rec.rec_batch_num"], 64)
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 0)
 
@@ -156,6 +182,8 @@ class OCREngineTests(unittest.TestCase):
                     det_model_type="mobile",
                     cls_model_type="server",
                     rec_model_type="mobile",
+                    cls_batch_num=32,
+                    rec_batch_num=48,
                 )
             )
 
@@ -165,8 +193,16 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(params["Det.model_type"].value, "mobile")
         self.assertEqual(params["Cls.model_type"].value, "server")
         self.assertEqual(params["Rec.model_type"].value, "mobile")
+        self.assertEqual(params["Cls.cls_batch_num"], 32)
+        self.assertEqual(params["Rec.rec_batch_num"], 48)
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 2)
+
+    def test_ocr_batch_sizes_must_be_positive(self) -> None:
+        with self.assertRaisesRegex(ValueError, "classification batch size"):
+            OCRBackendConfig(cls_batch_num=0)
+        with self.assertRaisesRegex(ValueError, "recognition batch size"):
+            OCRBackendConfig(rec_batch_num=-1)
 
     def test_gpu_request_falls_back_to_cpu_when_cuda_provider_is_unavailable(self) -> None:
         with (
@@ -191,6 +227,108 @@ class OCREngineTests(unittest.TestCase):
             recorded,
             [{"cuda": True, "cudnn": True, "msvc": True, "directory": ""}],
         )
+
+    def test_ocr_config_translates_to_global_ort_runtime_config(self) -> None:
+        runtime = _ort_runtime_config_from_ocr(
+            OCRBackendConfig(
+                cuda_device_id=2,
+                tensorrt_cache_dir=Path("custom-cache"),
+                tensorrt_fp16_enable=True,
+                tensorrt_engine_cache_enable=False,
+            )
+        )
+
+        self.assertEqual(runtime.preferred_provider, "tensorrt")
+        self.assertEqual(runtime.cuda_device_id, 2)
+        self.assertEqual(runtime.cache_root, Path("custom-cache"))
+        self.assertTrue(runtime.fp16)
+        self.assertFalse(runtime.engine_cache_enable)
+
+    def test_ocr_config_selects_cuda_or_cpu_when_tensorrt_is_disabled(self) -> None:
+        cuda = _ort_runtime_config_from_ocr(OCRBackendConfig(use_tensorrt=False))
+        cpu = _ort_runtime_config_from_ocr(OCRBackendConfig(use_gpu=False))
+        tensorrt = _ort_runtime_config_from_ocr(OCRBackendConfig(use_tensorrt=True))
+
+        self.assertEqual(cuda.preferred_provider, "cuda")
+        self.assertEqual(cpu.preferred_provider, "cpu")
+        self.assertEqual(tensorrt.preferred_provider, "tensorrt")
+
+    def test_rapidocr_sessions_use_global_ort_binding(self) -> None:
+        input_names = ["det_input", "cls_input", "rec_input"]
+        sessions = [
+            SimpleNamespace(
+                _model_path=f"component_{index}.onnx",
+                get_inputs=lambda name=name: [SimpleNamespace(name=name)],
+            )
+            for index, name in enumerate(input_names)
+        ]
+        rapidocr_engine = SimpleNamespace(
+            text_det=SimpleNamespace(session=SimpleNamespace(session=sessions[0])),
+            text_cls=SimpleNamespace(session=SimpleNamespace(session=sessions[1])),
+            text_rec=SimpleNamespace(session=SimpleNamespace(session=sessions[2])),
+        )
+        calls = []
+
+        def fake_bind(session, model_path, config, profile):
+            calls.append((session, model_path, config, profile))
+            return OrtSessionBinding(
+                session=session,
+                model_path=model_path,
+                model_sha256="hash",
+                active_providers=("TensorrtExecutionProvider",),
+                engine_cache_path=Path("cache/engine"),
+                timing_cache_path=Path("cache/timing"),
+            )
+
+        with patch("kronos_analyzer.ocr_engine.bind_ort_session", side_effect=fake_bind):
+            bindings = _bind_rapidocr_ort_sessions(
+                rapidocr_engine,
+                OCRBackendConfig(use_tensorrt=True),
+            )
+
+        self.assertEqual(list(bindings), ["det", "cls", "rec"])
+        self.assertEqual([call[0] for call in calls], sessions)
+        self.assertEqual(
+            [call[1] for call in calls],
+            [Path("component_0.onnx"), Path("component_1.onnx"), Path("component_2.onnx")],
+        )
+        self.assertTrue(all(call[2].preferred_provider == "tensorrt" for call in calls))
+        expected_shapes = [
+            ((1, 3, 32, 32), (1, 3, 736, 736), (1, 3, 2048, 2048)),
+            ((1, 3, 48, 192), (6, 3, 48, 192), (64, 3, 48, 192)),
+            ((1, 3, 48, 32), (6, 3, 48, 320), (64, 3, 48, 2048)),
+        ]
+        for call, input_name, expected in zip(calls, input_names, expected_shapes, strict=True):
+            profile = call[3]
+            self.assertEqual(profile.min_shapes[input_name], expected[0])
+            self.assertEqual(profile.opt_shapes[input_name], expected[1])
+            self.assertEqual(profile.max_shapes[input_name], expected[2])
+
+    def test_rapidocr_log_reports_requested_and_active_providers(self) -> None:
+        session = SimpleNamespace(
+            get_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        )
+        component = SimpleNamespace(session=SimpleNamespace(session=session))
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._engine = SimpleNamespace(
+            text_det=component,
+            text_cls=component,
+            text_rec=component,
+        )
+
+        with (
+            patch(
+                "kronos_analyzer.ocr_engine._get_onnxruntime_available_providers",
+                return_value=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            ),
+            self.assertLogs("kronos_analyzer.ocr_engine", level="INFO") as captured,
+        ):
+            engine._log_execution_providers()
+
+        joined = "\n".join(captured.output)
+        self.assertIn("requested_provider=tensorrt", joined)
+        self.assertIn("CUDAExecutionProvider", joined)
 
     def test_recognize_crops_routes_profiles(self) -> None:
         engine = RapidOCREngine.__new__(RapidOCREngine)

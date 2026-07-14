@@ -1,0 +1,377 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from kronos_analyzer import ort_runtime  # noqa: E402
+from kronos_analyzer.ort_runtime import (  # noqa: E402
+    OrtRuntimeConfig,
+    TensorRTShapeProfile,
+    bind_ort_session,
+    create_ort_session,
+)
+
+
+class FakeSession:
+    def __init__(self, providers=None):
+        self.providers = providers or ["CPUExecutionProvider"]
+        self.runs = []
+
+    def set_providers(self, providers):
+        self.providers = providers
+
+    def get_providers(self):
+        return [item[0] if isinstance(item, tuple) else item for item in self.providers]
+
+    def run(self, output_names, feeds):
+        self.runs.append((output_names, feeds))
+        return ["output"]
+
+
+class OrtRuntimeTests(unittest.TestCase):
+    def test_defaults_use_tensorrt_fp32_and_persistent_caches(self) -> None:
+        config = OrtRuntimeConfig()
+
+        self.assertEqual(config.preferred_provider, "tensorrt")
+        self.assertFalse(config.fp16)
+        self.assertTrue(config.engine_cache_enable)
+        self.assertTrue(config.timing_cache_enable)
+
+    def test_shape_profile_validates_and_serializes(self) -> None:
+        profile = TensorRTShapeProfile(
+            min_shapes={"images": (1, 3, 320, 320)},
+            opt_shapes={"images": (2, 3, 640, 640)},
+            max_shapes={"images": (4, 3, 1280, 1280)},
+        )
+
+        self.assertEqual(
+            profile.provider_options(),
+            {
+                "trt_profile_min_shapes": "images:1x3x320x320",
+                "trt_profile_opt_shapes": "images:2x3x640x640",
+                "trt_profile_max_shapes": "images:4x3x1280x1280",
+            },
+        )
+
+    def test_shape_profile_rejects_mismatched_or_non_monotonic_shapes(self) -> None:
+        with self.assertRaisesRegex(ValueError, "same non-empty input names"):
+            TensorRTShapeProfile(
+                min_shapes={"images": (1, 3)},
+                opt_shapes={"other": (1, 3)},
+                max_shapes={"images": (2, 3)},
+            )
+
+        with self.assertRaisesRegex(ValueError, "min <= opt <= max"):
+            TensorRTShapeProfile(
+                min_shapes={"images": (2, 3)},
+                opt_shapes={"images": (1, 3)},
+                max_shapes={"images": (4, 3)},
+            )
+
+    def test_cache_namespace_uses_model_content_and_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            first_model = root / "first.onnx"
+            same_model = root / "renamed.onnx"
+            changed_model = root / "changed.onnx"
+            first_model.write_bytes(b"same graph")
+            same_model.write_bytes(b"same graph")
+            changed_model.write_bytes(b"changed graph")
+            config = OrtRuntimeConfig(cache_root=root / "cache")
+            profile_a = TensorRTShapeProfile(
+                {"images": (1, 3, 32, 32)},
+                {"images": (1, 3, 64, 64)},
+                {"images": (4, 3, 128, 128)},
+            )
+            profile_b = TensorRTShapeProfile(
+                {"images": (1, 3, 32, 32)},
+                {"images": (2, 3, 64, 64)},
+                {"images": (8, 3, 128, 128)},
+            )
+
+            first = ort_runtime._resolve_tensorrt_cache_paths(first_model, config, profile_a)
+            repeated = ort_runtime._resolve_tensorrt_cache_paths(first_model, config, profile_a)
+            renamed = ort_runtime._resolve_tensorrt_cache_paths(same_model, config, profile_a)
+            changed = ort_runtime._resolve_tensorrt_cache_paths(changed_model, config, profile_a)
+            changed_profile = ort_runtime._resolve_tensorrt_cache_paths(
+                first_model, config, profile_b
+            )
+            fp16 = ort_runtime._resolve_tensorrt_cache_paths(
+                first_model,
+                OrtRuntimeConfig(cache_root=root / "cache", fp16=True),
+                profile_a,
+            )
+
+        self.assertEqual(first, repeated)
+        self.assertEqual(first.model_sha256, renamed.model_sha256)
+        self.assertEqual(first.engine, renamed.engine)
+        self.assertNotEqual(first.engine, changed.engine)
+        self.assertNotEqual(first.engine, changed_profile.engine)
+        self.assertNotEqual(first.engine, fp16.engine)
+        self.assertEqual(first.timing, changed.timing)
+        self.assertEqual(first.timing, changed_profile.timing)
+        self.assertNotEqual(first.timing, fp16.timing)
+
+    def test_disabled_caches_do_not_allocate_cache_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            config = OrtRuntimeConfig(
+                cache_root=root / "cache",
+                engine_cache_enable=False,
+                timing_cache_enable=False,
+            )
+
+            paths = ort_runtime._resolve_tensorrt_cache_paths(model_path, config, None)
+            options = ort_runtime._build_tensorrt_provider_options(config, paths, None)
+
+        self.assertIsNone(paths.engine)
+        self.assertIsNone(paths.timing)
+        self.assertNotIn("trt_engine_cache_path", options)
+        self.assertNotIn("trt_timing_cache_path", options)
+
+    def test_bind_session_sets_tensorrt_cuda_cpu_and_cache_options(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            session = FakeSession()
+            fake_ort = SimpleNamespace(
+                get_available_providers=lambda: [
+                    "TensorrtExecutionProvider",
+                    "CUDAExecutionProvider",
+                    "CPUExecutionProvider",
+                ]
+            )
+            with (
+                patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort),
+                patch.object(ort_runtime, "preload_onnxruntime_gpu_dlls"),
+                patch.object(ort_runtime, "_prepare_tensorrt_runtime"),
+            ):
+                binding = bind_ort_session(
+                    session,
+                    model_path,
+                    OrtRuntimeConfig(cache_root=root / "cache"),
+                )
+
+        self.assertEqual(
+            binding.active_providers,
+            (
+                "TensorrtExecutionProvider",
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ),
+        )
+        trt_options = session.providers[0][1]
+        self.assertEqual(trt_options["trt_fp16_enable"], "False")
+        self.assertEqual(trt_options["trt_engine_cache_enable"], "True")
+        self.assertEqual(Path(trt_options["trt_engine_cache_path"]), binding.engine_cache_path)
+        self.assertEqual(Path(trt_options["trt_timing_cache_path"]), binding.timing_cache_path)
+
+    def test_bind_session_falls_back_to_cuda_when_tensorrt_setup_fails(self) -> None:
+        class TensorRTFailingSession(FakeSession):
+            def set_providers(self, providers):
+                if providers and isinstance(providers[0], tuple) and providers[0][0].startswith("Tensor"):
+                    raise RuntimeError("TensorRT DLL failure")
+                super().set_providers(providers)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            session = TensorRTFailingSession()
+            fake_ort = SimpleNamespace(
+                get_available_providers=lambda: [
+                    "TensorrtExecutionProvider",
+                    "CUDAExecutionProvider",
+                    "CPUExecutionProvider",
+                ]
+            )
+            with (
+                patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort),
+                patch.object(ort_runtime, "preload_onnxruntime_gpu_dlls"),
+                patch.object(ort_runtime, "_prepare_tensorrt_runtime"),
+            ):
+                binding = bind_ort_session(
+                    session,
+                    model_path,
+                    OrtRuntimeConfig(cache_root=root / "cache"),
+                )
+
+        self.assertEqual(
+            binding.active_providers,
+            ("CUDAExecutionProvider", "CPUExecutionProvider"),
+        )
+        self.assertIsNone(binding.engine_cache_path)
+        self.assertIsNone(binding.timing_cache_path)
+
+    def test_create_session_uses_factory_without_global_registry(self) -> None:
+        created = []
+
+        def inference_session(model_path, sess_options, providers):
+            session = FakeSession(providers)
+            created.append((model_path, sess_options, session))
+            return session
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            fake_ort = SimpleNamespace(
+                InferenceSession=inference_session,
+                get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            )
+            config = OrtRuntimeConfig(preferred_provider="cuda", cache_root=root / "cache")
+            with (
+                patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort),
+                patch.object(ort_runtime, "preload_onnxruntime_gpu_dlls"),
+            ):
+                first = create_ort_session(model_path, config)
+                second = create_ort_session(model_path, config)
+
+        self.assertEqual(len(created), 2)
+        self.assertIsNot(first.session, second.session)
+        self.assertEqual(first.active_providers[0], "CUDAExecutionProvider")
+
+    def test_create_session_retries_with_cuda_when_tensorrt_initialization_fails(self) -> None:
+        attempts = []
+
+        def inference_session(model_path, sess_options, providers):
+            attempts.append(providers)
+            if isinstance(providers[0], tuple) and providers[0][0] == "TensorrtExecutionProvider":
+                raise RuntimeError("TensorRT initialization failed")
+            return FakeSession(providers)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            fake_ort = SimpleNamespace(
+                InferenceSession=inference_session,
+                get_available_providers=lambda: [
+                    "TensorrtExecutionProvider",
+                    "CUDAExecutionProvider",
+                    "CPUExecutionProvider",
+                ],
+            )
+            with (
+                patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort),
+                patch.object(ort_runtime, "preload_onnxruntime_gpu_dlls"),
+                patch.object(ort_runtime, "_prepare_tensorrt_runtime"),
+            ):
+                binding = create_ort_session(
+                    model_path,
+                    OrtRuntimeConfig(cache_root=root / "cache"),
+                )
+
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0][0][0], "TensorrtExecutionProvider")
+        self.assertEqual(attempts[1][0][0], "CUDAExecutionProvider")
+        self.assertEqual(
+            binding.active_providers,
+            ("CUDAExecutionProvider", "CPUExecutionProvider"),
+        )
+        self.assertIsNone(binding.engine_cache_path)
+
+    def test_warmup_runs_supplied_feeds_without_runtime_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model_path = Path(temp_dir) / "model.onnx"
+            model_path.write_bytes(b"model")
+            session = FakeSession(["CPUExecutionProvider"])
+            binding = ort_runtime.OrtSessionBinding(
+                session=session,
+                model_path=model_path,
+                model_sha256="abc",
+                active_providers=("CPUExecutionProvider",),
+                engine_cache_path=None,
+                timing_cache_path=None,
+            )
+
+            outputs = binding.warmup({"images": "input"}, output_names=["embedding"])
+
+        self.assertEqual(outputs, ["output"])
+        self.assertEqual(session.runs, [(["embedding"], {"images": "input"})])
+
+    def test_preload_uses_packaged_cuda_and_cudnn_dependencies(self) -> None:
+        recorded = []
+        fake_ort = SimpleNamespace(preload_dlls=lambda **kwargs: recorded.append(kwargs))
+
+        with patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort):
+            ort_runtime.preload_onnxruntime_gpu_dlls()
+
+        self.assertEqual(
+            recorded,
+            [{"cuda": True, "cudnn": True, "msvc": True, "directory": ""}],
+        )
+
+    def test_windows_runtime_adds_packaged_dll_directories_and_preloads_tensorrt(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            site_packages = Path(temp_dir)
+            tensorrt_libs = site_packages / "tensorrt_libs"
+            cudnn_bin = site_packages / "nvidia" / "cudnn" / "bin"
+            tensorrt_libs.mkdir()
+            cudnn_bin.mkdir(parents=True)
+            for dll_name in (
+                "nvinfer_10.dll",
+                "nvinfer_plugin_10.dll",
+                "nvonnxparser_10.dll",
+            ):
+                (tensorrt_libs / dll_name).touch()
+
+            fake_distribution = SimpleNamespace(
+                locate_file=lambda value: (
+                    tensorrt_libs if value == "tensorrt_libs" else site_packages
+                )
+            )
+            added_directories = []
+            loaded_dlls = []
+            fake_ctypes = SimpleNamespace(WinDLL=lambda path: loaded_dlls.append(path) or path)
+
+            with (
+                patch.object(ort_runtime.os, "name", "nt"),
+                patch.object(ort_runtime, "preload_onnxruntime_gpu_dlls"),
+                patch.object(
+                    ort_runtime.metadata,
+                    "distribution",
+                    return_value=fake_distribution,
+                ),
+                patch.object(
+                    ort_runtime.os,
+                    "add_dll_directory",
+                    side_effect=lambda path: added_directories.append(path) or path,
+                    create=True,
+                ),
+                patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORY_HANDLES", []),
+                patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORIES", set()),
+                patch.object(ort_runtime, "_WINDOWS_TENSORRT_DLL_HANDLES", []),
+                patch.dict(sys.modules, {"ctypes": fake_ctypes}),
+                patch.dict(os.environ, {"PATH": "existing"}),
+            ):
+                ort_runtime._prepare_tensorrt_runtime()
+
+            self.assertEqual(
+                added_directories,
+                [str(tensorrt_libs), str(cudnn_bin)],
+            )
+            self.assertEqual(
+                loaded_dlls,
+                [
+                    str(tensorrt_libs / "nvinfer_10.dll"),
+                    str(tensorrt_libs / "nvinfer_plugin_10.dll"),
+                    str(tensorrt_libs / "nvonnxparser_10.dll"),
+                ],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
