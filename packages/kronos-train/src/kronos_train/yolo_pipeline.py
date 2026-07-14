@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from kronos_shared.webdataset_io import MappedShardStore, build_index, image_component, json_component
 from .yolo_config import YoloTrainConfig
 
 
@@ -166,7 +167,127 @@ def write_manifest(output_dir: Path, train_samples: list[PreparedSample], val_sa
     return manifest_path
 
 
+def inspect_yolo_webdataset(patterns: list[str]) -> dict[str, Any]:
+    index = build_index(patterns)
+    store = MappedShardStore()
+    split_counts = {"train": 0, "val": 0}
+    try:
+        for sample in index.samples:
+            image_component(sample)
+            metadata = json_component(sample, store)
+            label = sample.components.get(".txt")
+            if label is None:
+                raise ValueError(f"WebDataset YOLO sample {sample.key!r} has no .txt label component")
+            split = str(metadata.get("split") or metadata.get("subset") or "").strip().lower()
+            if split not in split_counts:
+                raise ValueError(
+                    f"WebDataset YOLO sample {sample.key!r} has unsupported split {split!r}; expected train or val"
+                )
+            for line_number, raw_line in enumerate(store.read(label).decode("utf-8").splitlines(), start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) != 5:
+                    raise ValueError(
+                        f"WebDataset YOLO label {sample.key!r} line {line_number} must have 5 values"
+                    )
+                try:
+                    values = [float(value) for value in parts]
+                except ValueError as exc:
+                    raise ValueError(
+                        f"WebDataset YOLO label {sample.key!r} line {line_number} contains non-numeric data"
+                    ) from exc
+                if values[0] < 0 or not values[0].is_integer():
+                    raise ValueError(f"WebDataset YOLO label {sample.key!r} has an invalid class id")
+                if not all(0.0 <= value <= 1.0 for value in values[1:]):
+                    raise ValueError(f"WebDataset YOLO label {sample.key!r} has coordinates outside [0, 1]")
+            split_counts[split] += 1
+    finally:
+        store.close()
+    if not split_counts["train"] or not split_counts["val"]:
+        raise ValueError(
+            "WebDataset YOLO shards must contain at least one train sample and one val sample"
+        )
+    return {
+        "shard_paths": [str(path) for path in index.shard_paths],
+        "train_count": split_counts["train"],
+        "val_count": split_counts["val"],
+        "total_count": sum(split_counts.values()),
+    }
+
+
+def write_webdataset_data_yaml(output_dir: Path, shard_paths: list[str], class_names: list[str]) -> Path:
+    yaml_path = output_dir / "data.yaml"
+    names = ", ".join(f"'{name}'" for name in class_names)
+    quoted_paths = [f"  - '{Path(path).resolve().as_posix()}'" for path in shard_paths]
+    yaml_path.write_text(
+        "\n".join(
+            [
+                f"path: {output_dir.resolve().as_posix()}",
+                "train:",
+                *quoted_paths,
+                "val:",
+                *quoted_paths,
+                f"nc: {len(class_names)}",
+                f"names: [{names}]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return yaml_path
+
+
+def prepare_yolo_webdataset(config: YoloTrainConfig) -> dict[str, Any]:
+    output_dir = Path(config.dataset.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for materialized_dir in (output_dir / "images", output_dir / "labels"):
+        if materialized_dir.exists():
+            shutil.rmtree(materialized_dir)
+    inspected = inspect_yolo_webdataset(config.dataset.webdataset_shards)
+    yaml_path = write_webdataset_data_yaml(
+        output_dir, inspected["shard_paths"], config.dataset.class_names
+    )
+    manifest_path = output_dir / "dataset_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "source_type": "webdataset",
+                "class_names": config.dataset.class_names,
+                **inspected,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    summary = {
+        "dataset_dir": str(output_dir.resolve()),
+        "data_yaml": str(yaml_path.resolve()),
+        "manifest": str(manifest_path.resolve()),
+        "source_type": "webdataset",
+        **inspected,
+    }
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
 def prepare_yolo_dataset(config: YoloTrainConfig) -> dict[str, Any]:
+    if config.dataset.source_type == "webdataset":
+        return prepare_yolo_webdataset(config)
+    if config.dataset.source_type != "directories":
+        raise ValueError(
+            f"dataset.source_type must be 'directories' or 'webdataset', got {config.dataset.source_type!r}"
+        )
+    required = {
+        "synthetic_images_dir": config.dataset.synthetic_images_dir,
+        "synthetic_labels_dir": config.dataset.synthetic_labels_dir,
+        "reviewed_real_dir": config.dataset.reviewed_real_dir,
+        "review_status_file": config.dataset.review_status_file,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        raise ValueError(f"Directory YOLO source is missing required settings: {', '.join(missing)}")
     output_dir = Path(config.dataset.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -195,6 +316,10 @@ def prepare_yolo_dataset(config: YoloTrainConfig) -> dict[str, Any]:
 
 
 def train_yolo_from_config(config: YoloTrainConfig, prepare: bool = True) -> Any:
+    if config.dataset.source_type not in {"directories", "webdataset"}:
+        raise ValueError(
+            f"dataset.source_type must be 'directories' or 'webdataset', got {config.dataset.source_type!r}"
+        )
     if prepare:
         prepare_yolo_dataset(config)
 
@@ -205,7 +330,7 @@ def train_yolo_from_config(config: YoloTrainConfig, prepare: bool = True) -> Any
     from ultralytics import YOLO
 
     model = YOLO(config.trainer.weights)
-    results = model.train(
+    train_kwargs = dict(
         data=str(data_yaml),
         epochs=config.trainer.epochs,
         imgsz=config.trainer.imgsz,
@@ -218,5 +343,21 @@ def train_yolo_from_config(config: YoloTrainConfig, prepare: bool = True) -> Any
         plots=config.trainer.plots,
         exist_ok=config.trainer.exist_ok,
         verbose=config.trainer.verbose,
+        workers=config.trainer.workers,
     )
-    return results
+    if config.dataset.source_type == "webdataset":
+        from .yolo_webdataset import webdataset_detection_trainer_class
+
+        train_kwargs["trainer"] = webdataset_detection_trainer_class()
+        train_kwargs["cache"] = False
+    try:
+        return model.train(**train_kwargs)
+    finally:
+        if config.dataset.source_type == "webdataset":
+            trainer = getattr(model, "trainer", None)
+            for loader_name in ("train_loader", "test_loader"):
+                loader = getattr(trainer, loader_name, None)
+                dataset = getattr(loader, "dataset", None)
+                close = getattr(dataset, "close", None)
+                if callable(close):
+                    close()

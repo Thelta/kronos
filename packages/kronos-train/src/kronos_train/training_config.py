@@ -8,9 +8,12 @@ from typing import Any
 
 @dataclass
 class DataConfig:
-    manifest_path: str
+    manifest_path: str = ""
+    webdataset_shards: list[str] = field(default_factory=list)
+    canonical_gallery_webdataset_shards: list[str] = field(default_factory=list)
     image_size: int = 224
     batch_size: int = 32
+    inference_batch_size: int = 512
     num_workers: int = 0
     train_subset: str = "train"
     val_subset: str = "val"
@@ -30,7 +33,6 @@ class ModelConfig:
     model_name: str = "mobilenetv4_conv_small.e2400_r224_in1k"
     pretrained: bool = True
     embedding_dim: int = 256
-    star_roi: list[float] = field(default_factory=lambda: [0.0, 0.68, 0.38, 1.0])
     assist_roi: list[float] = field(default_factory=lambda: [0.68, 0.0, 1.0, 0.32])
     star_box_expand_x: float = 0.2
     star_box_expand_y: float = 0.35
@@ -38,13 +40,8 @@ class ModelConfig:
     star_box_jitter: float = 0.12
     roi_hidden_dim: int = 128
     roi_input_size: int = 192
-    star_lowres_prob: float = 0.65
-    star_lowres_min_size: int = 16
-    star_lowres_max_size: int = 28
-    star_sequence_bins: int = 10
-    star_locator_bins: int = 16
-    star_strip_min_width: float = 0.35
-    star_strip_max_width: float = 0.85
+    star_crop_size: int = 48
+    star_locator_input_size: int = 96
 
 
 @dataclass
@@ -67,6 +64,9 @@ class LossConfig:
     star_weight: float = 0.3
     star_color_weight: float = 0.2
     assist_weight: float = 0.2
+    # Supervises the star-box localizer against the annotated star_box so the
+    # head finds the badge itself instead of relying on a fixed crop.
+    star_box_weight: float = 0.5
 
 
 @dataclass
@@ -105,6 +105,15 @@ def parse_override_value(raw_value: str) -> Any:
         return False
     if lowered == "null":
         return None
+    if raw_value.startswith(("[", "{")):
+        try:
+            return json.loads(raw_value)
+        except json.JSONDecodeError:
+            if raw_value.startswith("[") and raw_value.endswith("]"):
+                items = raw_value[1:-1].strip()
+                if not items:
+                    return []
+                return [item.strip().strip("\"'") for item in items.split(",")]
     try:
         if "." in raw_value:
             return float(raw_value)
@@ -130,8 +139,13 @@ def load_config(config_path: Path, overrides: list[str]) -> TrainConfig:
 
 
 def config_from_dict(payload: dict[str, Any]) -> TrainConfig:
+    data_payload = dict(payload["data"])
+    # Older checkpoints recorded this manifest-only gallery source alongside the
+    # WebDataset fields. It is no longer consumed by the runtime, but retaining
+    # compatibility is required to export existing checkpoints to ONNX.
+    data_payload.pop("canonical_gallery_manifest_path", None)
     return TrainConfig(
-        data=DataConfig(**payload["data"]),
+        data=DataConfig(**data_payload),
         model=ModelConfig(**payload["model"]),
         arcface=ArcFaceConfig(**payload["arcface"]),
         optimizer=OptimizerConfig(**payload["optimizer"]),

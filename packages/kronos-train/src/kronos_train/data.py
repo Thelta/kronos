@@ -5,6 +5,9 @@ from pathlib import Path
 from typing import Any
 
 from kronos_shared import SyntheticClassificationRow, load_synthetic_rows
+from kronos_shared.synthetic import synthetic_row_from_dict
+
+from kronos_shared.webdataset_io import WebDatasetImageStore, load_classification_shards
 
 
 EMPTY_CHARACTER_ID = "empty"
@@ -15,6 +18,10 @@ def load_rows(manifest_path: Path) -> list[SyntheticClassificationRow]:
     if not rows:
         raise ValueError(f"Manifest is empty: {manifest_path}")
     return rows
+
+
+def load_webdataset_rows(patterns: list[str]) -> tuple[list[SyntheticClassificationRow], WebDatasetImageStore, Path]:
+    return load_classification_shards(patterns, row_factory=synthetic_row_from_dict)
 
 
 def resolve_image_path(dataset_root: Path, image_path: str) -> Path:
@@ -215,6 +222,7 @@ class SyntheticCardDataset:
         tiny_card_degrade_prob: float = 0.0,
         tiny_card_sizes: list[list[int]] | None = None,
         tiny_card_size_jitter: float = 0.12,
+        image_store: WebDatasetImageStore | None = None,
     ) -> None:
         self.rows = rows
         self.dataset_root = dataset_root
@@ -223,6 +231,7 @@ class SyntheticCardDataset:
         self.tiny_card_degrade_prob = tiny_card_degrade_prob
         self.tiny_card_sizes = tiny_card_sizes or []
         self.tiny_card_size_jitter = tiny_card_size_jitter
+        self.image_store = image_store
         self.transform = build_transforms(image_size)
 
     def __len__(self) -> int:
@@ -233,7 +242,8 @@ class SyntheticCardDataset:
 
         row = self.rows[index]
         empty = is_empty_row(row)
-        image = Image.open(resolve_image_path(self.dataset_root, row.image_path)).convert("RGB")
+        image_source = self.image_store.open(row.image_path) if self.image_store is not None else resolve_image_path(self.dataset_root, row.image_path)
+        image = Image.open(image_source).convert("RGB")
         width, height = image.size
         image = degrade_tiny_card_image(
             image,

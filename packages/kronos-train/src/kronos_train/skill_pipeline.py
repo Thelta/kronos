@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from kronos_shared import GalleryArtifact, GalleryPrototype, save_gallery_artifact
+from kronos_shared import GalleryArtifact, GalleryPrototype, SkillClassificationRow, save_gallery_artifact
 
 from .skill_data import (
     BalancedIdentityModeSampler,
@@ -15,12 +15,21 @@ from .skill_data import (
     build_identity_index,
     collate_samples,
     ensure_empty_examples,
+    filter_rows,
     is_empty_row,
     load_rows,
+    load_webdataset_rows,
     prepare_runtime_subsets,
 )
 from .skill_model import build_skill_model
 from .skill_training_config import SkillTrainConfig, skill_config_from_dict
+from kronos_shared.webdataset_io import (
+    MappedShardStore,
+    WebDatasetImageStore,
+    build_index,
+    image_component,
+    json_component,
+)
 
 
 def set_seed(seed: int) -> None:
@@ -35,38 +44,75 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
-def build_loaders(config: SkillTrainConfig) -> tuple[Any, Any, Any, list[str], Path]:
+def prepare_query_subsets(
+    rows: list[Any],
+    *,
+    train_subset: str,
+    val_subset: str,
+    test_subset: str,
+) -> dict[str, list[Any]]:
+    return {
+        "train_query": filter_rows(rows, "train_query") or filter_rows(rows, train_subset),
+        "val_query": filter_rows(rows, "val_query") or filter_rows(rows, val_subset),
+        "test_query": filter_rows(rows, "test_query") or filter_rows(rows, test_subset),
+    }
+
+
+def load_training_source(config: SkillTrainConfig) -> tuple[list[SkillClassificationRow], WebDatasetImageStore | None, Path]:
+    has_manifest = bool(config.data.manifest_path)
+    has_shards = bool(config.data.webdataset_shards)
+    if has_manifest == has_shards:
+        raise ValueError("Configure exactly one of data.manifest_path or data.webdataset_shards for training.")
+    if has_shards:
+        rows, image_store, dataset_root = load_webdataset_rows(config.data.webdataset_shards)
+    else:
+        manifest_path = Path(config.data.manifest_path)
+        dataset_root = manifest_path.parent
+        rows = load_rows(manifest_path)
+        image_store = None
+    return rows, image_store, dataset_root
+
+
+def build_loaders(config: SkillTrainConfig, *, use_training_gallery: bool = True) -> tuple[Any, Any | None, Any, list[str], Path]:
     from torch.utils.data import DataLoader
 
-    manifest_path = Path(config.data.manifest_path)
-    dataset_root = manifest_path.parent
-    rows = load_rows(manifest_path)
+    rows, image_store, dataset_root = load_training_source(config)
     ensure_empty_examples(rows)
     identities = build_identity_index(rows)
     identity_to_index = {identity: index for index, identity in enumerate(identities)}
-    prepared = prepare_runtime_subsets(
-        rows,
-        train_subset=config.data.train_subset,
-        val_subset=config.data.val_subset,
-        test_subset=config.data.test_subset,
-        gallery_subset=config.data.gallery_subset,
-        gallery_count_per_identity=config.data.gallery_count_per_identity,
-        seed=config.trainer.seed,
-    )
-    gallery_rows = prepared["gallery"]
+    gallery_rows: list[Any] = []
+    if use_training_gallery:
+        prepared = prepare_runtime_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+            gallery_subset=config.data.gallery_subset,
+            gallery_count_per_identity=config.data.gallery_count_per_identity,
+            seed=config.trainer.seed,
+        )
+        gallery_rows = prepared["gallery"]
+    else:
+        prepared = prepare_query_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+        )
     train_rows = prepared["train_query"]
     val_rows = prepared["val_query"]
-    if not gallery_rows or not train_rows or not val_rows:
-        raise ValueError("Manifest must yield non-empty gallery, train_query, and val_query subsets.")
+    if not train_rows or not val_rows or (use_training_gallery and not gallery_rows):
+        raise ValueError("Training data must yield non-empty train_query and val_query subsets, plus gallery when required.")
 
     common = {
         "dataset_root": dataset_root,
         "identity_to_index": identity_to_index,
         "image_size": config.data.image_size,
+        "image_store": image_store,
     }
-    gallery_dataset = SkillClassificationDataset(rows=gallery_rows, **common)
     train_dataset = SkillClassificationDataset(rows=train_rows, augment=True, **common)
     val_dataset = SkillClassificationDataset(rows=val_rows, **common)
+    gallery_dataset = SkillClassificationDataset(rows=gallery_rows, **common) if use_training_gallery else None
 
     loader_kwargs = {
         "batch_size": config.data.batch_size,
@@ -83,7 +129,7 @@ def build_loaders(config: SkillTrainConfig) -> tuple[Any, Any, Any, list[str], P
         )
     else:
         train_loader = DataLoader(train_dataset, shuffle=True, **loader_kwargs)
-    gallery_loader = DataLoader(gallery_dataset, shuffle=False, **loader_kwargs)
+    gallery_loader = DataLoader(gallery_dataset, shuffle=False, **loader_kwargs) if gallery_dataset is not None else None
     val_loader = DataLoader(val_dataset, shuffle=False, **loader_kwargs)
     return train_loader, gallery_loader, val_loader, identities, dataset_root
 
@@ -201,38 +247,127 @@ def compute_gallery_embeddings(model: Any, loader: Any, identities: list[str], d
 @dataclass(frozen=True)
 class CanonicalSkillRecord:
     identity_key: str
-    image_path: Path
+    skill_card_id: str
+    character_id: str
+    image_path: Path | str
+    image_store: WebDatasetImageStore | None = field(default=None, compare=False, repr=False)
 
 
-def load_canonical_records(manifest_path: Path) -> list[CanonicalSkillRecord]:
-    dataset_root = manifest_path.parent
-    records: list[CanonicalSkillRecord] = []
-    with manifest_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            payload = json.loads(line)
-            identity = payload.get("skill_card_id") or payload.get("character_id")
-            image_path = payload.get("image_path")
-            if not identity or not image_path:
-                continue
-            path = Path(image_path)
-            if not path.is_absolute():
-                path = dataset_root / path
-            records.append(CanonicalSkillRecord(identity_key=str(identity), image_path=path))
-    if not records:
-        raise ValueError(f"Canonical manifest has no usable rows: {manifest_path}")
-    return records
+@dataclass(frozen=True)
+class CanonicalGalleryTensorStore:
+    records: list[CanonicalSkillRecord]
+    tensor_batches: list[Any]
+    counts: dict[str, int]
+    source: str | None = None
 
 
-def run_embedding_tensor_batch(batch_tensors: list[Any], model: Any, device: Any) -> Any:
+def load_canonical_webdataset_records(patterns: list[str]) -> list[CanonicalSkillRecord]:
+    index = build_index(patterns)
+    mapped_shards = MappedShardStore()
+    locations = {}
+    payloads: list[tuple[str, str, str]] = []
+    try:
+        for sample in index.samples:
+            payload = json_component(sample, mapped_shards)
+            skill_card_id = payload.get("skill_card_id")
+            character_id = payload.get("character_id")
+            if not skill_card_id:
+                raise ValueError(f"Canonical skill sample {sample.key!r} is missing skill_card_id")
+            if not character_id:
+                raise ValueError(f"Canonical skill sample {sample.key!r} is missing character_id")
+            reference = f"__webdataset__/{sample.key}"
+            locations[reference] = image_component(sample)
+            payloads.append((str(skill_card_id), str(character_id), reference))
+    except BaseException:
+        mapped_shards.close()
+        raise
+    if not payloads:
+        mapped_shards.close()
+        raise ValueError("Canonical WebDataset shards have no usable skill records")
+    image_store = WebDatasetImageStore(locations=locations, mapped_shards=mapped_shards)
+    return [
+        CanonicalSkillRecord(
+            identity_key=skill_card_id,
+            skill_card_id=skill_card_id,
+            character_id=character_id,
+            image_path=reference,
+            image_store=image_store,
+        )
+        for skill_card_id, character_id, reference in payloads
+    ]
+
+
+def run_embedding_tensor_batch(batch_tensor: Any, model: Any, device: Any) -> Any:
     import torch
 
-    stacked = torch.stack(batch_tensors).to(device)
+    stacked = batch_tensor.to(device, non_blocking=True)
     with torch.no_grad():
         outputs = model(stacked, None)
     return outputs["embedding"].detach()
+
+
+def build_canonical_gallery_tensor_store(
+    records: list[CanonicalSkillRecord],
+    config: SkillTrainConfig,
+    *,
+    source: str | None = None,
+) -> CanonicalGalleryTensorStore:
+    from PIL import Image
+    import torch
+
+    from .data import build_transforms
+
+    transform = build_transforms(config.data.image_size)
+    counts: dict[str, int] = {}
+    tensor_batches: list[Any] = []
+    batch_tensors: list[Any] = []
+    stores: dict[int, WebDatasetImageStore] = {}
+    try:
+        for record in records:
+            if record.image_store is None:
+                image_source = record.image_path
+            else:
+                stores[id(record.image_store)] = record.image_store
+                image_source = record.image_store.open(str(record.image_path))
+            image = Image.open(image_source).convert("RGB")
+            batch_tensors.append(transform(image))
+            counts[record.identity_key] = counts.get(record.identity_key, 0) + 1
+            if len(batch_tensors) >= config.data.batch_size:
+                tensor_batches.append(torch.stack(batch_tensors))
+                batch_tensors = []
+        if batch_tensors:
+            tensor_batches.append(torch.stack(batch_tensors))
+    finally:
+        for image_store in stores.values():
+            image_store.close()
+    return CanonicalGalleryTensorStore(
+        records=records,
+        tensor_batches=tensor_batches,
+        counts=counts,
+        source=source,
+    )
+
+
+def load_canonical_gallery_webdataset_tensor_store(
+    patterns: list[str], config: SkillTrainConfig
+) -> CanonicalGalleryTensorStore:
+    return build_canonical_gallery_tensor_store(
+        load_canonical_webdataset_records(patterns),
+        config,
+        source=", ".join(patterns),
+    )
+
+
+def embed_canonical_gallery_tensor_store(
+    gallery: CanonicalGalleryTensorStore,
+    model: Any,
+    device: Any,
+) -> tuple[list[CanonicalSkillRecord], Any, dict[str, int]]:
+    import torch
+
+    model.eval()
+    embedding_batches = [run_embedding_tensor_batch(batch_tensor, model, device) for batch_tensor in gallery.tensor_batches]
+    return gallery.records, torch.cat(embedding_batches, dim=0), gallery.counts
 
 
 def compute_canonical_gallery_embeddings(
@@ -241,25 +376,8 @@ def compute_canonical_gallery_embeddings(
     model: Any,
     device: Any,
 ) -> tuple[list[CanonicalSkillRecord], Any, dict[str, int]]:
-    from PIL import Image
-    import torch
-
-    from .data import build_transforms
-
-    transform = build_transforms(config.data.image_size)
-    grouped_counts: dict[str, int] = {}
-    embedding_batches: list[Any] = []
-    batch_tensors: list[Any] = []
-    for record in records:
-        image = Image.open(record.image_path).convert("RGB")
-        batch_tensors.append(transform(image))
-        grouped_counts[record.identity_key] = grouped_counts.get(record.identity_key, 0) + 1
-        if len(batch_tensors) >= config.data.batch_size:
-            embedding_batches.append(run_embedding_tensor_batch(batch_tensors, model, device))
-            batch_tensors = []
-    if batch_tensors:
-        embedding_batches.append(run_embedding_tensor_batch(batch_tensors, model, device))
-    return records, torch.cat(embedding_batches, dim=0), grouped_counts
+    gallery = build_canonical_gallery_tensor_store(records, config)
+    return embed_canonical_gallery_tensor_store(gallery, model, device)
 
 
 def top_unique_identities(similarities: Any, records: list[CanonicalSkillRecord], limit: int = 3) -> list[str]:
@@ -376,13 +494,12 @@ def evaluate_retrieval_against_canonical(
     model: Any,
     config: SkillTrainConfig,
     query_loader: Any,
-    canonical_manifest_path: Path,
     device: Any,
+    canonical_gallery: CanonicalGalleryTensorStore,
 ) -> dict[str, Any]:
     import torch
 
-    records = load_canonical_records(canonical_manifest_path)
-    records, gallery_embeddings, gallery_counts = compute_canonical_gallery_embeddings(records, config, model, device)
+    records, gallery_embeddings, gallery_counts = embed_canonical_gallery_tensor_store(canonical_gallery, model, device)
 
     model.eval()
     counters: dict[str, dict[str, float]] = {}
@@ -438,7 +555,7 @@ def evaluate_retrieval_against_canonical(
         "recall": (empty_true_positive / empty_true) if empty_true > 0 else 0.0,
     }
     metrics["gallery_type"] = "canonical_image"
-    metrics["gallery_manifest_path"] = str(canonical_manifest_path)
+    metrics["gallery_source"] = canonical_gallery.source
     metrics["gallery_image_count"] = len(records)
     metrics["gallery_sample_count"] = gallery_counts
     return metrics
@@ -575,13 +692,12 @@ def analyze_retrieval_confusions_against_canonical(
     model: Any,
     config: SkillTrainConfig,
     query_loader: Any,
-    canonical_manifest_path: Path,
     device: Any,
     subset: str,
     topn: int,
+    canonical_gallery: CanonicalGalleryTensorStore,
 ) -> dict[str, Any]:
-    records = load_canonical_records(canonical_manifest_path)
-    records, gallery_embeddings, _ = compute_canonical_gallery_embeddings(records, config, model, device)
+    records, gallery_embeddings, _ = embed_canonical_gallery_tensor_store(canonical_gallery, model, device)
     model.eval()
 
     total_non_empty = 0
@@ -625,7 +741,7 @@ def analyze_retrieval_confusions_against_canonical(
         per_identity_stats=per_identity_stats,
         topn=topn,
     )
-    summary["gallery_manifest_path"] = str(canonical_manifest_path)
+    summary["gallery_source"] = canonical_gallery.source
     return summary
 
 
@@ -715,7 +831,16 @@ def train_skill_from_config(config: SkillTrainConfig, device_name: str, dry_run:
     import torch
 
     set_seed(config.trainer.seed)
-    train_loader, gallery_loader, val_loader, identities, _ = build_loaders(config)
+    canonical_shards = config.data.canonical_gallery_webdataset_shards
+    use_canonical_gallery = bool(canonical_shards)
+    train_loader, gallery_loader, val_loader, identities, _ = build_loaders(
+        config,
+        use_training_gallery=not use_canonical_gallery,
+    )
+    if canonical_shards:
+        canonical_gallery = load_canonical_gallery_webdataset_tensor_store(canonical_shards, config)
+    else:
+        canonical_gallery = None
     device = torch.device(device_name if torch.cuda.is_available() or device_name == "cpu" else "cpu")
     model = build_skill_model(config, len(identities)).to(device)
     optimizer, scheduler = build_optimizer(config, model)
@@ -743,13 +868,24 @@ def train_skill_from_config(config: SkillTrainConfig, device_name: str, dry_run:
             device=device,
             config=config,
         )
-        val_metrics = evaluate_retrieval(
-            model=model,
-            gallery_loader=gallery_loader,
-            query_loader=val_loader,
-            identities=identities,
-            device=device,
-        )
+        if canonical_gallery is not None:
+            val_metrics = evaluate_retrieval_against_canonical(
+                model=model,
+                config=config,
+                query_loader=val_loader,
+                canonical_gallery=canonical_gallery,
+                device=device,
+            )
+        else:
+            if gallery_loader is None:
+                raise ValueError("Manifest gallery loader is required when no canonical gallery manifest is configured.")
+            val_metrics = evaluate_retrieval(
+                model=model,
+                gallery_loader=gallery_loader,
+                query_loader=val_loader,
+                identities=identities,
+                device=device,
+            )
         val_top1 = float(val_metrics["all"]["retrieval_top1"])
         is_best = val_top1 > best_top1
         if is_best:
@@ -794,60 +930,79 @@ def load_model_from_checkpoint(checkpoint_path: Path, device_name: str) -> tuple
 
     device = torch.device(device_name if torch.cuda.is_available() or device_name == "cpu" else "cpu")
     config, identities, payload = load_checkpoint(checkpoint_path, device)
+    # Checkpoint state fully initializes the backbone; avoid an unnecessary
+    # pretrained-weight download while constructing it for inference/export.
+    config.model.pretrained = False
     model = build_skill_model(config, len(identities)).to(device)
     model.load_state_dict(payload["model_state"], strict=True)
     model.eval()
     return model, config, identities, device
 
 
-def export_skill_gallery(checkpoint_path: Path, output_path: Path, device_name: str) -> None:
+def export_skill_gallery(
+    checkpoint_path: Path,
+    output_path: Path,
+    device_name: str,
+    canonical_shards: list[str] | None = None,
+) -> None:
     from torch.utils.data import DataLoader
+    import torch
 
     model, config, identities, device = load_model_from_checkpoint(checkpoint_path, device_name)
-    manifest_path = Path(config.data.manifest_path)
-    dataset_root = manifest_path.parent
-    rows = load_rows(manifest_path)
-    ensure_empty_examples(rows)
-    identity_to_index = {identity: index for index, identity in enumerate(identities)}
-    prepared = prepare_runtime_subsets(
-        rows,
-        train_subset=config.data.train_subset,
-        val_subset=config.data.val_subset,
-        test_subset=config.data.test_subset,
-        gallery_subset=config.data.gallery_subset,
-        gallery_count_per_identity=config.data.gallery_count_per_identity,
-        seed=config.trainer.seed,
-    )
-    gallery_dataset = SkillClassificationDataset(
-        rows=prepared["gallery"],
-        dataset_root=dataset_root,
-        identity_to_index=identity_to_index,
-        image_size=config.data.image_size,
-    )
-    gallery_loader = DataLoader(
-        gallery_dataset,
-        batch_size=config.data.batch_size,
-        shuffle=False,
-        num_workers=config.data.num_workers,
-        pin_memory=config.data.pin_memory,
-        collate_fn=collate_samples,
-    )
-    prototypes, counts = compute_gallery_embeddings(model, gallery_loader, identities, device)
+    effective_shards = canonical_shards or config.data.canonical_gallery_webdataset_shards
+    character_by_skill: dict[str, str] = {}
+    if effective_shards:
+        gallery = load_canonical_gallery_webdataset_tensor_store(effective_shards, config)
+        records, embeddings, counts = embed_canonical_gallery_tensor_store(gallery, model, device)
+        grouped: dict[str, list[Any]] = {}
+        for record, embedding in zip(records, embeddings, strict=True):
+            grouped.setdefault(record.skill_card_id, []).append(embedding)
+            character_by_skill[record.skill_card_id] = record.character_id
+        export_identities = sorted(grouped)
+        prototypes = torch.stack(
+            [torch.nn.functional.normalize(torch.stack(grouped[identity]).mean(dim=0), dim=0) for identity in export_identities]
+        )
+    else:
+        rows, image_store, dataset_root = load_training_source(config)
+        if image_store is None:
+            raise ValueError("Skill gallery export requires canonical or training WebDataset shards")
+        ensure_empty_examples(rows)
+        identity_to_index = {identity: index for index, identity in enumerate(identities)}
+        prepared = prepare_runtime_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+            gallery_subset=config.data.gallery_subset,
+            gallery_count_per_identity=config.data.gallery_count_per_identity,
+            seed=config.trainer.seed,
+        )
+        gallery_dataset = SkillClassificationDataset(
+            rows=prepared["gallery"], dataset_root=dataset_root, identity_to_index=identity_to_index,
+            image_size=config.data.image_size, image_store=image_store,
+        )
+        gallery_loader = DataLoader(
+            gallery_dataset, batch_size=config.data.batch_size, shuffle=False,
+            num_workers=config.data.num_workers, pin_memory=config.data.pin_memory, collate_fn=collate_samples,
+        )
+        prototypes, counts = compute_gallery_embeddings(model, gallery_loader, identities, device)
+        export_identities = identities
     artifact = GalleryArtifact(
         model_name=config.model.model_name,
         embedding_dim=config.model.embedding_dim,
         prototype_strategy="mean_l2",
         prototypes=[
             GalleryPrototype(
-                character_id=identity,
+                character_id=character_by_skill.get(identity, identity),
+                skill_card_id=identity,
                 embedding=prototypes[index].detach().cpu().tolist(),
                 sample_count=counts[identity],
             )
-            for index, identity in enumerate(identities)
+            for index, identity in enumerate(export_identities)
         ],
     )
     save_gallery_artifact(output_path, artifact)
-    print(json.dumps({"output": str(output_path), "identity_count": len(identities)}, indent=2))
+    print(json.dumps({"output": str(output_path), "identity_count": len(export_identities)}, indent=2))
 
 
 def evaluate_skill_checkpoint(
@@ -855,30 +1010,38 @@ def evaluate_skill_checkpoint(
     subset: str,
     device_name: str,
     output_path: Path | None = None,
-    canonical_manifest_path: Path | None = None,
+    canonical_shards: list[str] | None = None,
 ) -> None:
     from torch.utils.data import DataLoader
 
     model, config, identities, device = load_model_from_checkpoint(checkpoint_path, device_name)
-    manifest_path = Path(config.data.manifest_path)
-    dataset_root = manifest_path.parent
-    rows = load_rows(manifest_path)
+    rows, image_store, dataset_root = load_training_source(config)
     ensure_empty_examples(rows)
     identity_to_index = {identity: index for index, identity in enumerate(identities)}
-    prepared = prepare_runtime_subsets(
-        rows,
-        train_subset=config.data.train_subset,
-        val_subset=config.data.val_subset,
-        test_subset=config.data.test_subset,
-        gallery_subset=config.data.gallery_subset,
-        gallery_count_per_identity=config.data.gallery_count_per_identity,
-        seed=config.trainer.seed,
-    )
+    effective_shards = canonical_shards or config.data.canonical_gallery_webdataset_shards
+    if effective_shards:
+        prepared = prepare_query_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+        )
+    else:
+        prepared = prepare_runtime_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+            gallery_subset=config.data.gallery_subset,
+            gallery_count_per_identity=config.data.gallery_count_per_identity,
+            seed=config.trainer.seed,
+        )
     query_dataset = SkillClassificationDataset(
         rows=prepared[subset],
         dataset_root=dataset_root,
         identity_to_index=identity_to_index,
         image_size=config.data.image_size,
+        image_store=image_store,
     )
     loader_kwargs = {
         "batch_size": config.data.batch_size,
@@ -888,12 +1051,13 @@ def evaluate_skill_checkpoint(
         "collate_fn": collate_samples,
     }
     query_loader = DataLoader(query_dataset, **loader_kwargs)
-    if canonical_manifest_path is not None:
+    if effective_shards:
+        canonical_gallery = load_canonical_gallery_webdataset_tensor_store(effective_shards, config)
         metrics = evaluate_retrieval_against_canonical(
             model=model,
             config=config,
             query_loader=query_loader,
-            canonical_manifest_path=canonical_manifest_path,
+            canonical_gallery=canonical_gallery,
             device=device,
         )
     else:
@@ -902,6 +1066,7 @@ def evaluate_skill_checkpoint(
             dataset_root=dataset_root,
             identity_to_index=identity_to_index,
             image_size=config.data.image_size,
+            image_store=image_store,
         )
         gallery_loader = DataLoader(gallery_dataset, **loader_kwargs)
         metrics = evaluate_retrieval(
@@ -922,31 +1087,39 @@ def analyze_skill_confusions(
     subset: str,
     device_name: str,
     output_path: Path | None = None,
-    canonical_manifest_path: Path | None = None,
+    canonical_shards: list[str] | None = None,
     topn: int = 10,
 ) -> None:
     from torch.utils.data import DataLoader
 
     model, config, identities, device = load_model_from_checkpoint(checkpoint_path, device_name)
-    manifest_path = Path(config.data.manifest_path)
-    dataset_root = manifest_path.parent
-    rows = load_rows(manifest_path)
+    rows, image_store, dataset_root = load_training_source(config)
     ensure_empty_examples(rows)
     identity_to_index = {identity: index for index, identity in enumerate(identities)}
-    prepared = prepare_runtime_subsets(
-        rows,
-        train_subset=config.data.train_subset,
-        val_subset=config.data.val_subset,
-        test_subset=config.data.test_subset,
-        gallery_subset=config.data.gallery_subset,
-        gallery_count_per_identity=config.data.gallery_count_per_identity,
-        seed=config.trainer.seed,
-    )
+    effective_shards = canonical_shards or config.data.canonical_gallery_webdataset_shards
+    if effective_shards:
+        prepared = prepare_query_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+        )
+    else:
+        prepared = prepare_runtime_subsets(
+            rows,
+            train_subset=config.data.train_subset,
+            val_subset=config.data.val_subset,
+            test_subset=config.data.test_subset,
+            gallery_subset=config.data.gallery_subset,
+            gallery_count_per_identity=config.data.gallery_count_per_identity,
+            seed=config.trainer.seed,
+        )
     query_dataset = SkillClassificationDataset(
         rows=prepared[subset],
         dataset_root=dataset_root,
         identity_to_index=identity_to_index,
         image_size=config.data.image_size,
+        image_store=image_store,
     )
     loader_kwargs = {
         "batch_size": config.data.batch_size,
@@ -956,12 +1129,13 @@ def analyze_skill_confusions(
         "collate_fn": collate_samples,
     }
     query_loader = DataLoader(query_dataset, **loader_kwargs)
-    if canonical_manifest_path is not None:
+    if effective_shards:
+        canonical_gallery = load_canonical_gallery_webdataset_tensor_store(effective_shards, config)
         summary = analyze_retrieval_confusions_against_canonical(
             model=model,
             config=config,
             query_loader=query_loader,
-            canonical_manifest_path=canonical_manifest_path,
+            canonical_gallery=canonical_gallery,
             device=device,
             subset=subset,
             topn=topn,
@@ -972,6 +1146,7 @@ def analyze_skill_confusions(
             dataset_root=dataset_root,
             identity_to_index=identity_to_index,
             image_size=config.data.image_size,
+            image_store=image_store,
         )
         gallery_loader = DataLoader(gallery_dataset, **loader_kwargs)
         summary = analyze_retrieval_confusions(

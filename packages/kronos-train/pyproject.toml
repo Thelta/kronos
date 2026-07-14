@@ -7,11 +7,12 @@ requires-python = ">=3.11"
 dependencies = [
     "kronos-shared",
     "numpy>=1.26.0",
+    "onnx>=1.17.0",
     "pillow>=10.3.0",
     "timm>=1.0.7",
     "torch>=2.2.0",
     "torchvision>=0.17.0",
-    "ultralytics>=8.4.19",
+    "ultralytics==8.4.53",
 ]
 
 [tool.uv.sources]

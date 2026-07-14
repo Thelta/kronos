@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .pipeline import dump_star_crops, evaluate_checkpoint, export_gallery, predict_image, train_from_config
+from .onnx_export import export_onnx, print_export_summary
+from .pipeline import dump_star_crops, evaluate_checkpoint, export_gallery, train_from_config
 from .prep import main as prepare_manifest_main
 from .skill_pipeline import (
     analyze_skill_confusions,
@@ -50,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--checkpoint", type=Path, required=True)
     export_parser.add_argument("--output", type=Path, required=True)
     export_parser.add_argument("--device", default="cuda")
+    export_parser.add_argument("--canonical-shards", action="append", default=None)
     export_parser.set_defaults(handler=handle_export_gallery)
 
     dump_parser = subparsers.add_parser("dump-star-crops", help="Save debug star ROI crops from a manifest subset.")
@@ -59,16 +61,6 @@ def build_parser() -> argparse.ArgumentParser:
     dump_parser.add_argument("--output-dir", type=Path, required=True)
     dump_parser.add_argument("--limit", type=int, default=20)
     dump_parser.set_defaults(handler=handle_dump_star_crops)
-
-    predict_parser = subparsers.add_parser("predict-image", help="Run one image through a checkpoint and print predictions.")
-    predict_parser.add_argument("--checkpoint", type=Path, required=True)
-    predict_parser.add_argument("--image", type=Path, required=True)
-    predict_parser.add_argument("--device", default="cuda")
-    predict_parser.add_argument("--topk", type=int, default=5)
-    predict_parser.add_argument("--pad-ratio", type=float, default=0.0)
-    predict_parser.add_argument("--pad-mode", choices=("edge", "reflect", "constant"), default="edge")
-    predict_parser.add_argument("--dump-dir", type=Path, default=None)
-    predict_parser.set_defaults(handler=handle_predict_image)
 
     skill_train_parser = subparsers.add_parser("train-skill", help="Train ArcFace skill classifier with an empty gate.")
     skill_train_parser.add_argument("--config", type=Path, required=True)
@@ -82,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     skill_evaluate_parser.add_argument("--subset", default="test_query")
     skill_evaluate_parser.add_argument("--device", default="cuda")
     skill_evaluate_parser.add_argument("--output", type=Path, default=None)
-    skill_evaluate_parser.add_argument("--canonical-manifest", type=Path, default=None)
+    skill_evaluate_parser.add_argument("--canonical-shards", action="append", default=None)
     skill_evaluate_parser.set_defaults(handler=handle_evaluate_skill)
 
     skill_confusions_parser = subparsers.add_parser("analyze-skill-confusions", help="Aggregate which skill identities are nearest competitors for a checkpoint.")
@@ -90,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     skill_confusions_parser.add_argument("--subset", default="test_query")
     skill_confusions_parser.add_argument("--device", default="cuda")
     skill_confusions_parser.add_argument("--output", type=Path, default=None)
-    skill_confusions_parser.add_argument("--canonical-manifest", type=Path, default=None)
+    skill_confusions_parser.add_argument("--canonical-shards", action="append", default=None)
     skill_confusions_parser.add_argument("--topn", type=int, default=10)
     skill_confusions_parser.set_defaults(handler=handle_analyze_skill_confusions)
 
@@ -98,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     skill_export_parser.add_argument("--checkpoint", type=Path, required=True)
     skill_export_parser.add_argument("--output", type=Path, required=True)
     skill_export_parser.add_argument("--device", default="cuda")
+    skill_export_parser.add_argument("--canonical-shards", action="append", default=None)
     skill_export_parser.set_defaults(handler=handle_export_skill_gallery)
 
     skill_predict_parser = subparsers.add_parser("predict-skill-image", help="Run one image through a skill checkpoint and print predictions.")
@@ -117,6 +110,17 @@ def build_parser() -> argparse.ArgumentParser:
     yolo_train_parser.add_argument("--override", action="append", default=[])
     yolo_train_parser.add_argument("--skip-prepare", action="store_true")
     yolo_train_parser.set_defaults(handler=handle_train_yolo)
+
+    onnx_parser = subparsers.add_parser("export-onnx", help="Export a character, skill, or YOLO checkpoint to ONNX.")
+    onnx_parser.add_argument("--kind", choices=("character", "skill", "yolo"), required=True)
+    onnx_parser.add_argument("--checkpoint", type=Path, required=True)
+    onnx_parser.add_argument("--output", type=Path, required=True)
+    onnx_parser.add_argument("--device", default="cpu")
+    onnx_parser.add_argument("--opset", type=int, default=17)
+    onnx_parser.add_argument("--fixed-batch", action="store_true", help="Export a fixed batch size of one.")
+    onnx_parser.add_argument("--image-size", type=int, default=None, help="YOLO input size; ignored for ArcFace models.")
+    onnx_parser.add_argument("--simplify", action="store_true", help="Run Ultralytics ONNX simplification for YOLO.")
+    onnx_parser.set_defaults(handler=handle_export_onnx)
     return parser
 
 
@@ -154,18 +158,13 @@ def handle_evaluate(args: argparse.Namespace) -> int:
 
 
 def handle_export_gallery(args: argparse.Namespace) -> int:
-    export_gallery(args.checkpoint, args.output, args.device)
+    export_gallery(args.checkpoint, args.output, args.device, args.canonical_shards)
     return 0
 
 
 def handle_dump_star_crops(args: argparse.Namespace) -> int:
     config = load_config(args.config, args.override)
     dump_star_crops(config, args.subset, args.output_dir, args.limit)
-    return 0
-
-
-def handle_predict_image(args: argparse.Namespace) -> int:
-    predict_image(args.checkpoint, args.image, args.device, args.topk, args.pad_ratio, args.pad_mode, args.dump_dir)
     return 0
 
 
@@ -176,17 +175,17 @@ def handle_train_skill(args: argparse.Namespace) -> int:
 
 
 def handle_evaluate_skill(args: argparse.Namespace) -> int:
-    evaluate_skill_checkpoint(args.checkpoint, args.subset, args.device, args.output, args.canonical_manifest)
+    evaluate_skill_checkpoint(args.checkpoint, args.subset, args.device, args.output, args.canonical_shards)
     return 0
 
 
 def handle_analyze_skill_confusions(args: argparse.Namespace) -> int:
-    analyze_skill_confusions(args.checkpoint, args.subset, args.device, args.output, args.canonical_manifest, args.topn)
+    analyze_skill_confusions(args.checkpoint, args.subset, args.device, args.output, args.canonical_shards, args.topn)
     return 0
 
 
 def handle_export_skill_gallery(args: argparse.Namespace) -> int:
-    export_skill_gallery(args.checkpoint, args.output, args.device)
+    export_skill_gallery(args.checkpoint, args.output, args.device, args.canonical_shards)
     return 0
 
 
@@ -204,6 +203,21 @@ def handle_prepare_yolo(args: argparse.Namespace) -> int:
 def handle_train_yolo(args: argparse.Namespace) -> int:
     config = load_yolo_config(args.config, args.override)
     train_yolo_from_config(config, prepare=not args.skip_prepare)
+    return 0
+
+
+def handle_export_onnx(args: argparse.Namespace) -> int:
+    summary = export_onnx(
+        kind=args.kind,
+        checkpoint_path=args.checkpoint,
+        output_path=args.output,
+        device_name=args.device,
+        opset=args.opset,
+        dynamic_batch=not args.fixed_batch,
+        image_size=args.image_size,
+        simplify=args.simplify,
+    )
+    print_export_summary(summary)
     return 0
 
 

@@ -14,6 +14,19 @@ from .synthetic import (
     save_skill_rows,
     save_synthetic_rows,
 )
+from .webdataset_io import (
+    ComponentLocation,
+    IndexedSample,
+    MappedShardStore,
+    WebDatasetImageStore,
+    WebDatasetIndex,
+    build_index,
+    image_component,
+    json_component,
+    load_classification_shards,
+    resolve_shards,
+    shard_content_sha256,
+)
 
 __all__ = [
     "GalleryArtifact",
@@ -22,10 +35,21 @@ __all__ = [
     "RecognitionResult",
     "SkillClassificationRow",
     "SyntheticClassificationRow",
+    "ComponentLocation",
+    "IndexedSample",
+    "MappedShardStore",
+    "WebDatasetImageStore",
+    "WebDatasetIndex",
+    "build_index",
+    "image_component",
+    "json_component",
+    "load_classification_shards",
     "load_skill_rows",
     "load_gallery_artifact",
     "load_synthetic_rows",
     "save_gallery_artifact",
     "save_skill_rows",
     "save_synthetic_rows",
+    "resolve_shards",
+    "shard_content_sha256",
 ]

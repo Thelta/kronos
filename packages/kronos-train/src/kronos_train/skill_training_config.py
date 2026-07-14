@@ -9,9 +9,12 @@ from .training_config import ArcFaceConfig, OptimizerConfig, TrainerConfig, appl
 
 @dataclass
 class SkillDataConfig:
-    manifest_path: str
+    manifest_path: str = ""
+    webdataset_shards: list[str] = field(default_factory=list)
+    canonical_gallery_webdataset_shards: list[str] = field(default_factory=list)
     image_size: int = 224
     batch_size: int = 32
+    inference_batch_size: int = 512
     num_workers: int = 0
     train_sampler: str = "random"
     train_subset: str = "train"

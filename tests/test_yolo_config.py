@@ -59,6 +59,23 @@ class YoloConfigTests(unittest.TestCase):
         self.assertEqual(updated["dataset"]["output_dir"], "training_runs/yolo")
         self.assertEqual(updated["trainer"]["epochs"], 25)
 
+    def test_config_from_dict_accepts_webdataset_without_directory_inputs(self) -> None:
+        config = config_from_dict(
+            {
+                "dataset": {
+                    "output_dir": "tmp/out",
+                    "source_type": "webdataset",
+                    "webdataset_shards": ["data/detection-*.tar"],
+                },
+                "trainer": {"workers": 4},
+            }
+        )
+
+        self.assertEqual(config.dataset.source_type, "webdataset")
+        self.assertEqual(config.dataset.webdataset_shards, ["data/detection-*.tar"])
+        self.assertEqual(config.dataset.synthetic_images_dir, "")
+        self.assertEqual(config.trainer.workers, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

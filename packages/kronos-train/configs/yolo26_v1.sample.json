@@ -1,6 +1,8 @@
 {
   "dataset": {
-    "output_dir": "D:/projects/kronos/training_runs/yolo26_dataset",
+    "output_dir": "D:\\projects\\kronos\\training_runs\\yolo26_dataset",
+    "source_type": "directories",
+    "webdataset_shards": [],
     "synthetic_images_dir": "D:\\kronos-training\\portrait-detection\\images",
     "synthetic_labels_dir": "D:\\kronos-training\\portrait-detection\\labels",
     "reviewed_real_dir": "C:/Users/atilh/Desktop/re123/labeled_real_data/review",
@@ -34,6 +36,7 @@
     "save": true,
     "plots": true,
     "exist_ok": true,
-    "verbose": true
+    "verbose": true,
+    "workers": 2
   }
 }

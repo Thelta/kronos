@@ -9,10 +9,12 @@ from typing import Any
 @dataclass
 class YoloMergedDatasetConfig:
     output_dir: str
-    synthetic_images_dir: str
-    synthetic_labels_dir: str
-    reviewed_real_dir: str
-    review_status_file: str
+    source_type: str = "directories"
+    webdataset_shards: list[str] = field(default_factory=list)
+    synthetic_images_dir: str = ""
+    synthetic_labels_dir: str = ""
+    reviewed_real_dir: str = ""
+    review_status_file: str = ""
     class_names: list[str] = field(default_factory=lambda: ["portrait"])
     train_split: float = 0.8
     seed: int = 7
@@ -35,6 +37,7 @@ class YoloTrainerConfig:
     plots: bool = True
     exist_ok: bool = True
     verbose: bool = True
+    workers: int = 2
 
 
 @dataclass

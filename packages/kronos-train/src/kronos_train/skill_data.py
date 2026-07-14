@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Any
 
 from kronos_shared import SkillClassificationRow, load_skill_rows
+from kronos_shared.synthetic import skill_row_from_dict
 
 from .data import EMPTY_CHARACTER_ID, build_train_transforms, build_transforms, resolve_image_path, row_cleanliness_key
+from kronos_shared.webdataset_io import WebDatasetImageStore, load_classification_shards
 
 
 def load_rows(manifest_path: Path) -> list[SkillClassificationRow]:
@@ -14,6 +16,10 @@ def load_rows(manifest_path: Path) -> list[SkillClassificationRow]:
     if not rows:
         raise ValueError(f"Manifest is empty: {manifest_path}")
     return rows
+
+
+def load_webdataset_rows(patterns: list[str]) -> tuple[list[SkillClassificationRow], WebDatasetImageStore, Path]:
+    return load_classification_shards(patterns, row_factory=skill_row_from_dict)
 
 
 def is_empty_row(row: SkillClassificationRow) -> bool:
@@ -103,12 +109,14 @@ class SkillClassificationDataset:
         identity_to_index: dict[str, int],
         image_size: int,
         augment: bool = False,
+        image_store: WebDatasetImageStore | None = None,
     ) -> None:
         self.rows = rows
         self.dataset_root = dataset_root
         self.identity_to_index = identity_to_index
         self.image_size = image_size
         self.transform = build_train_transforms(image_size) if augment else build_transforms(image_size)
+        self.image_store = image_store
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -117,7 +125,8 @@ class SkillClassificationDataset:
         from PIL import Image
 
         row = self.rows[index]
-        image = Image.open(resolve_image_path(self.dataset_root, row.image_path)).convert("RGB")
+        image_source = self.image_store.open(row.image_path) if self.image_store is not None else resolve_image_path(self.dataset_root, row.image_path)
+        image = Image.open(image_source).convert("RGB")
         empty = is_empty_row(row)
         width, height = image.size
         scale_x = self.image_size / width

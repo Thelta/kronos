@@ -10,6 +10,7 @@ class GalleryPrototype:
     character_id: str
     embedding: list[float]
     sample_count: int
+    skill_card_id: str | None = None
 
 
 @dataclass(slots=True)
