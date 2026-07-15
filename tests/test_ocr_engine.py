@@ -86,7 +86,7 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(params["Cls.model_type"].value, "mobile")
         self.assertEqual(params["Rec.model_type"].value, "mobile")
         self.assertEqual(params["Cls.cls_batch_num"], 64)
-        self.assertEqual(params["Rec.rec_batch_num"], 64)
+        self.assertEqual(params["Rec.rec_batch_num"], 16)
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 0)
 
@@ -296,7 +296,7 @@ class OCREngineTests(unittest.TestCase):
         expected_shapes = [
             ((1, 3, 32, 32), (1, 3, 736, 736), (1, 3, 2048, 2048)),
             ((1, 3, 48, 192), (6, 3, 48, 192), (64, 3, 48, 192)),
-            ((1, 3, 48, 32), (6, 3, 48, 320), (64, 3, 48, 2048)),
+            ((1, 3, 48, 32), (8, 3, 48, 320), (16, 3, 48, 2048)),
         ]
         for call, input_name, expected in zip(calls, input_names, expected_shapes, strict=True):
             profile = call[3]

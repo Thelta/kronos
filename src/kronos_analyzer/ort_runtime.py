@@ -116,6 +116,17 @@ class OrtSessionBinding:
 
 
 @dataclass(frozen=True)
+class TensorRTEngineCacheStatus:
+    """Resolved TensorRT engine-cache files for one model/profile namespace."""
+
+    model_sha256: str
+    engine_cache_path: Path | None
+    engine_files: tuple[Path, ...]
+    profile_files: tuple[Path, ...]
+    complete: bool
+
+
+@dataclass(frozen=True)
 class _TensorRTCachePaths:
     model_sha256: str
     engine: Path | None
@@ -221,6 +232,37 @@ def get_available_providers() -> list[str]:
     except ImportError:
         return []
     return list(ort.get_available_providers())
+
+
+def inspect_tensorrt_engine_cache(
+    model_path: str | Path,
+    config: OrtRuntimeConfig,
+    profile: TensorRTShapeProfile | None = None,
+) -> TensorRTEngineCacheStatus:
+    """Inspect the exact engine/profile namespace without creating an ORT session."""
+    resolved_path = _require_model_path(model_path)
+    cache_paths = _resolve_tensorrt_cache_paths(resolved_path, config, profile)
+    engine_path = cache_paths.engine
+    if engine_path is None or not engine_path.is_dir():
+        return TensorRTEngineCacheStatus(
+            model_sha256=cache_paths.model_sha256,
+            engine_cache_path=engine_path,
+            engine_files=(),
+            profile_files=(),
+            complete=False,
+        )
+
+    engine_files = tuple(sorted(engine_path.glob("*.engine")))
+    profile_files = tuple(sorted(engine_path.glob("*.profile")))
+    engine_stems = {path.stem for path in engine_files}
+    profile_stems = {path.stem for path in profile_files}
+    return TensorRTEngineCacheStatus(
+        model_sha256=cache_paths.model_sha256,
+        engine_cache_path=engine_path,
+        engine_files=engine_files,
+        profile_files=profile_files,
+        complete=bool(engine_stems) and engine_stems == profile_stems,
+    )
 
 
 def preload_onnxruntime_gpu_dlls() -> None:
@@ -498,9 +540,11 @@ def _import_onnxruntime() -> Any:
 __all__ = [
     "OrtRuntimeConfig",
     "OrtSessionBinding",
+    "TensorRTEngineCacheStatus",
     "TensorRTShapeProfile",
     "bind_ort_session",
     "create_ort_session",
     "get_available_providers",
+    "inspect_tensorrt_engine_cache",
     "preload_onnxruntime_gpu_dlls",
 ]

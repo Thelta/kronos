@@ -10,6 +10,7 @@ from typing import Any
 from .character_select import annotate_vis_image, extract_students
 from .config import CHARACTER_SELECT_CONFIG
 from .ocr_engine import OCRBackendConfig, create_ocr_engine
+from .ocr_tensorrt_cache import prepare_ocr_tensorrt_caches
 from .raid import extract_raid_fields
 from .result import extract_result_fields
 from .schemas import OCRDump
@@ -117,7 +118,9 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    engine = create_ocr_engine(OCRBackendConfig())
+    ocr_config = OCRBackendConfig()
+    prepare_ocr_tensorrt_caches(ocr_config)
+    engine = create_ocr_engine(ocr_config)
     result = analyze_video(video_path=input_path, engine=engine)
 
     session_path = output_dir / f"{input_path.stem}.session.json"

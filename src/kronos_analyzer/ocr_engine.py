@@ -43,7 +43,7 @@ class OCRBackendConfig:
     cls_model_type: str = "mobile"
     rec_model_type: str = "mobile"
     cls_batch_num: int = 64
-    rec_batch_num: int = 64
+    rec_batch_num: int = 16
 
     def __post_init__(self) -> None:
         if self.cls_batch_num <= 0:
@@ -116,6 +116,57 @@ def resolve_ocr_backend_config(
         cls_model_type=model_preset,
         rec_model_type=model_preset,
     )
+
+
+def _resolve_rapidocr_model_path(
+    config: OCRBackendConfig,
+    preset: OCRModelPreset,
+    component: Literal["det", "cls", "rec"],
+) -> Path:
+    """Resolve and validate one default RapidOCR ONNX model without loading it."""
+    import rapidocr
+    from rapidocr.inference_engine.base import FileInfo, InferSession
+    from rapidocr.utils.download_file import DownloadFile, DownloadFileInput
+    from rapidocr.utils.log import logger as rapidocr_logger
+    from rapidocr.utils.typings import (
+        EngineType,
+        LangCls,
+        LangDet,
+        LangRec,
+        ModelType,
+        OCRVersion,
+        TaskType,
+    )
+
+    component_settings: dict[str, tuple[str, str, Any, Any]] = {
+        "det": (config.det_ocr_version, config.det_lang, TaskType.DET, LangDet),
+        "cls": (config.cls_ocr_version, config.cls_lang, TaskType.CLS, LangCls),
+        "rec": (config.rec_ocr_version, config.rec_lang, TaskType.REC, LangRec),
+    }
+    ocr_version, lang, task_type, lang_type = component_settings[component]
+    file_info = FileInfo(
+        engine_type=EngineType.ONNXRUNTIME,
+        ocr_version=_map_enum(ocr_version, OCRVersion, "ocr_version"),
+        task_type=task_type,
+        lang_type=_map_enum(lang, lang_type, "lang_type"),
+        model_type=_map_enum(preset, ModelType, "model_type"),
+    )
+    model_info = InferSession.get_model_url(file_info)
+    package_file = getattr(rapidocr, "__file__", None)
+    if package_file is None:
+        raise RuntimeError("Unable to resolve the RapidOCR package directory")
+    model_root = Path(package_file).resolve().parent / "models"
+    model_root.mkdir(parents=True, exist_ok=True)
+    model_path = model_root / Path(model_info["model_dir"]).name
+    DownloadFile.run(
+        DownloadFileInput(
+            file_url=model_info["model_dir"],
+            sha256=model_info.get("SHA256"),
+            save_path=model_path,
+            logger=rapidocr_logger,
+        )
+    )
+    return model_path.resolve()
 
 
 def create_ocr_engine(
@@ -558,8 +609,8 @@ def _rapidocr_tensorrt_profile(
         ),
         "rec": (
             (1, 3, 48, 32),
-            (6, 3, 48, 320),
-            (64, 3, 48, 2048),
+            (8, 3, 48, 320),
+            (16, 3, 48, 2048),
         ),
     }
     try:

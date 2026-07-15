@@ -140,6 +140,40 @@ class OrtRuntimeTests(unittest.TestCase):
         self.assertNotIn("trt_engine_cache_path", options)
         self.assertNotIn("trt_timing_cache_path", options)
 
+    def test_engine_cache_status_requires_matching_engine_and_profile_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            config = OrtRuntimeConfig(cache_root=root / "cache")
+            profile = TensorRTShapeProfile(
+                {"images": (1, 3, 32, 32)},
+                {"images": (1, 3, 64, 64)},
+                {"images": (4, 3, 128, 128)},
+            )
+
+            missing = ort_runtime.inspect_tensorrt_engine_cache(
+                model_path, config, profile
+            )
+            self.assertFalse(missing.complete)
+            assert missing.engine_cache_path is not None
+            missing.engine_cache_path.mkdir(parents=True)
+            (missing.engine_cache_path / "partition.engine").write_bytes(b"engine")
+
+            incomplete = ort_runtime.inspect_tensorrt_engine_cache(
+                model_path, config, profile
+            )
+            self.assertFalse(incomplete.complete)
+            (missing.engine_cache_path / "partition.profile").write_bytes(b"profile")
+
+            complete = ort_runtime.inspect_tensorrt_engine_cache(
+                model_path, config, profile
+            )
+
+        self.assertTrue(complete.complete)
+        self.assertEqual([path.name for path in complete.engine_files], ["partition.engine"])
+        self.assertEqual([path.name for path in complete.profile_files], ["partition.profile"])
+
     def test_bind_session_sets_tensorrt_cuda_cpu_and_cache_options(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
