@@ -17,6 +17,7 @@ from .schemas import OCRDump, OCRLine
 from .student_names import load_student_names, resolve_name
 
 logger = logging.getLogger(__name__)
+_DEPLOY_BOTTOM_MARGIN_HEIGHT_MULTIPLIER = 1.8
 
 
 @dataclass
@@ -41,6 +42,7 @@ class StudentResult:
     level: str
     star_yellow: str | None
     star_blue: str | None
+    raw_name: str | None = None
 
 
 @dataclass
@@ -212,6 +214,7 @@ def extract_students(
                 level=extract_level_value(slot.level_line.text),
                 star_yellow=star_value if star_color == "yellow" else None,
                 star_blue=star_value if star_color == "blue" else None,
+                raw_name=raw_name,
             )
         )
     return students, star_results
@@ -254,7 +257,11 @@ def filter_lines_by_boundary(
     """Keep only lines whose vertical center is between the bottom edge of
     top_anchor and the top edge of bottom_anchor."""
     _, _, _, top_boundary = bounds_from_box(top_anchor.box)
-    bottom_boundary = min(p[1] for p in bottom_anchor.box)
+    _, bottom_top, _, bottom_edge = bounds_from_box(bottom_anchor.box)
+    bottom_height = max(1.0, bottom_edge - bottom_top)
+    bottom_boundary = bottom_edge + (
+        bottom_height * _DEPLOY_BOTTOM_MARGIN_HEIGHT_MULTIPLIER
+    )
 
     filtered: list[OCRLine] = []
     for line in lines:
@@ -638,8 +645,8 @@ def normalize_to_digits(text: str) -> str:
             "Z": "2",
         }
     )
-    normalized = text.translate(confusion_map)
-    return "".join(character for character in normalized if character.isdigit())
+    normalized = unicodedata.normalize("NFKC", text).translate(confusion_map)
+    return "".join(character for character in normalized if "0" <= character <= "9")
 
 
 def is_probable_digit_candidate(text: str, digits: str) -> bool:

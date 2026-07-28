@@ -14,8 +14,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from kronos_analyzer.character_select import (  # noqa: E402
     Slot,
+    _validate_star_value,
     build_slots_from_lv_lines_no_anchor,
     extract_students,
+    normalize_to_digits,
 )
 from kronos_analyzer.config import CHARACTER_SELECT_CONFIG  # noqa: E402
 from kronos_analyzer.schemas import OCRDump, OCRLine  # noqa: E402
@@ -61,6 +63,12 @@ class CharacterSelectTests(unittest.TestCase):
         self.assertEqual(students, [])
         self.assertEqual(star_results, [])
 
+    def test_normalize_to_digits_converts_circled_digit_for_star_validation(self) -> None:
+        value = normalize_to_digits("\u2460")
+
+        self.assertEqual(value, "1")
+        self.assertEqual(_validate_star_value(value, "yellow"), "1")
+
     def test_extract_students_with_boundary(self) -> None:
         """When boundary anchors and STRIKER are present, Lv lines produce slots."""
         dump = OCRDump(
@@ -90,6 +98,35 @@ class CharacterSelectTests(unittest.TestCase):
         self.assertEqual(len(students), 1)
         self.assertIn("Hoshino", students[0].name)
         self.assertEqual(students[0].level, "90")
+
+    def test_extract_students_keeps_special_row_below_deploy_button(self) -> None:
+        dump = OCRDump(
+            image="frame.png",
+            line_count=8,
+            combined_text="部隊4\nSTRIKER\nLv.90\nHoshino\n出撃\nSPECIAL\nLv.90\nHimari",
+            lines=[
+                make_line("部隊4", 10, 400, 100, 450, 0.99),
+                make_line("STRIKER", 50, 500, 160, 530, 0.99),
+                make_line("Lv.90", 200, 510, 280, 540, 0.94),
+                make_line("Hoshino", 285, 500, 380, 530, 0.96),
+                make_line("出撃", 300, 600, 380, 650, 0.99),
+                make_line("SPECIAL", 50, 680, 160, 710, 0.99),
+                make_line("Lv.90", 200, 690, 280, 720, 0.94),
+                make_line("Himari", 285, 680, 380, 710, 0.96),
+            ],
+        )
+
+        students, _ = extract_students(
+            dump=dump,
+            image_array=np.zeros((1080, 1920, 3), dtype=np.uint8),
+            image_stem="frame",
+            output_dir=None,
+            engine=FakeEngine(),
+            config=CHARACTER_SELECT_CONFIG,
+        )
+
+        self.assertEqual(len(students), 2)
+        self.assertEqual([student.name for student in students], ["Hoshino", "Himari"])
 
     def test_build_slots_two_rows(self) -> None:
         """Two rows of Lv lines are separated into striker and special rows by y order."""
