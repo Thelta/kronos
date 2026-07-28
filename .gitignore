@@ -12,3 +12,8 @@ outputs/
 .pycache_tmp
 samples
 training_runs
+.research
+tmp
+.codex-remote-attachments/
+/ghidrassist_*.db
+/test
