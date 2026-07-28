@@ -17,6 +17,8 @@ from .skill_training_config import load_skill_config
 from .training_config import load_config
 from .yolo_config import load_config as load_yolo_config
 from .yolo_pipeline import prepare_yolo_dataset, train_yolo_from_config
+from .battle_cost_config import load_battle_cost_config
+from .battle_cost_pipeline import train_battle_cost_from_config
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -112,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     yolo_train_parser.set_defaults(handler=handle_train_yolo)
 
     onnx_parser = subparsers.add_parser("export-onnx", help="Export a character, skill, or YOLO checkpoint to ONNX.")
-    onnx_parser.add_argument("--kind", choices=("character", "skill", "yolo"), required=True)
+    onnx_parser.add_argument("--kind", choices=("character", "skill", "yolo", "battle_cost"), required=True)
     onnx_parser.add_argument("--checkpoint", type=Path, required=True)
     onnx_parser.add_argument("--output", type=Path, required=True)
     onnx_parser.add_argument("--device", default="cpu")
@@ -121,6 +123,13 @@ def build_parser() -> argparse.ArgumentParser:
     onnx_parser.add_argument("--image-size", type=int, default=None, help="YOLO input size; ignored for ArcFace models.")
     onnx_parser.add_argument("--simplify", action="store_true", help="Run Ultralytics ONNX simplification for YOLO.")
     onnx_parser.set_defaults(handler=handle_export_onnx)
+
+    battle_cost_parser = subparsers.add_parser("train-battle-cost", help="Train the direct 45-class battle-cost classifier.")
+    battle_cost_parser.add_argument("--config", type=Path, required=True)
+    battle_cost_parser.add_argument("--override", action="append", default=[])
+    battle_cost_parser.add_argument("--device", default="cuda")
+    battle_cost_parser.add_argument("--dry-run", action="store_true")
+    battle_cost_parser.set_defaults(handler=handle_train_battle_cost)
     return parser
 
 
@@ -216,6 +225,14 @@ def handle_export_onnx(args: argparse.Namespace) -> int:
         dynamic_batch=not args.fixed_batch,
         image_size=args.image_size,
         simplify=args.simplify,
+    )
+    print_export_summary(summary)
+    return 0
+
+
+def handle_train_battle_cost(args: argparse.Namespace) -> int:
+    summary = train_battle_cost_from_config(
+        load_battle_cost_config(args.config, args.override), args.device, dry_run=args.dry_run
     )
     print_export_summary(summary)
     return 0

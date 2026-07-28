@@ -128,6 +128,12 @@ class OnnxExportTests(unittest.TestCase):
         self.assertEqual(args.image_size, 1280)
         self.assertTrue(args.fixed_batch)
 
+    def test_cli_accepts_battle_cost_export_kind(self) -> None:
+        args = build_parser().parse_args(
+            ["export-onnx", "--kind", "battle_cost", "--checkpoint", "best.pt", "--output", "cost.onnx"]
+        )
+        self.assertEqual(args.kind, "battle_cost")
+
     def test_legacy_predict_image_command_is_not_registered(self) -> None:
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             build_parser().parse_args(["predict-image"])

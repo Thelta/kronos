@@ -1,0 +1,8 @@
+{
+  "asset": "battle_cost_bg_native.png",
+  "sha256": "f7ce885b28317ce8fe86d644f96945b949b6d83d9e7d1e58fcc5b0a73c751ab1",
+  "source": "Blue Archive Combat_CostBg derived RGBA extraction",
+  "source_repository": "D:/projects/shittim",
+  "source_reference": "lib/synthetic_cards/battle_cost.py: Combat_CostBg",
+  "purpose": "Local SIFT presence confirmation for the raid COST badge; contains no numeric digit."
+}

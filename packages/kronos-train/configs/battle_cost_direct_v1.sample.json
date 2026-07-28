@@ -1,0 +1,13 @@
+{
+  "data": {
+    "webdataset_shards": ["D:\\kronos-training\\battle_cost_classification\\battle-cost-classification-*.tar"],
+    "image_width": 192,
+    "image_height": 160,
+    "batch_size": 256,
+    "num_workers": 2,
+    "pin_memory": true
+  },
+  "model": {"variant": "depthwise", "dropout": 0.1},
+  "optimizer": {"lr": 0.003, "weight_decay": 0.0001, "min_lr": 0.00001, "warmup_epochs": 1},
+  "trainer": {"epochs": 25, "patience": 5, "mixed_precision": "fp32", "output_dir": "training_runs/battle_cost_direct", "seed": 7}
+}

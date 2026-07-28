@@ -11,10 +11,13 @@ from .inference_layers import (
     YOLOModelConfig,
     YOLOModelLayer,
 )
+from .battle_cost_recognition import BattleCostModelConfig, BattleCostModelLayer
 
 
 __all__ = [
     "ArcFaceModelConfig",
+    "BattleCostModelConfig",
+    "BattleCostModelLayer",
     "CharacterArcFaceLayer",
     "Detection",
     "OCRModelLayer",

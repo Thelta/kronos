@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 
-ModelKind = Literal["character", "skill", "yolo"]
+ModelKind = Literal["character", "skill", "yolo", "battle_cost"]
 
 
 def _require_onnx_path(path: Path) -> Path:
@@ -312,6 +312,50 @@ def export_yolo_onnx(
     }
 
 
+def export_battle_cost_onnx(
+    *,
+    checkpoint_path: Path,
+    output_path: Path,
+    device_name: str,
+    opset: int,
+    dynamic_batch: bool,
+) -> dict[str, Any]:
+    import torch
+
+    from .battle_cost_model import BATTLE_COST_CLASS_COUNT, BATTLE_COST_MAX_VALUE, BATTLE_COST_MIN_VALUE
+    from .battle_cost_pipeline import load_battle_cost_checkpoint
+
+    model, config, temperature, _ = load_battle_cost_checkpoint(checkpoint_path, device_name)
+    output_path = _require_onnx_path(output_path)
+    input_height, input_width = config.data.image_height, config.data.image_width
+    dynamic_axes = {"images": {0: "batch"}, "logits": {0: "batch"}} if dynamic_batch else None
+    with torch.inference_mode():
+        torch.onnx.export(
+            model.eval(),
+            torch.zeros(1, 3, input_height, input_width, device=device_name),
+            output_path,
+            input_names=["images"], output_names=["logits"], dynamic_axes=dynamic_axes,
+            opset_version=opset, do_constant_folding=True, dynamo=False,
+        )
+    metadata = {
+        "model_kind": "battle_cost_direct",
+        "input_layout": "NCHW",
+        "input_color": "RGB",
+        "input_size": [input_width, input_height],
+        "input_scale": 1.0 / 255.0,
+        "input_mean": [0.5, 0.5, 0.5],
+        "input_std": [0.5, 0.5, 0.5],
+        "class_count": BATTLE_COST_CLASS_COUNT,
+        "value_min": BATTLE_COST_MIN_VALUE,
+        "value_max": BATTLE_COST_MAX_VALUE,
+        "temperature": temperature,
+        "output_names": ["logits"],
+        "source_checkpoint": checkpoint_path.name,
+    }
+    _add_metadata_and_validate(output_path, metadata)
+    return {"model_kind": "battle_cost_direct", "output": str(output_path.resolve()), "input_size": [input_width, input_height], "class_count": BATTLE_COST_CLASS_COUNT, "temperature": temperature, "dynamic_batch": dynamic_batch, "opset": opset}
+
+
 def export_onnx(
     *,
     kind: ModelKind,
@@ -323,7 +367,7 @@ def export_onnx(
     image_size: int | None = None,
     simplify: bool = False,
 ) -> dict[str, Any]:
-    if kind not in ("character", "skill", "yolo"):
+    if kind not in ("character", "skill", "yolo", "battle_cost"):
         raise ValueError(f"Unsupported model kind: {kind}")
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
@@ -344,6 +388,14 @@ def export_onnx(
             dynamic_batch=dynamic_batch,
             image_size=image_size,
             simplify=simplify,
+        )
+    if kind == "battle_cost":
+        return export_battle_cost_onnx(
+            checkpoint_path=checkpoint_path,
+            output_path=output_path,
+            device_name=device_name,
+            opset=opset,
+            dynamic_batch=dynamic_batch,
         )
     return export_arcface_onnx(
         kind=kind,
