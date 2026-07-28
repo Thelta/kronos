@@ -12,6 +12,7 @@ from kronos_analyzer.raid import (  # noqa: E402
     extract_raid_fields,
     find_cost_label_line,
     find_cost_value_line,
+    find_auto_line,
     parse_cost_value,
 )
 from kronos_analyzer.schemas import OCRDump, OCRLine  # noqa: E402
@@ -31,6 +32,14 @@ def make_dump(lines: list[OCRLine]) -> OCRDump:
 
 
 class RaidParsingTests(unittest.TestCase):
+    def test_find_auto_line_accepts_common_ocr_prefixes_and_pairs_with_cost(self) -> None:
+        cost = make_line("COST", [[100, 800], [150, 800], [150, 830], [100, 830]])
+        unrelated = make_line("AUTO", [[20, 200], [100, 200], [100, 240], [20, 240]])
+        actual = make_line("A AUTO", [[500, 805], [600, 805], [600, 850], [500, 850]])
+
+        self.assertIs(find_auto_line([unrelated, actual], cost), actual)
+        self.assertIsNotNone(find_auto_line([make_line("IAUTO", actual.box)], cost))
+
     def test_extract_raid_fields_reads_cost_below_cost_label(self) -> None:
         dump = make_dump([
             make_line("68,633,666/70,000,000", [[1161, 106], [1469, 106], [1469, 141], [1161, 141]]),

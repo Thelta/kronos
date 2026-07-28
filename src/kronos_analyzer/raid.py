@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 from .schemas import OCRDump, OCRLine
 
-_COST_LABEL_X = 1580.0
-_COST_LABEL_Y = 1300.0
 _MIN_COST_VALUE = -11
 _MAX_COST_VALUE = 11
 _MINUS_TRANSLATION = str.maketrans({
@@ -21,12 +20,36 @@ _MINUS_TRANSLATION = str.maketrans({
 
 
 @dataclass
+class RaidSkillResult:
+    detection_index: int
+    box_xyxy: tuple[float, float, float, float]
+    yolo_confidence: float
+    class_id: int
+    class_name: str
+    empty_probability: float
+    empty_flag: bool
+    skill_card_id: str | None
+    character_id: str | None
+    similarity: float | None
+    similarity_margin: float | None
+    selected: bool = False
+    x_slot: int | None = None
+    rejection_reason: str | None = "pending_x_slot"
+    raised_flag: bool = False
+    raised_offset_ratio: float | None = None
+
+
+@dataclass
 class RaidResult:
     boss_remaining_hp: int | None
     boss_total_hp: int | None
     timer: str
     cost: int | None = None
+    frame_brightness: float | None = None
+    brightness_state: Literal["normal", "dark"] = "normal"
+    brightness_darkened_triggered: bool = False
     brightness_recovery_triggered: bool = False
+    skills: list[RaidSkillResult] = field(default_factory=list)
 
 
 def extract_raid_fields(dump: OCRDump) -> RaidResult:
@@ -66,9 +89,10 @@ def find_timer_line(lines: list[OCRLine]) -> OCRLine | None:
         timer = extract_timer_value(line.text)
         if not timer:
             continue
-        left, top, right, _ = bounds_from_box(line.box)
-        center_x = (left + right) / 2.0
-        score = abs(center_x - 2250.0) + top
+        if not line.box:
+            continue
+        _, top, _, _ = bounds_from_box(line.box)
+        score = top
         candidates.append((score, line))
     if not candidates:
         return None
@@ -77,17 +101,55 @@ def find_timer_line(lines: list[OCRLine]) -> OCRLine | None:
 
 
 def find_cost_label_line(lines: list[OCRLine]) -> OCRLine | None:
-    candidates: list[tuple[float, OCRLine]] = []
+    candidates = find_cost_label_lines(lines)
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda line: -sum(bounds_from_box(line.box)[1::2]) / 2.0
+    )
+    return candidates[0]
+
+
+def find_cost_label_lines(lines: list[OCRLine]) -> list[OCRLine]:
+    """Return every boxed OCR line whose Latin letters normalize to COST."""
+    candidates: list[OCRLine] = []
     for line in lines:
         normalized = re.sub(r"[^A-Z]", "", line.text.upper())
         if normalized != "COST":
             continue
         if not line.box:
             continue
+        candidates.append(line)
+    return candidates
+
+
+def find_auto_line(
+    lines: list[OCRLine],
+    cost_label_line: OCRLine | None = None,
+) -> OCRLine | None:
+    cost_bounds = (
+        bounds_from_box(cost_label_line.box)
+        if cost_label_line is not None and cost_label_line.box
+        else None
+    )
+    candidates: list[tuple[float, OCRLine]] = []
+    for line in lines:
+        if not line.box:
+            continue
+        normalized = re.sub(r"[^A-Z]", "", line.text.upper())
+        if not normalized.endswith("AUTO") or len(normalized) > 6:
+            continue
         left, top, right, bottom = bounds_from_box(line.box)
-        center_x = (left + right) / 2.0
         center_y = (top + bottom) / 2.0
-        score = abs(center_x - _COST_LABEL_X) + abs(center_y - _COST_LABEL_Y)
+        if cost_bounds is None:
+            score = -center_y
+        else:
+            cost_left, cost_top, cost_right, cost_bottom = cost_bounds
+            cost_center_y = (cost_top + cost_bottom) / 2.0
+            if right <= cost_left:
+                continue
+            horizontal_penalty = max(0.0, cost_right - left) * 4.0
+            score = abs(center_y - cost_center_y) + horizontal_penalty
         candidates.append((score, line))
     if not candidates:
         return None

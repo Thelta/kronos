@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import io
 import sys
+import tarfile
 import tempfile
 import unittest
 from argparse import Namespace
@@ -31,68 +33,35 @@ from tools.raid_skill_test import (  # noqa: E402
 
 
 class RaidSkillTestScriptTests(unittest.TestCase):
-    def test_load_canonical_records_accepts_subset_none_and_missing_boxes(self) -> None:
+    def test_load_canonical_records_reads_webdataset_and_requires_both_ids(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
-            images_dir = temp_path / "images"
-            images_dir.mkdir()
-            Image.new("RGB", (12, 12), color=(255, 0, 0)).save(images_dir / "sample.png")
-            manifest_path = temp_path / "manifest.jsonl"
-            manifest_path.write_text(
-                json.dumps(
-                    {
-                        "image_path": "images/sample.png",
-                        "subset": None,
-                        "mode": "canonical",
-                        "character_id": "Skill_Portrait_Airi",
-                        "skill_card_id": "Skill_Portrait_Airi",
-                        "assist": False,
-                        "seed": 1,
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            shard_path = temp_path / "canonical.tar"
+            image_buffer = io.BytesIO()
+            Image.new("RGB", (12, 12), color=(255, 0, 0)).save(image_buffer, format="PNG")
+            with tarfile.open(shard_path, "w") as archive:
+                for name, payload in (
+                    ("nested/sample.png", image_buffer.getvalue()),
+                    ("nested/sample.json", json.dumps({"character_id": "Character_Airi", "skill_card_id": "Skill_Airi"}).encode()),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
 
-            records = load_canonical_records(manifest_path)
+            records = load_canonical_records([str(shard_path)])
 
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0].skill_card_id, "Skill_Portrait_Airi")
-
-    def test_load_canonical_records_resolves_image_paths_relative_to_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            images_dir = temp_path / "nested" / "images"
-            images_dir.mkdir(parents=True)
-            image_path = images_dir / "sample.png"
-            Image.new("RGB", (12, 12), color=(255, 0, 0)).save(image_path)
-            manifest_path = temp_path / "nested" / "manifest.jsonl"
-            manifest_path.write_text(
-                json.dumps(
-                    {
-                        "image_path": "images/sample.png",
-                        "subset": None,
-                        "mode": "canonical",
-                        "character_id": "Skill_Portrait_Airi",
-                        "skill_card_id": "Skill_Portrait_Airi",
-                        "assist": False,
-                        "seed": 1,
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
-            records = load_canonical_records(manifest_path)
-
-        self.assertEqual(records[0].image_path, image_path)
+        self.assertEqual(records[0].skill_card_id, "Skill_Airi")
+        self.assertEqual(records[0].character_id, "Character_Airi")
+        self.assertEqual(records[0].shard_path, shard_path.resolve())
+        self.assertEqual(records[0].member_name, "nested/sample.png")
 
     def test_build_top_matches_returns_highest_similarity_identity(self) -> None:
         import torch
 
         records = [
-            CanonicalImageRecord(skill_card_id="Skill_A", character_id="Skill_A", image_path=Path("a.png")),
-            CanonicalImageRecord(skill_card_id="Skill_B", character_id="Skill_B", image_path=Path("b.png")),
+            CanonicalImageRecord(skill_card_id="Skill_A", character_id="Character_A", shard_path=Path("canonical.tar"), member_name="a.png"),
+            CanonicalImageRecord(skill_card_id="Skill_B", character_id="Character_B", shard_path=Path("canonical.tar"), member_name="b.png"),
         ]
 
         matches = build_top_matches(torch.tensor([0.2, 0.9]), records, topk=2)
@@ -106,20 +75,23 @@ class RaidSkillTestScriptTests(unittest.TestCase):
         records = [
             CanonicalImageRecord(
                 skill_card_id="Skill_A",
-                character_id="Skill_A",
-                image_path=Path("a0.png"),
+                character_id="Character_A",
+                shard_path=Path("canonical.tar"),
+                member_name="a0.png",
                 render_mode="full_color",
             ),
             CanonicalImageRecord(
                 skill_card_id="Skill_A",
-                character_id="Skill_A",
-                image_path=Path("a1.png"),
+                character_id="Character_A",
+                shard_path=Path("canonical.tar"),
+                member_name="a1.png",
                 render_mode="full_color_flash",
             ),
             CanonicalImageRecord(
                 skill_card_id="Skill_B",
-                character_id="Skill_B",
-                image_path=Path("b0.png"),
+                character_id="Character_B",
+                shard_path=Path("canonical.tar"),
+                member_name="b0.png",
                 render_mode="full_color",
             ),
         ]
@@ -144,7 +116,7 @@ class RaidSkillTestScriptTests(unittest.TestCase):
             Image.new("RGB", (24, 24), color=(0, 0, 0)).save(image_path)
             runtime = SimpleNamespace(checkpoint_path=temp_path / "checkpoint.pt")
             canonical_index = CanonicalIndex(
-                records=[CanonicalImageRecord(skill_card_id="Skill_A", character_id="Skill_A", image_path=image_path)],
+                records=[CanonicalImageRecord(skill_card_id="Skill_A", character_id="Character_A", shard_path=temp_path / "canonical.tar", member_name="a.png")],
                 embeddings=None,
             )
 
@@ -154,7 +126,7 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                 detector=lambda path, threshold: [PortraitDetection(box_xyxy=(0, 0, 12, 12), confidence=0.9)],
                 runtime=runtime,
                 canonical_index=canonical_index,
-                canonical_manifest_path=temp_path / "manifest.jsonl",
+                canonical_shards=[str(temp_path / "canonical.tar")],
                 yolo_weights_path=temp_path / "weights.pt",
                 topk=3,
                 conf_threshold=0.25,
@@ -211,7 +183,7 @@ class RaidSkillTestScriptTests(unittest.TestCase):
             Image.new("RGB", (40, 40), color=(32, 64, 96)).save(image_path)
             runtime = SimpleNamespace(checkpoint_path=temp_path / "checkpoint.pt")
             canonical_index = CanonicalIndex(
-                records=[CanonicalImageRecord(skill_card_id="Skill_A", character_id="Skill_A", image_path=image_path)],
+                records=[CanonicalImageRecord(skill_card_id="Skill_A", character_id="Character_A", shard_path=temp_path / "canonical.tar", member_name="a.png")],
                 embeddings=None,
             )
             overlay_calls: list[tuple[Path, int]] = []
@@ -222,7 +194,7 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                 detector=lambda path, threshold: [PortraitDetection(box_xyxy=(5, 6, 20, 22), confidence=0.77)],
                 runtime=runtime,
                 canonical_index=canonical_index,
-                canonical_manifest_path=temp_path / "manifest.jsonl",
+                canonical_shards=[str(temp_path / "canonical.tar")],
                 yolo_weights_path=temp_path / "weights.pt",
                 topk=2,
                 conf_threshold=0.25,
@@ -236,8 +208,9 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                         {
                             "rank": 1,
                             "skill_card_id": "Skill_A",
-                            "character_id": "Skill_A",
-                            "canonical_image_path": str(image_path.resolve()),
+                            "character_id": "Character_A",
+                            "canonical_shard_path": str((temp_path / "canonical.tar").resolve()),
+                            "canonical_member_name": "a.png",
                             "similarity": 0.99,
                         }
                     ],
@@ -273,7 +246,7 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                 glob="*.png",
                 yolo_weights=temp_path / "weights.pt",
                 skill_checkpoint=temp_path / "checkpoint.pt",
-                canonical_manifest=temp_path / "manifest.jsonl",
+                canonical_shards=[str(temp_path / "canonical.tar")],
                 device="cpu",
                 topk=2,
                 conf_threshold=0.25,
@@ -290,8 +263,8 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                     resolved_device_name="cpu",
                     checkpoint_path=Path(checkpoint),
                 )
-                original_module.load_canonical_records = lambda manifest: [
-                    CanonicalImageRecord(skill_card_id="Skill_A", character_id="Skill_A", image_path=input_dir / "a.png")
+                original_module.load_canonical_records = lambda shards: [
+                    CanonicalImageRecord(skill_card_id="Skill_A", character_id="Character_A", shard_path=temp_path / "canonical.tar", member_name="a.png")
                 ]
                 original_module.build_canonical_index = lambda records, runtime: CanonicalIndex(records=records, embeddings=None)
                 original_module.create_yolo_detector = lambda weights, device_name: (lambda image_path, conf_threshold: [])

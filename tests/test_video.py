@@ -9,7 +9,7 @@ from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -18,12 +18,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from kronos_analyzer.character_select import StudentResult  # noqa: E402
+from kronos_analyzer.analysis_reader import load_video_analysis  # noqa: E402
+from kronos_analyzer.config import RaidSkillConfig  # noqa: E402
 from kronos_analyzer.cli import detect_scene_details, format_scene_detection_reason, handle_analyze_video  # noqa: E402
 from kronos_analyzer.ocr_engine import OCRRun  # noqa: E402
-from kronos_analyzer.raid import RaidResult  # noqa: E402
+from kronos_analyzer.raid import RaidResult, RaidSkillResult  # noqa: E402
 from kronos_analyzer.result import ResultSceneResult  # noqa: E402
 from kronos_analyzer.schemas import OCRDump, OCRLine  # noqa: E402
 from kronos_analyzer.session_aggregator import SceneObservation, SessionSummary, TeamSegmentSummary  # noqa: E402
+from kronos_analyzer.skill_viewer import VideoAnalysisDatabase, _diagnostic_regions  # noqa: E402
 from kronos_analyzer.video import (  # noqa: E402
     ANALYSIS_FRAME_INTERVAL_MS,
     PyAVVideoSource,
@@ -41,10 +44,12 @@ class FakeFrame:
         self.pts = pts
         self.time_base = time_base
         self._array = array
+        self.to_ndarray_calls = 0
 
     def to_ndarray(self, format: str):
         if format != "bgr24":
             raise AssertionError(f"Unexpected format: {format}")
+        self.to_ndarray_calls += 1
         return self._array
 
 
@@ -98,6 +103,38 @@ class FakeVideoSource:
         yield from self._frames
 
 
+class FakeRaidSkillAnalyzer:
+    config = RaidSkillConfig()
+
+    def artifact_metadata(self):
+        return SimpleNamespace(
+            yolo_model_sha256="yolo-hash",
+            skill_model_sha256="skill-hash",
+            canonical_source_sha256="source-hash",
+            canonical_cache_schema_version=2,
+            embedding_dim=2,
+            image_size=224,
+            input_layout="NCHW",
+            input_color="RGB",
+            input_mean=(0.485, 0.456, 0.406),
+            input_std=(0.229, 0.224, 0.225),
+            yolo_active_providers=("CPUExecutionProvider",),
+            skill_active_providers=("CPUExecutionProvider",),
+        )
+
+    def analyze_frame(self, image, roi_xyxy, **kwargs):
+        return ()
+
+
+class FakeBattleCostClassifier:
+    def artifact_metadata(self):
+        return {
+            "model_sha256": "battle-cost-hash",
+            "active_providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            "acceptance_policy": {"min_value": -5, "max_value": 11},
+        }
+
+
 def make_dump(text: str) -> OCRDump:
     return OCRDump(
         image="frame.png",
@@ -108,6 +145,37 @@ def make_dump(text: str) -> OCRDump:
 
 
 class VideoPipelineTests(unittest.TestCase):
+    def test_viewer_exposes_classifier_cost_roi(self) -> None:
+        regions = _diagnostic_regions({
+            "fields": [{
+                "name": "cost",
+                "selected_source": "classifier",
+                "region_xyxy": [1168, 891, 1266, 973],
+            }],
+        })
+        self.assertEqual(
+            regions,
+            [{"name": "cost classifier", "xyxy": [1168, 891, 1266, 973]}],
+        )
+
+    def test_viewer_exposes_cost_localizer_search_and_projected_badge(self) -> None:
+        regions = _diagnostic_regions({
+            "fields": [{
+                "name": "cost",
+                "localizer": {
+                    "search_region_xyxy": [1114, 829, 1316, 1026],
+                    "badge_box": [1174, 892, 1251, 972],
+                },
+            }],
+        })
+        self.assertEqual(
+            regions,
+            [
+                {"name": "cost local search", "xyxy": [1114, 829, 1316, 1026]},
+                {"name": "cost localized badge", "xyxy": [1174, 892, 1251, 972]},
+            ],
+        )
+
     def test_pyav_iter_frames_uses_pts_and_time_base(self) -> None:
         frames = [
             FakeFrame(pts=0, time_base=Fraction(1, 1000), array=np.zeros((2, 2, 3), dtype=np.uint8)),
@@ -123,6 +191,9 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual([frame.frame_index for frame in decoded], [0, 1])
         self.assertEqual([frame.video_time_ms for frame in decoded], [0, 40])
         self.assertEqual(decoded[0].image_name, "sample.frame_000000.png")
+        self.assertEqual([frame.to_ndarray_calls for frame in frames], [0, 0])
+        np.testing.assert_array_equal(decoded[0].materialize_image(), frames[0]._array)
+        self.assertEqual([frame.to_ndarray_calls for frame in frames], [1, 0])
 
     def test_pyav_iter_frames_falls_back_when_later_pts_missing(self) -> None:
         frames = [
@@ -234,10 +305,97 @@ class VideoPipelineTests(unittest.TestCase):
     def test_detect_scene_details_reports_matched_keywords(self) -> None:
         detection = detect_scene_details(make_dump("battle boss total damage pause"))
 
+        self.assertEqual(detection.scene, "raid_pause")
+        self.assertIsNone(detection.failure_reason)
+        self.assertIn("raid", detection.matched_keywords)
+        self.assertIn("raid_pause", detection.matched_keywords)
+        self.assertIn("selected=raid_pause", format_scene_detection_reason(detection))
+
+    def test_character_select_confirmation_dialog_is_skipped(self) -> None:
+        detection = detect_scene_details(make_dump("総力戦編成 OK キャンセル"))
+
         self.assertIsNone(detection.scene)
-        self.assertEqual(detection.failure_reason, "disabled")
-        self.assertEqual(detection.matched_keywords, {})
-        self.assertIn("reason=disabled", format_scene_detection_reason(detection))
+        self.assertEqual(
+            detection.failure_reason,
+            "character_select_confirmation_dialog",
+        )
+
+    def test_detect_scene_details_detects_victory_and_defeat_results(self) -> None:
+        victory = detect_scene_details(make_dump("Battle Complete"))
+        defeat = detect_scene_details(make_dump("DEFEAT"))
+
+        self.assertEqual(victory.scene, "result")
+        self.assertEqual(defeat.scene, "result")
+
+    def test_pause_without_another_raid_cue_is_not_a_raid(self) -> None:
+        detection = detect_scene_details(make_dump("PAUSE"))
+
+        self.assertIsNone(detection.scene)
+
+    def test_notification_is_authoritative_without_another_raid_cue(self) -> None:
+        detection = detect_scene_details(make_dump("通知"))
+
+        self.assertEqual(detection.scene, "raid_notification")
+        self.assertEqual(
+            detection.matched_keywords["raid_notification"][0]["keyword"],
+            "通知",
+        )
+        self.assertIn(
+            "selected=raid_notification",
+            format_scene_detection_reason(detection),
+        )
+
+    def test_notification_takes_priority_over_raid_and_result_cues(self) -> None:
+        detection = detect_scene_details(
+            make_dump("通知 BATTLE BOSS Battle Complete")
+        )
+
+        self.assertEqual(detection.scene, "raid_notification")
+
+    def test_pause_observation_skips_raid_tracker(self) -> None:
+        tracker = SimpleNamespace(
+            extract=lambda *args, **kwargs: self.fail("pause invoked raid tracker")
+        )
+        observation = build_scene_observation(
+            frame_index=12,
+            video_time_ms=2400,
+            dump=make_dump("BATTLE BOSS PAUSE"),
+            image_array=np.zeros((8, 8, 3), dtype=np.uint8),
+            engine=FakeEngine(),
+            image_stem="pause",
+            detected_scene="raid_pause",
+            raid_tracker=tracker,
+        )
+
+        self.assertEqual(observation.scene, "raid_pause")
+        self.assertIsNone(observation.raid)
+        event = build_video_analysis_event(observation=observation, combined_text="PAUSE")
+        self.assertEqual(event.scene_payload, {"paused": True})
+
+    def test_notification_observation_skips_raid_tracker(self) -> None:
+        tracker = SimpleNamespace(
+            extract=lambda *args, **kwargs: self.fail(
+                "notification invoked raid tracker"
+            )
+        )
+        observation = build_scene_observation(
+            frame_index=2688,
+            video_time_ms=44_800,
+            dump=make_dump("通知"),
+            image_array=np.zeros((8, 8, 3), dtype=np.uint8),
+            engine=FakeEngine(),
+            image_stem="notification",
+            detected_scene="raid_notification",
+            raid_tracker=tracker,
+        )
+
+        self.assertEqual(observation.scene, "raid_notification")
+        self.assertIsNone(observation.raid)
+        event = build_video_analysis_event(
+            observation=observation,
+            combined_text="通知",
+        )
+        self.assertEqual(event.scene_payload, {"notification": True})
 
     def test_analyze_video_logs_scene_change_reason(self) -> None:
         frames = [
@@ -273,11 +431,20 @@ class VideoPipelineTests(unittest.TestCase):
                         SimpleNamespace(scene=None, matched_keywords={}, matched_scenes=[], failure_reason="disabled"),
                     ],
                 ):
-                    analyze_video(
+                    result = analyze_video(
                         video_path=video_path,
                         engine=engine,
+                        raid_skill_analyzer=FakeRaidSkillAnalyzer(),
+                        analysis_path=Path(temp_dir) / "analysis.duckdb",
                         video_source=FakeVideoSource(frames),
                     )
+            database = VideoAnalysisDatabase(result.analysis_path)
+            try:
+                stored_events = database.events()
+            finally:
+                database.close()
+            self.assertEqual([event.scene for event in stored_events], ["raid", None])
+            self.assertEqual(stored_events[1].scene_detection["failure_reason"], "disabled")
 
         joined = "\n".join(captured.output)
         self.assertIn("Scene changed at frame=0", joined)
@@ -285,6 +452,11 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertIn("from=raid to=none", joined)
         self.assertIn("reason=disabled", joined)
         self.assertIn("text_excerpt=", joined)
+        self.assertIn("Frame timing frame=0", joined)
+        self.assertIn("ocr_ms=", joined)
+        self.assertIn("scene_detection_ms=", joined)
+        self.assertIn("scene_processing_ms=", joined)
+        self.assertIn("total_ms=", joined)
 
     def test_analyze_video_wraps_frame_context_on_processing_failure(self) -> None:
         frames = [
@@ -299,33 +471,45 @@ class VideoPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             video_path = Path(temp_dir) / "raid.webm"
             video_path.write_bytes(b"video")
+            analysis_path = Path(temp_dir) / "analysis.duckdb"
+            analysis_path.write_bytes(b"existing")
 
             with self.assertRaisesRegex(RuntimeError, r"frame=419.*raid\.frame_000419\.png"):
                 analyze_video(
                     video_path=video_path,
                     engine=FailingEngine(),
+                    raid_skill_analyzer=FakeRaidSkillAnalyzer(),
+                    analysis_path=analysis_path,
                     video_source=FakeVideoSource(frames),
                 )
+            self.assertEqual(analysis_path.read_bytes(), b"existing")
+            self.assertEqual(list(Path(temp_dir).glob(".analysis.duckdb.*.tmp")), [])
 
     def test_analyze_video_samples_at_five_fps_before_ocr(self) -> None:
+        materialized_frames: list[int] = []
+
+        def load_frame(frame_index: int):
+            materialized_frames.append(frame_index)
+            return np.zeros((4, 4, 3), dtype=np.uint8)
+
         frames = [
             VideoFrame(
                 frame_index=0,
                 video_time_ms=0,
                 image_name="raid.frame_000000.png",
-                image_array=np.zeros((4, 4, 3), dtype=np.uint8),
+                _image_loader=lambda: load_frame(0),
             ),
             VideoFrame(
                 frame_index=1,
                 video_time_ms=100,
                 image_name="raid.frame_000001.png",
-                image_array=np.zeros((4, 4, 3), dtype=np.uint8),
+                _image_loader=lambda: load_frame(1),
             ),
             VideoFrame(
                 frame_index=2,
                 video_time_ms=ANALYSIS_FRAME_INTERVAL_MS,
                 image_name="raid.frame_000002.png",
-                image_array=np.zeros((4, 4, 3), dtype=np.uint8),
+                _image_loader=lambda: load_frame(2),
             ),
         ]
         engine = FakeEngine(
@@ -348,8 +532,82 @@ class VideoPipelineTests(unittest.TestCase):
                 result = analyze_video(
                     video_path=video_path,
                     engine=engine,
+                    raid_skill_analyzer=FakeRaidSkillAnalyzer(),
+                    battle_cost_classifier=FakeBattleCostClassifier(),
+                    analysis_path=Path(temp_dir) / "analysis.duckdb",
                     video_source=FakeVideoSource(frames),
                 )
+            self.assertEqual(result.analysis_path, str(Path(temp_dir) / "analysis.duckdb"))
+            self.assertTrue(Path(result.analysis_path).is_file())
+
+            import duckdb
+
+            connection = duckdb.connect(result.analysis_path, read_only=True)
+            detection_count = connection.execute(
+                "SELECT detection_count FROM analysis_run"
+            ).fetchone()[0]
+            schema_version = connection.execute(
+                "SELECT schema_version FROM analysis_run"
+            ).fetchone()[0]
+            battle_cost_artifact = json.loads(connection.execute(
+                "SELECT battle_cost_artifact_json FROM analysis_run"
+            ).fetchone()[0])
+            event_frames = connection.execute(
+                "SELECT frame_index FROM frame_events ORDER BY frame_index"
+            ).fetchall()
+            connection.close()
+            self.assertEqual(detection_count, 0)
+            self.assertEqual(schema_version, 9)
+            self.assertEqual(battle_cost_artifact["model_sha256"], "battle-cost-hash")
+            self.assertEqual(event_frames, [(0,), (2,)])
+            database = VideoAnalysisDatabase(result.analysis_path)
+            try:
+                stored_events = database.events()
+                viewer_frames = database.frames()
+                viewer_metadata = database.metadata()
+            finally:
+                database.close()
+            self.assertEqual([event.frame_index for event in stored_events], [0, 2])
+            self.assertEqual([frame.frame_index for frame in viewer_frames], [0, 2])
+            self.assertEqual(
+                viewer_metadata.battle_cost_artifact["model_sha256"], "battle-cost-hash"
+            )
+            self.assertEqual([frame.scene for frame in viewer_frames], ["raid", "result"])
+            self.assertEqual(stored_events[0].scene, "raid")
+            self.assertTrue(stored_events[0].ocr_lines)
+            self.assertEqual(
+                stored_events[0].scene_diagnostics["fields"][0]["name"],
+                "boss_hp",
+            )
+            cost_diagnostics = next(
+                field
+                for field in stored_events[0].scene_diagnostics["fields"]
+                if field["name"] == "cost"
+            )
+            self.assertEqual(
+                cost_diagnostics["color_evidence"]["state"], "unknown"
+            )
+            self.assertIsNone(cost_diagnostics["local_detection_candidates"])
+            self.assertEqual(cost_diagnostics["selected_source"], "missing")
+            self.assertEqual(stored_events[1].scene, "result")
+            self.assertEqual(
+                stored_events[1].scene_payload,
+                {
+                    "outcome": "victory",
+                    "ranking_point": None,
+                    "battle_time_ms": 10_000,
+                },
+            )
+            loaded = load_video_analysis(result.analysis_path)
+            raid_observation = next(
+                item for item in loaded.observations if item.scene == "raid"
+            )
+            self.assertIsNotNone(raid_observation.raid_field_evidence)
+            assert raid_observation.raid_field_evidence is not None
+            self.assertEqual(
+                raid_observation.raid_field_evidence["boss_hp"].selected_source,
+                "missing",
+            )
 
         self.assertEqual(
             engine.calls,
@@ -358,7 +616,53 @@ class VideoPipelineTests(unittest.TestCase):
                 ("run", "raid.frame_000002.png"),
             ],
         )
-        self.assertEqual([event.frame_index for event in result.events], [0, 2])
+        self.assertEqual(result.sampled_frame_count, 2)
+        self.assertEqual(materialized_frames, [0, 2])
+
+    def test_analyze_video_persists_defeat_result_payload(self) -> None:
+        frames = [
+            VideoFrame(
+                frame_index=0,
+                video_time_ms=0,
+                image_name="raid.frame_000000.png",
+                image_array=np.zeros((4, 4, 3), dtype=np.uint8),
+            ),
+        ]
+        engine = FakeEngine(dumps=[make_dump("DEFEAT 戦闘時間 01:23.456")])
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = Path(temp_dir) / "raid.webm"
+            video_path.write_bytes(b"video")
+            with patch(
+                "kronos_analyzer.cli.detect_scene_details",
+                return_value=SimpleNamespace(
+                    scene="result",
+                    matched_keywords={},
+                    matched_scenes=["result"],
+                    failure_reason=None,
+                ),
+            ):
+                result = analyze_video(
+                    video_path=video_path,
+                    engine=engine,
+                    raid_skill_analyzer=FakeRaidSkillAnalyzer(),
+                    analysis_path=Path(temp_dir) / "analysis.duckdb",
+                    video_source=FakeVideoSource(frames),
+                )
+            database = VideoAnalysisDatabase(result.analysis_path)
+            try:
+                stored_events = database.events()
+            finally:
+                database.close()
+
+        self.assertEqual(
+            stored_events[0].scene_payload,
+            {
+                "outcome": "defeat",
+                "ranking_point": None,
+                "battle_time_ms": 83_456,
+            },
+        )
 
     def test_handle_analyze_video_writes_session_and_events_without_per_frame_artifacts(self) -> None:
         session = SessionSummary(
@@ -388,7 +692,7 @@ class VideoPipelineTests(unittest.TestCase):
             session_best_damage=100,
             session_final_damage=100,
             ranking_point=12345,
-            result_timer_text="00:10.000",
+            result_battle_time_ms=10_000,
             result_video_time_ms=1000,
             warnings=[],
         )
@@ -410,27 +714,64 @@ class VideoPipelineTests(unittest.TestCase):
             args = argparse.Namespace(
                 input=str(input_path),
                 output=str(output_dir),
+                raid_skill_yolo_model=temp_path / "yolo.onnx",
+                raid_skill_model=temp_path / "skill.onnx",
+                raid_skill_cache=temp_path / "canonical.duckdb",
+                battle_cost_model=temp_path / "battle-cost.onnx",
+                battle_cost_provider="cpu",
+                battle_cost_device_id=0,
+                battle_cost_source="classifier",
+                battle_cost_known_threshold=0.95,
+                battle_cost_unknown_threshold=0.95,
+                battle_cost_min_value=-5,
+                battle_cost_max_value=11,
             )
 
+            initialization_order: list[str] = []
             with (
-                patch("kronos_analyzer.cli.create_ocr_engine", return_value=FakeEngine()),
+                patch(
+                    "kronos_analyzer.cli.prepare_ocr_tensorrt_caches",
+                    side_effect=lambda config: initialization_order.append("prepare_ocr"),
+                ),
+                patch(
+                    "kronos_analyzer.cli.create_ocr_engine",
+                    side_effect=lambda config: initialization_order.append("create_ocr")
+                    or FakeEngine(),
+                ),
+                patch(
+                    "kronos_analyzer.raid_skills.create_raid_skill_analyzer",
+                    side_effect=lambda **kwargs: initialization_order.append("create_raid")
+                    or FakeRaidSkillAnalyzer(),
+                ),
+                patch(
+                    "kronos_analyzer.cli.BattleCostModelLayer",
+                    side_effect=lambda config: initialization_order.append("create_cost")
+                    or MagicMock(),
+                ),
                 patch(
                     "kronos_analyzer.cli.analyze_video",
-                    return_value=VideoAnalysisResult(session=session, events=events),
-                ),
+                    return_value=VideoAnalysisResult(
+                        analysis_path=str(output_dir / "raid.analysis.duckdb"),
+                        decoded_frame_count=1,
+                        sampled_frame_count=1,
+                        resolved_event_count=1,
+                        skill_detection_count=0,
+                    ),
+                ) as analyze_video_mock,
             ):
                 exit_code = handle_analyze_video(args)
 
             self.assertEqual(exit_code, 0)
-            self.assertTrue((output_dir / "raid.session.json").exists())
-            self.assertTrue((output_dir / "raid.events.json").exists())
+            self.assertEqual(
+                initialization_order,
+                ["prepare_ocr", "create_ocr", "create_raid", "create_cost"],
+            )
+            self.assertEqual(
+                analyze_video_mock.call_args.kwargs["battle_cost_source"], "classifier"
+            )
+            self.assertFalse((output_dir / "raid.session.json").exists())
+            self.assertFalse((output_dir / "raid.events.json").exists())
             self.assertFalse((output_dir / "raid_01.json").exists())
-
-            session_payload = json.loads((output_dir / "raid.session.json").read_text(encoding="utf-8"))
-            events_payload = json.loads((output_dir / "raid.events.json").read_text(encoding="utf-8"))
-            self.assertEqual(session_payload["ranking_point"], 12345)
-            self.assertEqual(events_payload[0]["scene"], "raid")
-            self.assertEqual(events_payload[0]["scene_payload"]["cost"], 3)
 
     def test_build_video_analysis_event_includes_raid_cost(self) -> None:
         observation = SceneObservation(
@@ -443,6 +784,21 @@ class VideoPipelineTests(unittest.TestCase):
                 timer="00:50.000",
                 cost=11,
                 brightness_recovery_triggered=True,
+                skills=[
+                    RaidSkillResult(
+                        detection_index=0,
+                        box_xyxy=(100.0, 200.0, 300.0, 400.0),
+                        yolo_confidence=0.9,
+                        class_id=0,
+                        class_name="portrait",
+                        empty_probability=0.1,
+                        empty_flag=False,
+                        skill_card_id="Skill_A",
+                        character_id="Character_A",
+                        similarity=0.8,
+                        similarity_margin=0.3,
+                    )
+                ],
             ),
         )
 
@@ -453,6 +809,8 @@ class VideoPipelineTests(unittest.TestCase):
 
         self.assertEqual(event.scene_payload["cost"], 11)
         self.assertTrue(event.scene_payload["brightness_recovery_triggered"])
+        self.assertEqual(event.scene_payload["skills"][0]["skill_card_id"], "Skill_A")
+        self.assertNotIn("embedding", event.scene_payload["skills"][0])
 
     def test_video_pipeline_emits_brightness_recovery_trigger_on_first_bright_raid_frame(self) -> None:
         frames = [
@@ -495,12 +853,20 @@ class VideoPipelineTests(unittest.TestCase):
                     SimpleNamespace(scene="raid", matched_keywords={}, matched_scenes=["raid"], failure_reason=None),
                 ],
             ):
-                result = analyze_video(video_path=video_path, engine=engine, video_source=source)
-
-        self.assertEqual(len(result.events), 3)
-        self.assertFalse(result.events[0].scene_payload["brightness_recovery_triggered"])
-        self.assertTrue(result.events[1].scene_payload["brightness_recovery_triggered"])
-        self.assertFalse(result.events[2].scene_payload["brightness_recovery_triggered"])
+                result = analyze_video(
+                    video_path=video_path,
+                    engine=engine,
+                    raid_skill_analyzer=FakeRaidSkillAnalyzer(),
+                    analysis_path=Path(temp_dir) / "analysis.duckdb",
+                    video_source=source,
+                )
+            import duckdb
+            connection = duckdb.connect(result.analysis_path, read_only=True)
+            triggers = connection.execute(
+                "SELECT brightness_recovery_triggered FROM frame_events ORDER BY frame_index"
+            ).fetchall()
+            connection.close()
+        self.assertEqual(triggers, [(False,), (True,), (False,)])
 
     def test_video_pipeline_with_fake_source_feeds_session_aggregator(self) -> None:
         frames = [
@@ -530,12 +896,16 @@ class VideoPipelineTests(unittest.TestCase):
                     SimpleNamespace(scene="result", matched_keywords={}, matched_scenes=["result"], failure_reason=None),
                 ],
             ):
-                result = analyze_video(video_path=video_path, engine=engine, video_source=source)
+                result = analyze_video(
+                    video_path=video_path,
+                    engine=engine,
+                    raid_skill_analyzer=FakeRaidSkillAnalyzer(),
+                    analysis_path=Path(temp_dir) / "analysis.duckdb",
+                    video_source=source,
+                )
 
-        self.assertIsNotNone(result.session)
-        assert result.session is not None
-        self.assertEqual(result.session.resolved_phases, ["raid", "result"])
-        self.assertGreaterEqual(len(result.events), 2)
+        self.assertEqual(result.resolved_event_count, 3)
+        self.assertEqual(result.sampled_frame_count, 3)
         self.assertEqual(engine.calls[0], ("run", "raid.frame_000000.png"))
 
 

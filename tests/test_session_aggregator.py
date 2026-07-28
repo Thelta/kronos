@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from unittest.mock import patch
 
 from kronos_analyzer.character_select import StudentResult  # noqa: E402
-from kronos_analyzer.raid import RaidResult  # noqa: E402
+from kronos_analyzer.raid import RaidResult, RaidSkillResult  # noqa: E402
 from kronos_analyzer.result import ResultSceneResult  # noqa: E402
 from kronos_analyzer.session_aggregator import (  # noqa: E402
     SceneObservation,
@@ -48,6 +48,10 @@ def make_raid(
     remaining_hp: int | None,
     total_hp: int | None = 1000,
     cost: int | None = None,
+    skills: list[RaidSkillResult] | None = None,
+    brightness_state: str = "normal",
+    brightness_darkened_triggered: bool = False,
+    brightness_recovery_triggered: bool = False,
 ) -> SceneObservation:
     return SceneObservation(
         frame_index=frame_index,
@@ -58,18 +62,56 @@ def make_raid(
             boss_total_hp=total_hp,
             timer=timer,
             cost=cost,
+            brightness_state=brightness_state,
+            brightness_darkened_triggered=brightness_darkened_triggered,
+            brightness_recovery_triggered=brightness_recovery_triggered,
+            skills=skills or [],
         ),
     )
 
 
-def make_result(frame_index: int, video_time_ms: int, ranking_point: int = 12345, timer: str = "00:10.000") -> SceneObservation:
+def make_skill(
+    identity: str,
+    similarity: float,
+    *,
+    detection_index: int = 0,
+    empty: bool = False,
+    raised: bool = False,
+) -> RaidSkillResult:
+    return RaidSkillResult(
+        detection_index=detection_index,
+        box_xyxy=(0.0, 0.0, 1.0, 1.0),
+        yolo_confidence=0.9,
+        class_id=0,
+        class_name="portrait",
+        empty_probability=0.9 if empty else 0.1,
+        empty_flag=empty,
+        skill_card_id=identity,
+        character_id=identity.replace("Skill", "Character"),
+        similarity=similarity,
+        similarity_margin=0.1,
+        selected=True,
+        x_slot=detection_index % 3,
+        rejection_reason=None,
+        raised_flag=raised,
+        raised_offset_ratio=0.25 if raised else None,
+    )
+
+
+def make_result(
+    frame_index: int,
+    video_time_ms: int,
+    ranking_point: int | None = 12345,
+    battle_time_ms: int | None = 10_000,
+) -> SceneObservation:
     return SceneObservation(
         frame_index=frame_index,
         video_time_ms=video_time_ms,
         scene="result",
         result=ResultSceneResult(
+            outcome="victory" if ranking_point is not None else "unknown",
             ranking_point=ranking_point,
-            timer=timer,
+            battle_time_ms=battle_time_ms,
         ),
     )
 
@@ -79,6 +121,138 @@ class SessionAggregatorTests(unittest.TestCase):
         patcher = patch("kronos_analyzer.session_aggregator._load_student_names", return_value=[])
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_pause_does_not_create_a_raid_gap_or_timeline_sample(self) -> None:
+        summary = aggregate_session(
+            [
+                make_raid(1, 1000, "00:50.000", 1000),
+                SceneObservation(2, 1200, "raid_pause"),
+                make_raid(3, 1400, "00:49.000", 900),
+            ]
+        )
+
+        assert summary is not None
+        self.assertEqual(len(summary.team_segments), 1)
+        self.assertEqual(
+            [sample.frame_index for sample in summary.team_segments[0].raid_timeline],
+            [1, 3],
+        )
+
+    def test_notification_does_not_create_a_raid_gap_or_timeline_sample(self) -> None:
+        summary = aggregate_session(
+            [
+                make_raid(1, 1000, "00:50.000", 1000),
+                SceneObservation(2, 1200, "raid_notification"),
+                make_raid(3, 1400, "00:49.000", 900),
+            ]
+        )
+
+        assert summary is not None
+        self.assertEqual(len(summary.team_segments), 1)
+        self.assertEqual(
+            [sample.frame_index for sample in summary.team_segments[0].raid_timeline],
+            [1, 3],
+        )
+
+    def test_brightness_periods_include_dark_frames_and_final_tail(self) -> None:
+        summary = aggregate_session(
+            [
+                make_raid(
+                    1,
+                    1000,
+                    "00:50.000",
+                    1000,
+                    skills=[
+                        make_skill("Skill_A", 0.9, detection_index=0),
+                        make_skill("Skill_B", 0.9, detection_index=1),
+                        make_skill("Skill_C", 0.9, detection_index=2),
+                    ],
+                ),
+                make_raid(
+                    2,
+                    1200,
+                    "00:49.000",
+                    950,
+                    skills=[
+                        make_skill("Skill_A", 0.9, detection_index=0),
+                        make_skill("Skill_B", 0.9, detection_index=1, raised=True),
+                        make_skill("Skill_C", 0.9, detection_index=2),
+                    ],
+                    brightness_state="dark",
+                    brightness_darkened_triggered=True,
+                ),
+                make_raid(
+                    3,
+                    1400,
+                    "00:48.000",
+                    900,
+                    skills=[
+                        make_skill("Skill_D", 0.9, detection_index=0),
+                        make_skill("Skill_B", 0.9, detection_index=1),
+                        make_skill("Skill_C", 0.9, detection_index=2),
+                    ],
+                    brightness_recovery_triggered=True,
+                ),
+                make_raid(
+                    4,
+                    1600,
+                    "00:47.000",
+                    850,
+                    skills=[
+                        make_skill("Skill_E", 0.9, detection_index=0),
+                        make_skill("Skill_B", 0.9, detection_index=1),
+                        make_skill("Skill_C", 0.9, detection_index=2),
+                    ],
+                ),
+            ]
+        )
+
+        assert summary is not None
+        segment = summary.team_segments[0]
+        self.assertEqual(len(segment.brightness_periods), 2)
+        completed, tail = segment.brightness_periods
+        self.assertTrue(completed.completed)
+        self.assertEqual(completed.dark_started_at_frame_index, 2)
+        self.assertEqual(completed.recovered_at_frame_index, 3)
+        self.assertEqual(completed.raised_x_slot, 1)
+        self.assertEqual(completed.raised_skill_card_id, "Skill_B")
+        self.assertFalse(tail.completed)
+        self.assertEqual((tail.started_at_frame_index, tail.ended_at_frame_index), (4, 4))
+        identities = {item.skill_card_id: item for item in segment.skill_identities}
+        self.assertIn("Skill_E", identities)
+        self.assertEqual(identities["Skill_B"].raised_period_count, 1)
+        self.assertEqual(identities["Skill_B"].raised_frame_count, 1)
+
+    def test_stable_slot_runs_rank_one_frame_stray_below_six_roster_cards(self) -> None:
+        observations = []
+        for frame_index in range(1, 8):
+            if frame_index <= 3:
+                identities = ("Skill_A", "Skill_B", "Skill_C")
+            elif frame_index <= 6:
+                identities = ("Skill_D", "Skill_E", "Skill_F")
+            else:
+                identities = ("Skill_Stray", "Skill_E", "Skill_F")
+            observations.append(
+                make_raid(
+                    frame_index,
+                    frame_index * 200,
+                    f"00:{51 - frame_index:02d}.000",
+                    1000 - frame_index,
+                    skills=[
+                        make_skill(identity, 0.9, detection_index=slot)
+                        for slot, identity in enumerate(identities)
+                    ],
+                )
+            )
+
+        summary = aggregate_session(observations)
+
+        assert summary is not None
+        identities = [
+            item.skill_card_id for item in summary.team_segments[0].skill_identities
+        ]
+        self.assertEqual(len(identities), 6)
+        self.assertNotIn("Skill_Stray", identities)
 
     def test_no_raid_observations_returns_none(self) -> None:
         summary = aggregate_session(
@@ -107,6 +281,7 @@ class SessionAggregatorTests(unittest.TestCase):
         self.assertEqual(len(summary.team_segments), 1)
         self.assertEqual(summary.team_segments[0].segment_label, "team_1")
         self.assertEqual(summary.ranking_point, 12345)
+        self.assertEqual(summary.result_battle_time_ms, 10_000)
         self.assertEqual(summary.warnings, [])
 
     def test_raid_timer_reset_creates_second_anonymous_team_segment(self) -> None:
@@ -192,6 +367,66 @@ class SessionAggregatorTests(unittest.TestCase):
 
         assert summary is not None
         self.assertEqual(summary.team_segments[0].raid_timeline[0].cost, -11)
+
+    def test_each_team_summarizes_top_six_skill_identities(self) -> None:
+        abc = [
+            make_skill("Skill_A", 0.8, detection_index=0),
+            make_skill("Skill_B", 0.7, detection_index=1),
+            make_skill("Skill_C", 0.6, detection_index=2),
+        ]
+        abc_again = [
+            make_skill("Skill_A", 0.9, detection_index=0),
+            make_skill("Skill_B", 0.9, detection_index=1),
+            make_skill("Skill_C", 0.8, detection_index=2),
+        ]
+        def_skills = [
+            make_skill("Skill_D", 0.75, detection_index=0),
+            make_skill("Skill_E", 0.85, detection_index=1),
+            make_skill("Skill_F", 0.65, detection_index=2),
+        ]
+        summary = aggregate_session(
+            [
+                make_raid(1, 1000, "00:50.000", 1000, skills=abc),
+                make_raid(
+                    2,
+                    2000,
+                    "00:48.000",
+                    900,
+                    skills=abc_again,
+                    brightness_state="dark",
+                    brightness_darkened_triggered=True,
+                ),
+                make_raid(
+                    3,
+                    3000,
+                    "00:46.000",
+                    850,
+                    skills=def_skills,
+                    brightness_recovery_triggered=True,
+                ),
+                make_raid(
+                    4,
+                    4000,
+                    "00:54.000",
+                    800,
+                    skills=[make_skill("Skill_H", 0.75, detection_index=0)],
+                ),
+                make_result(5, 5000),
+            ]
+        )
+
+        assert summary is not None
+        team_1, team_2 = summary.team_segments
+        self.assertEqual(
+            [item.skill_card_id for item in team_1.skill_identities],
+            ["Skill_A", "Skill_B", "Skill_C", "Skill_E", "Skill_D", "Skill_F"],
+        )
+        self.assertEqual([item.rank for item in team_1.skill_identities], list(range(1, 7)))
+        self.assertEqual(team_1.skill_identities[0].frame_count, 2)
+        self.assertAlmostEqual(team_1.skill_identities[0].mean_similarity, 0.85)
+        self.assertEqual(len(team_1.brightness_periods), 1)
+        self.assertTrue(team_1.brightness_periods[0].completed)
+        self.assertEqual([item.skill_card_id for item in team_2.skill_identities], ["Skill_H"])
 
     def test_segment_damage_resets_while_session_damage_stays_cumulative(self) -> None:
         summary = aggregate_session(
@@ -292,7 +527,8 @@ class SessionAggregatorTests(unittest.TestCase):
 
     def test_parse_raid_timer_ms_parses_expected_format(self) -> None:
         self.assertEqual(parse_raid_timer_ms("01:23.456"), 83_456)
-        self.assertIsNone(parse_raid_timer_ms("bad"))
+        for invalid in ("bad", "1:23.456", "01:2.456", "01:23.45", "01:60.000", "k01:23.456"):
+            self.assertIsNone(parse_raid_timer_ms(invalid))
 
 
 class AggregateStudentsTests(unittest.TestCase):

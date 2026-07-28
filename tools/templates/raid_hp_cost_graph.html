@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raid HP and cost graph</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: #ffffff;
+      --foreground: #1f2328;
+      --muted: #636c76;
+      --border: #d0d7de;
+      --panel: #f6f8fa;
+      --hp: #0969da;
+      --cost: #bf8700;
+      --shadow: rgba(31, 35, 40, 0.12);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0d1117;
+        --foreground: #e6edf3;
+        --muted: #8d96a0;
+        --border: #30363d;
+        --panel: #161b22;
+        --hp: #58a6ff;
+        --cost: #d29922;
+        --shadow: rgba(0, 0, 0, 0.36);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { width: min(1440px, 100%); margin: 0 auto; padding: 28px 24px 20px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+    .meta { margin: 4px 0 20px; color: var(--muted); }
+    .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; margin-bottom: 8px; color: var(--muted); }
+    .legend-item { display: inline-flex; align-items: center; gap: 7px; }
+    .swatch { width: 18px; height: 3px; display: inline-block; border-radius: 1px; }
+    .hp-swatch { background: var(--hp); }
+    .cost-swatch { background: var(--cost); }
+    .chart-wrap { position: relative; width: 100%; min-height: 500px; }
+    .chart { width: 100%; height: 500px; display: block; overflow: visible; }
+    .grid, .separator, .crosshair { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+    .separator { stroke-width: 1.5; }
+    .hp-line { fill: none; stroke: var(--hp); stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .cost-line { fill: none; stroke: var(--cost); stroke-width: 1.75; vector-effect: non-scaling-stroke; }
+    .hp-point { fill: var(--background); stroke: var(--hp); stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .cost-point { fill: var(--background); stroke: var(--cost); stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .plot-hit { fill: transparent; cursor: crosshair; }
+    text { fill: var(--muted); font: 12px ui-sans-serif, system-ui, sans-serif; }
+    .lane-label, .segment-label { fill: var(--foreground); font-weight: 600; }
+    .tooltip {
+      position: absolute;
+      visibility: hidden;
+      pointer-events: none;
+      transform: translate(-50%, calc(-100% - 10px));
+      white-space: nowrap;
+      z-index: 2;
+      padding: 6px 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--panel);
+      box-shadow: 0 4px 14px var(--shadow);
+      font-size: 12px;
+    }
+    .tooltip.is-visible { visibility: visible; }
+    .detail { min-height: 22px; margin-top: 4px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    @media (max-width: 640px) {
+      main { padding: 18px 12px; }
+      .chart-wrap, .chart { min-height: 430px; height: 430px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="page-title"></h1>
+    <p class="meta" id="page-meta"></p>
+    <div class="legend" aria-label="Series legend">
+      <span class="legend-item"><span class="swatch hp-swatch"></span>Normalized remaining HP</span>
+      <span class="legend-item"><span class="swatch cost-swatch"></span>Cost</span>
+      <span class="legend-item">Countdown restarts are separated by team segment</span>
+    </div>
+    <div class="chart-wrap">
+      <svg class="chart" role="img" aria-labelledby="chart-title chart-description">
+        <title id="chart-title"></title>
+        <desc id="chart-description"></desc>
+      </svg>
+      <div class="tooltip"></div>
+    </div>
+    <div class="detail" aria-live="polite">Move across the plot to inspect a tick.</div>
+  </main>
+
+  <script>
+    (() => {
+      const config = __CHART_CONFIG__;
+      const data = __CHART_DATA__;
+      document.title = config.title;
+      document.getElementById("page-title").textContent = config.title;
+      document.getElementById("page-meta").textContent = `${config.database} · ${data.length.toLocaleString()} timeline ticks`;
+      document.getElementById("chart-title").textContent = config.title;
+      document.getElementById("chart-description").textContent = config.description;
+
+      const svg = document.querySelector(".chart");
+      const wrap = document.querySelector(".chart-wrap");
+      const tooltip = document.querySelector(".tooltip");
+      const detail = document.querySelector(".detail");
+      const ns = "http://www.w3.org/2000/svg";
+      let geometry = null;
+
+      function node(name, attrs = {}, content = "") {
+        const element = document.createElementNS(ns, name);
+        Object.entries(attrs).forEach(([key, value]) => element.setAttribute(key, value));
+        if (content) element.textContent = content;
+        return element;
+      }
+
+      function formatTimer(ms, decimals = false) {
+        const totalSeconds = Math.max(0, ms) / 1000;
+        const minutes = Math.floor(totalSeconds / 60);
+        const seconds = totalSeconds - minutes * 60;
+        return decimals
+          ? `${String(minutes).padStart(2, "0")}:${seconds.toFixed(3).padStart(6, "0")}`
+          : `${minutes}:${String(Math.floor(seconds)).padStart(2, "0")}`;
+      }
+
+      function formatHp(value) {
+        if (value === null) return "missing";
+        return value >= 1000000 ? `${(value / 1000000).toFixed(1)}M` : value.toLocaleString();
+      }
+
+      function buildSegments() {
+        const segments = [];
+        for (const item of data) {
+          const key = `${item[2]}-${item[3]}`;
+          let segment = segments[segments.length - 1];
+          if (!segment || segment.key !== key) {
+            segment = { key, attempt: item[2], team: item[3], items: [], minTimer: item[0], maxTimer: item[0] };
+            segments.push(segment);
+          }
+          segment.items.push(item);
+          segment.minTimer = Math.min(segment.minTimer, item[0]);
+          segment.maxTimer = Math.max(segment.maxTimer, item[0]);
+        }
+        return segments;
+      }
+
+      function evenlySpacedTicks(minimum, maximum, count) {
+        if (maximum === minimum) return [minimum];
+        const ticks = [];
+        for (let index = 0; index <= count; index += 1) {
+          ticks.push(minimum + ((maximum - minimum) * index / count));
+        }
+        return ticks;
+      }
+
+      function render() {
+        const width = Math.max(360, Math.round(wrap.getBoundingClientRect().width));
+        const height = width < 640 ? 430 : 500;
+        const margin = { top: 34, right: 24, bottom: 50, left: 72 };
+        const hpTop = margin.top;
+        const hpBottom = Math.round(height * 0.62);
+        const costTop = hpBottom + 46;
+        const costBottom = height - margin.bottom;
+        const plotWidth = width - margin.left - margin.right;
+        const gap = width < 640 ? 8 : 14;
+        const segments = buildSegments();
+        const minimumSpan = 6000;
+        const weightedDuration = segments.reduce(
+          (sum, segment) => sum + Math.max(minimumSpan, segment.maxTimer - segment.minTimer), 0
+        );
+        const usableWidth = plotWidth - gap * (segments.length - 1);
+        let cursor = margin.left;
+        segments.forEach(segment => {
+          segment.left = cursor;
+          segment.width = usableWidth * Math.max(minimumSpan, segment.maxTimer - segment.minTimer) / weightedDuration;
+          segment.right = segment.left + segment.width;
+          segment.x = timer => segment.maxTimer === segment.minTimer
+            ? segment.left + segment.width / 2
+            : segment.left + ((segment.maxTimer - timer) / (segment.maxTimer - segment.minTimer)) * segment.width;
+          cursor = segment.right + gap;
+        });
+
+        const hpRange = Math.max(1, config.hpMaximum);
+        const costRange = Math.max(1, config.costMaximum - config.costMinimum);
+        const yHp = value => hpBottom - (value / hpRange) * (hpBottom - hpTop);
+        const yCost = value => costBottom - ((value - config.costMinimum) / costRange) * (costBottom - costTop);
+        geometry = { width, hpTop, costBottom, segments, yHp, yCost, points: [] };
+
+        [...svg.children].forEach(child => {
+          const tag = child.tagName.toLowerCase();
+          if (tag !== "title" && tag !== "desc") child.remove();
+        });
+        svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+        for (const value of evenlySpacedTicks(0, config.hpMaximum, 5)) {
+          const y = yHp(value);
+          svg.appendChild(node("line", { class: "grid", x1: margin.left, y1: y, x2: width - margin.right, y2: y }));
+          svg.appendChild(node("text", { x: margin.left - 9, y: y + 4, "text-anchor": "end" }, formatHp(Math.round(value))));
+        }
+        const costTickStep = Math.max(1, Math.ceil(costRange / 4));
+        for (let value = config.costMinimum; value <= config.costMaximum; value += costTickStep) {
+          const y = yCost(value);
+          svg.appendChild(node("line", { class: "grid", x1: margin.left, y1: y, x2: width - margin.right, y2: y }));
+          svg.appendChild(node("text", { x: margin.left - 9, y: y + 4, "text-anchor": "end" }, String(value)));
+        }
+        svg.appendChild(node("text", { x: margin.left, y: 16, class: "lane-label" }, "Remaining HP"));
+        svg.appendChild(node("text", { x: margin.left, y: costTop - 10, class: "lane-label" }, "Cost"));
+        svg.appendChild(node("text", { x: margin.left + plotWidth / 2, y: height - 1, "text-anchor": "middle" }, "In-game timer (countdown)"));
+
+        segments.forEach((segment, segmentIndex) => {
+          if (segmentIndex > 0) {
+            const separatorX = segment.left - gap / 2;
+            svg.appendChild(node("line", { class: "separator", x1: separatorX, y1: hpTop, x2: separatorX, y2: costBottom }));
+          }
+          svg.appendChild(node("text", {
+            x: segment.left + segment.width / 2,
+            y: hpTop + 14,
+            "text-anchor": "middle",
+            class: "segment-label",
+          }, `A${segment.attempt} · T${segment.team}`));
+
+          const tickValues = [segment.maxTimer];
+          if (segment.width >= 70) {
+            for (let tick = Math.floor(segment.maxTimer / 30000) * 30000; tick > segment.minTimer; tick -= 30000) {
+              tickValues.push(tick);
+            }
+          }
+          if (segment.minTimer !== segment.maxTimer) tickValues.push(segment.minTimer);
+          [...new Set(tickValues)].forEach((timer, index, values) => {
+            const x = segment.x(timer);
+            svg.appendChild(node("line", { class: "grid", x1: x, y1: hpTop, x2: x, y2: costBottom }));
+            const anchor = index === 0 ? "start" : index === values.length - 1 ? "end" : "middle";
+            svg.appendChild(node("text", { x, y: height - 18, "text-anchor": anchor }, formatTimer(timer)));
+          });
+
+          let hpPath = "";
+          let hpOpen = false;
+          let costPath = "";
+          let costOpen = false;
+          segment.items.forEach(item => {
+            const x = segment.x(item[0]);
+            geometry.points.push({ x, item });
+            if (item[4] === null) {
+              hpOpen = false;
+            } else {
+              hpPath += `${hpOpen ? "L" : "M"} ${x} ${yHp(item[4])} `;
+              hpOpen = true;
+            }
+            if (item[5] === null) {
+              costOpen = false;
+            } else {
+              costPath += `${costOpen ? "L" : "M"} ${x} ${yCost(item[5])} `;
+              costOpen = true;
+            }
+          });
+          if (hpPath) svg.appendChild(node("path", { class: "hp-line", d: hpPath.trim() }));
+          if (costPath) svg.appendChild(node("path", { class: "cost-line", d: costPath.trim() }));
+        });
+
+        const crosshair = node("line", { class: "crosshair", x1: margin.left, y1: hpTop, x2: margin.left, y2: costBottom, visibility: "hidden" });
+        const hpPoint = node("circle", { class: "hp-point", r: 4, visibility: "hidden" });
+        const costPoint = node("circle", { class: "cost-point", r: 4, visibility: "hidden" });
+        svg.appendChild(crosshair);
+        svg.appendChild(hpPoint);
+        svg.appendChild(costPoint);
+        const hit = node("rect", { class: "plot-hit", x: margin.left, y: hpTop, width: plotWidth, height: costBottom - hpTop });
+        hit.addEventListener("pointermove", event => inspect(event, crosshair, hpPoint, costPoint));
+        hit.addEventListener("pointerleave", () => {
+          [crosshair, hpPoint, costPoint].forEach(element => element.setAttribute("visibility", "hidden"));
+          tooltip.classList.remove("is-visible");
+        });
+        svg.appendChild(hit);
+      }
+
+      function inspect(event, crosshair, hpPoint, costPoint) {
+        if (!geometry || geometry.points.length === 0) return;
+        const svgBox = svg.getBoundingClientRect();
+        const localX = ((event.clientX - svgBox.left) / svgBox.width) * geometry.width;
+        const nearest = geometry.points.reduce((best, point) =>
+          Math.abs(point.x - localX) < Math.abs(best.x - localX) ? point : best
+        );
+        const item = nearest.item;
+        crosshair.setAttribute("x1", nearest.x);
+        crosshair.setAttribute("x2", nearest.x);
+        crosshair.setAttribute("visibility", "visible");
+        if (item[4] === null) hpPoint.setAttribute("visibility", "hidden");
+        else {
+          hpPoint.setAttribute("cx", nearest.x);
+          hpPoint.setAttribute("cy", geometry.yHp(item[4]));
+          hpPoint.setAttribute("visibility", "visible");
+        }
+        if (item[5] === null) costPoint.setAttribute("visibility", "hidden");
+        else {
+          costPoint.setAttribute("cx", nearest.x);
+          costPoint.setAttribute("cy", geometry.yCost(item[5]));
+          costPoint.setAttribute("visibility", "visible");
+        }
+        const timerText = item[7] || formatTimer(item[0], true);
+        const costText = item[5] === null ? "missing" : item[5];
+        const status = item[6] ? item[6].replaceAll("_", " ") : "unknown evidence";
+        detail.textContent = `${timerText} · frame ${item[1]} · A${item[2]}/T${item[3]} · HP ${formatHp(item[4])} · cost ${costText} · ${status}`;
+        tooltip.textContent = `${timerText} · HP ${formatHp(item[4])} · cost ${costText}`;
+        tooltip.classList.add("is-visible");
+        const wrapBox = wrap.getBoundingClientRect();
+        const tooltipWidth = tooltip.getBoundingClientRect().width;
+        const desiredLeft = (nearest.x / geometry.width) * wrapBox.width;
+        tooltip.style.left = `${Math.max(tooltipWidth / 2 + 4, Math.min(wrapBox.width - tooltipWidth / 2 - 4, desiredLeft))}px`;
+        tooltip.style.top = `${item[4] === null ? geometry.hpTop : geometry.yHp(item[4])}px`;
+      }
+
+      new ResizeObserver(render).observe(wrap);
+      render();
+    })();
+  </script>
+</body>
+</html>

@@ -1,21 +1,34 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 import logging
 from pathlib import Path
+import time
 from typing import Any, Callable, Iterator, Literal
 
 from .character_select import extract_students
+from .battle_cost_recognition import BattleCostModelLayer
 from .config import CHARACTER_SELECT_CONFIG
 from .ocr_engine import OCREngine, OCRModelPreset
 from .raid import extract_raid_fields
+from .analysis_store import VideoAnalysisStore
+from .raid_skill_postprocessing import (
+    select_stable_raid_skill_x_slots,
+)
+from .raid_skills import RaidSkillAnalyzer
 from .raid_tracker import RaidTracker
 from .result import extract_result_fields
 from .schemas import OCRDump
-from .session_aggregator import SceneObservation, SessionSummary, aggregate_session
+from .session_aggregator import SceneObservation
 
-SceneName = Literal["character_select", "raid", "result"]
+SceneName = Literal[
+    "character_select",
+    "raid",
+    "raid_pause",
+    "raid_notification",
+    "result",
+]
 logger = logging.getLogger(__name__)
 PROGRESS_LOG_INTERVAL = 100
 ANALYSIS_FPS = 5
@@ -27,7 +40,19 @@ class VideoFrame:
     frame_index: int
     video_time_ms: int
     image_name: str
-    image_array: Any
+    image_array: Any | None = None
+    _image_loader: Callable[[], Any] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def materialize_image(self) -> Any:
+        if self.image_array is not None:
+            return self.image_array
+        if self._image_loader is None:
+            raise ValueError(f"Video frame has no image data: {self.image_name}")
+        return self._image_loader()
 
 
 @dataclass
@@ -41,8 +66,11 @@ class VideoAnalysisEvent:
 
 @dataclass
 class VideoAnalysisResult:
-    session: SessionSummary | None
-    events: list[VideoAnalysisEvent]
+    analysis_path: str | None
+    decoded_frame_count: int
+    sampled_frame_count: int
+    resolved_event_count: int
+    skill_detection_count: int
 
 
 class PyAVVideoSource:
@@ -95,7 +123,7 @@ class PyAVVideoSource:
                     frame_index=frame_index,
                     video_time_ms=video_time_ms,
                     image_name=f"{video_path.stem}.frame_{frame_index:06d}.png",
-                    image_array=frame.to_ndarray(format="bgr24"),
+                    _image_loader=lambda frame=frame: frame.to_ndarray(format="bgr24"),
                 )
             logger.info("Decoded %d frames from %s", decoded_count, video_path.name)
 
@@ -116,14 +144,64 @@ def analyze_video(
     *,
     video_path: Path,
     engine: OCREngine,
+    raid_skill_analyzer: RaidSkillAnalyzer,
+    battle_cost_classifier: BattleCostModelLayer | None = None,
+    battle_cost_source: Literal["classifier", "ocr"] = "classifier",
+    analysis_path: Path,
+    raid_boss: str = "Decagrammaton: Binah",
+    video_source: PyAVVideoSource | None = None,
+) -> VideoAnalysisResult:
+    from .raid_boss_catalog import resolve_raid_boss
+
+    boss = resolve_raid_boss(raid_boss)
+    analysis_store = VideoAnalysisStore(
+        output_path=analysis_path,
+        source_video_path=video_path,
+        analysis_fps=ANALYSIS_FPS,
+        artifacts=raid_skill_analyzer.artifact_metadata(),
+        config=raid_skill_analyzer.config,
+        battle_cost_artifact=(
+            battle_cost_classifier.artifact_metadata()
+            if battle_cost_classifier is not None
+            else None
+        ),
+        raid_boss=boss.label,
+    )
+    raid_tracker = RaidTracker(
+        skill_analyzer=raid_skill_analyzer,
+        cost_classifier=battle_cost_classifier,
+        cost_source=battle_cost_source,
+        timer_max_ms=boss.timer_max_ms,
+    )
+    try:
+        result = _analyze_video_core(
+            video_path=video_path,
+            engine=engine,
+            raid_tracker=raid_tracker,
+            analysis_store=analysis_store,
+            video_source=video_source,
+        )
+        finalized_path = analysis_store.finalize()
+    except BaseException:
+        analysis_store.abort()
+        raise
+    result.analysis_path = str(finalized_path)
+    return result
+
+
+def _analyze_video_core(
+    *,
+    video_path: Path,
+    engine: OCREngine,
+    raid_tracker: RaidTracker,
+    analysis_store: VideoAnalysisStore,
     video_source: PyAVVideoSource | None = None,
 ) -> VideoAnalysisResult:
     source = video_source or create_video_source()
     observations: list[SceneObservation] = []
-    events: list[VideoAnalysisEvent] = []
-    raid_tracker = RaidTracker()
     decoded_frame_count = 0
     analyzed_frame_count = 0
+    skill_detection_count = 0
     next_sample_time_ms: int | None = None
     previous_detected_scene: SceneName | None = None
 
@@ -135,6 +213,7 @@ def analyze_video(
             continue
         next_sample_time_ms = frame.video_time_ms + ANALYSIS_FRAME_INTERVAL_MS
         analyzed_frame_count += 1
+        image_array = frame.materialize_image()
         if decoded_frame_count == 1 or decoded_frame_count % PROGRESS_LOG_INTERVAL == 0:
             logger.info(
                 "Processing sampled frame=%d time_ms=%d analyzed_frames=%d retained_observations=%d",
@@ -143,16 +222,34 @@ def analyze_video(
                 analyzed_frame_count,
                 len(observations),
             )
+        frame_started = time.perf_counter()
+        ocr_ms = 0.0
+        scene_detection_ms = 0.0
+        scene_processing_ms = 0.0
+        detected_scene: SceneName | None = None
+        detection: Any = None
+        scene_diagnostics: dict[str, Any] = {}
         try:
             model_preset: OCRModelPreset = "server" if previous_detected_scene == "character_select" else "mobile"
-            run = engine.run(frame.image_array, frame.image_name, model_preset=model_preset)
+            stage_started = time.perf_counter()
+            run = engine.run(image_array, frame.image_name, model_preset=model_preset)
+            ocr_ms += _elapsed_ms(stage_started)
             from .cli import detect_scene_details, format_scene_detection_reason, summarize_combined_text
 
+            stage_started = time.perf_counter()
             detection = detect_scene_details(run.dump)
+            scene_detection_ms += _elapsed_ms(stage_started)
+            detected_scene = detection.scene
             if detection.scene != previous_detected_scene:
                 if detection.scene == "character_select" and model_preset != "server":
-                    run = engine.run(frame.image_array, frame.image_name, model_preset="server")
+                    stage_started = time.perf_counter()
+                    run = engine.run(image_array, frame.image_name, model_preset="server")
+                    ocr_ms += _elapsed_ms(stage_started)
+                    stage_started = time.perf_counter()
                     detection = detect_scene_details(run.dump)
+                    scene_detection_ms += _elapsed_ms(stage_started)
+                    detected_scene = detection.scene
+                    model_preset = "server"
                 logger.info(
                     "Scene changed at frame=%d time_ms=%d from=%s to=%s because %s text_excerpt=%r",
                     frame.frame_index,
@@ -162,46 +259,122 @@ def analyze_video(
                     format_scene_detection_reason(detection),
                     summarize_combined_text(run.dump.combined_text),
                 )
+                if detection.scene in {"character_select", "result"}:
+                    raid_tracker.reset_scene_epoch()
                 previous_detected_scene = detection.scene
+            stage_started = time.perf_counter()
             observation = build_scene_observation(
                 frame_index=frame.frame_index,
                 video_time_ms=frame.video_time_ms,
                 dump=run.dump,
-                image_array=frame.image_array,
+                image_array=image_array,
                 engine=engine,
                 image_stem=Path(frame.image_name).stem,
                 detected_scene=detection.scene,
                 raid_tracker=raid_tracker,
                 model_preset=model_preset if detection.scene == "character_select" else None,
+                diagnostic_sink=scene_diagnostics,
             )
+            scene_processing_ms = _elapsed_ms(stage_started)
         except Exception as exc:
+            logger.info(
+                "Frame timing frame=%d time_ms=%d scene=%s status=error "
+                "ocr_ms=%.3f scene_detection_ms=%.3f scene_processing_ms=%.3f total_ms=%.3f",
+                frame.frame_index,
+                frame.video_time_ms,
+                detected_scene or "none",
+                ocr_ms,
+                scene_detection_ms,
+                scene_processing_ms,
+                _elapsed_ms(frame_started),
+            )
             raise RuntimeError(
                 f"Video analysis failed at frame={frame.frame_index} "
                 f"time_ms={frame.video_time_ms} image={frame.image_name}"
             ) from exc
-        if observation is None:
-            continue
-        observations.append(observation)
-        events.append(build_video_analysis_event(observation=observation, combined_text=run.dump.combined_text))
+        if observation is not None:
+            observations.append(observation)
+            logger.info(
+                "Scene hit at frame=%d time_ms=%d scene=%s",
+                observation.frame_index,
+                observation.video_time_ms,
+                observation.scene,
+            )
+        event_payload = (
+            build_video_analysis_event(
+                observation=observation,
+                combined_text=run.dump.combined_text,
+            ).scene_payload
+            if observation is not None
+            else None
+        )
+        if event_payload is not None and observation is not None and observation.scene == "raid":
+            event_payload = dict(event_payload)
+            event_payload.pop("skills", None)
+        frame_detections = (
+            raid_tracker.last_frame_detections
+            if observation is not None and observation.scene == "raid"
+            else ()
+        )
+        skill_detection_count += len(frame_detections)
+        analysis_store.append_event(
+            frame_index=frame.frame_index,
+            video_time_ms=frame.video_time_ms,
+            image_name=frame.image_name,
+            scene=observation.scene if observation is not None else None,
+            scene_detection=(
+                asdict(detection)
+                if hasattr(detection, "__dataclass_fields__")
+                else dict(vars(detection))
+            ),
+            combined_text=run.dump.combined_text,
+            scene_payload=event_payload,
+            ocr_lines=run.dump.lines,
+            scene_diagnostics=scene_diagnostics or None,
+            detections=frame_detections,
+            frame_brightness=(observation.raid.frame_brightness if observation is not None and observation.raid is not None else None),
+            brightness_state=(observation.raid.brightness_state if observation is not None and observation.raid is not None else None),
+            brightness_darkened_triggered=(observation.raid.brightness_darkened_triggered if observation is not None and observation.raid is not None else False),
+            brightness_recovery_triggered=(observation.raid.brightness_recovery_triggered if observation is not None and observation.raid is not None else False),
+        )
         logger.info(
-            "Scene hit at frame=%d time_ms=%d scene=%s",
-            observation.frame_index,
-            observation.video_time_ms,
-            observation.scene,
+            "Frame timing frame=%d time_ms=%d scene=%s status=ok retained=%s "
+            "ocr_ms=%.3f scene_detection_ms=%.3f scene_processing_ms=%.3f total_ms=%.3f",
+            frame.frame_index,
+            frame.video_time_ms,
+            detected_scene or "none",
+            "yes" if observation is not None else "no",
+            ocr_ms,
+            scene_detection_ms,
+            scene_processing_ms,
+            _elapsed_ms(frame_started),
         )
 
-    session = aggregate_session(observations)
+    selection_config = (
+        raid_tracker.skill_analyzer.config
+        if raid_tracker.skill_analyzer is not None
+        else None
+    )
+    selection_summary = (
+        select_stable_raid_skill_x_slots(observations, selection_config)
+        if selection_config is not None
+        else select_stable_raid_skill_x_slots(observations)
+    )
+    analysis_store.apply_selection(selection_summary)
+
     logger.info(
-        "Video %s analyzed: decoded_frames=%d, analyzed_frames=%d, retained_observations=%d, session_built=%s",
+        "Video %s analyzed: decoded_frames=%d, analyzed_frames=%d, retained_observations=%d",
         video_path.name,
         decoded_frame_count,
         analyzed_frame_count,
         len(observations),
-        "yes" if session is not None else "no",
     )
     return VideoAnalysisResult(
-        session=session,
-        events=events,
+        analysis_path=None,
+        decoded_frame_count=decoded_frame_count,
+        sampled_frame_count=analyzed_frame_count,
+        resolved_event_count=len(observations),
+        skill_detection_count=skill_detection_count,
     )
 
 
@@ -216,6 +389,7 @@ def build_scene_observation(
     detected_scene: SceneName | None = None,
     raid_tracker: RaidTracker | None = None,
     model_preset: OCRModelPreset | None = None,
+    diagnostic_sink: dict[str, Any] | None = None,
 ) -> SceneObservation | None:
     from .cli import detect_scene
 
@@ -224,7 +398,7 @@ def build_scene_observation(
         return None
 
     if scene == "character_select":
-        students, _ = extract_students(
+        students, star_results = extract_students(
             dump=dump,
             image_array=image_array,
             image_stem=image_stem,
@@ -233,6 +407,12 @@ def build_scene_observation(
             config=CHARACTER_SELECT_CONFIG,
             model_preset=model_preset,
         )
+        if diagnostic_sink is not None:
+            from .analysis_diagnostics import build_character_select_diagnostics
+
+            diagnostic_sink.update(
+                build_character_select_diagnostics(dump, star_results=star_results)
+            )
         return SceneObservation(
             frame_index=frame_index,
             video_time_ms=video_time_ms,
@@ -242,24 +422,74 @@ def build_scene_observation(
 
     if scene == "raid":
         raid = (
-            raid_tracker.extract(dump, image_array, engine)
+            raid_tracker.extract(
+                dump,
+                image_array,
+                engine,
+                frame_index=frame_index,
+                video_time_ms=video_time_ms,
+            )
             if raid_tracker is not None
             else extract_raid_fields(dump)
         )
-        return SceneObservation(
+        observation = SceneObservation(
             frame_index=frame_index,
             video_time_ms=video_time_ms,
             scene="raid",
             raid=raid,
+            ocr_lines=tuple(dump.lines),
+            ocr_evidence_available=True,
+        )
+        if diagnostic_sink is not None:
+            from .analysis_diagnostics import build_raid_diagnostics
+
+            diagnostic_sink.update(
+                build_raid_diagnostics(
+                    dump,
+                    raid,
+                    field_evidence=(
+                        raid_tracker.last_field_diagnostics
+                        if raid_tracker is not None
+                        else None
+                    ),
+                )
+            )
+            if raid_tracker is not None and raid_tracker.last_field_diagnostics:
+                attempted_fallbacks = {
+                    name: evidence
+                    for name, evidence in raid_tracker.last_field_diagnostics.items()
+                    if evidence.get("attempted")
+                }
+                if attempted_fallbacks:
+                    diagnostic_sink["fallbacks"] = attempted_fallbacks
+        return observation
+
+    if scene == "raid_pause":
+        return SceneObservation(
+            frame_index=frame_index,
+            video_time_ms=video_time_ms,
+            scene="raid_pause",
+        )
+
+    if scene == "raid_notification":
+        return SceneObservation(
+            frame_index=frame_index,
+            video_time_ms=video_time_ms,
+            scene="raid_notification",
         )
 
     if scene == "result":
-        return SceneObservation(
+        observation = SceneObservation(
             frame_index=frame_index,
             video_time_ms=video_time_ms,
             scene="result",
             result=extract_result_fields(dump),
         )
+        if diagnostic_sink is not None and observation.result is not None:
+            from .analysis_diagnostics import build_result_diagnostics
+
+            diagnostic_sink.update(build_result_diagnostics(dump, observation.result))
+        return observation
 
     return None
 
@@ -275,6 +505,10 @@ def build_video_analysis_event(
         }
     elif observation.scene == "raid":
         payload = asdict(observation.raid) if observation.raid is not None else None
+    elif observation.scene == "raid_pause":
+        payload = {"paused": True}
+    elif observation.scene == "raid_notification":
+        payload = {"notification": True}
     elif observation.scene == "result":
         payload = asdict(observation.result) if observation.result is not None else None
     else:
@@ -302,3 +536,7 @@ def _frame_duration_ms_from_rate(rate: Fraction | float | None) -> int | None:
     if rate_value <= 0:
         return None
     return int(round(1000.0 / rate_value))
+
+
+def _elapsed_ms(started: float) -> float:
+    return (time.perf_counter() - started) * 1000.0

@@ -3,21 +3,49 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import logging
-from typing import Literal
+import re
+from typing import Any, Literal
 
 from .character_select import StudentResult
 from .student_names import load_student_names, resolve_name
-from .raid import RaidResult
-from .result import ResultSceneResult
+from .raid import RaidResult, RaidSkillResult
+from .result import ResultOutcome, ResultSceneResult
 
-SceneName = Literal["character_select", "raid", "result"]
-TransitionKind = Literal["initial", "timer_reset", "timer_reset_with_non_raid_gap"]
+SceneName = Literal[
+    "character_select",
+    "raid",
+    "raid_pause",
+    "raid_notification",
+    "result",
+]
+TransitionKind = Literal[
+    "initial",
+    "scene_boundary",
+    "confirmed_timer_reset",
+    "timer_reset",
+    "timer_reset_with_non_raid_gap",
+]
+RaidFieldSource = Literal["primary", "fallback", "held_last_valid", "missing", "classifier"]
 
 TEAM_RESET_THRESHOLD_MS = 3000
-_FUZZY_MATCH_THRESHOLD = 70
+TEAM_SKILL_IDENTITY_LIMIT = 6
 logger = logging.getLogger(__name__)
 
-_cached_student_names: list[str] | None = None
+
+@dataclass(frozen=True)
+class RaidFieldCandidateEvidence:
+    value: Any
+    confidence: float | None
+    issue: str | None
+    lines: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class RaidFieldEvidence:
+    primary: RaidFieldCandidateEvidence
+    fallback: RaidFieldCandidateEvidence | None
+    selected_source: RaidFieldSource
+    final_value: Any
 
 
 @dataclass(frozen=True)
@@ -28,6 +56,15 @@ class SceneObservation:
     students: list[StudentResult] | None = None
     raid: RaidResult | None = None
     result: ResultSceneResult | None = None
+    raid_field_evidence: dict[str, RaidFieldEvidence] | None = None
+    ocr_lines: tuple[Any, ...] = ()
+    ocr_evidence_available: bool = False
+    attempt_index: int | None = None
+    team_index: int | None = None
+    team_transition_kind: str | None = None
+    timer_validation_status: str | None = None
+    timer_resolution_method: str | None = None
+    timer_reset_status: str | None = None
 
 
 @dataclass
@@ -43,6 +80,58 @@ class RaidTimelineSample:
     cost: int | None
     session_damage: int | None
     segment_damage: int | None
+    # The fields below are populated by the artifact normalizer.  They remain
+    # optional so the lightweight live-session aggregator keeps its old API.
+    raw_boss_remaining_hp: int | None = None
+    raw_boss_total_hp: int | None = None
+    hp_evidence_status: str | None = None
+    phase_index: int | None = None
+    team_damage: int | None = None
+    attempt_damage: int | None = None
+    timer_evidence_status: str | None = None
+
+
+@dataclass(frozen=True)
+class SkillIdentitySummary:
+    rank: int
+    skill_card_id: str
+    character_id: str | None
+    frame_count: int
+    best_similarity: float
+    mean_similarity: float
+    evidence_period_count: int
+    raised_period_count: int
+    longest_run_frames: int
+    raised_frame_count: int
+
+
+@dataclass(frozen=True)
+class SkillIdentityRunSummary:
+    x_slot: int
+    skill_card_id: str
+    character_id: str | None
+    started_at_frame_index: int
+    ended_at_frame_index: int
+    frame_count: int
+    best_similarity: float
+    mean_similarity: float
+
+
+@dataclass(frozen=True)
+class BrightnessPeriodSummary:
+    period_index: int
+    started_at_frame_index: int
+    started_at_video_time_ms: int
+    ended_at_frame_index: int
+    ended_at_video_time_ms: int
+    dark_started_at_frame_index: int | None
+    dark_started_at_video_time_ms: int | None
+    recovered_at_frame_index: int | None
+    recovered_at_video_time_ms: int | None
+    completed: bool
+    raised_x_slot: int | None
+    raised_skill_card_id: str | None
+    identity_runs: list[SkillIdentityRunSummary]
 
 
 @dataclass
@@ -62,6 +151,32 @@ class TeamSegmentSummary:
     final_segment_damage: int | None
     transition_from_previous: TransitionKind
     students: list[StudentResult] | None = None
+    skill_identities: list[SkillIdentitySummary] | None = None
+    brightness_periods: list[BrightnessPeriodSummary] | None = None
+    result_outcome: ResultOutcome | None = None
+    result_battle_time_ms: int | None = None
+    result_frame_index: int | None = None
+    result_video_time_ms: int | None = None
+    entry_hp: int | None = None
+    exit_hp: int | None = None
+    total_hp: int | None = None
+    damage: int | None = None
+    warnings: list[str] | None = None
+
+
+@dataclass
+class RaidPhaseSummary:
+    phase_index: int
+    started_at_frame_index: int
+    started_at_video_time_ms: int
+    ended_at_frame_index: int
+    ended_at_video_time_ms: int
+    canonical_total_hp: int | None
+    entry_hp: int | None
+    exit_hp: int | None
+    damage: int | None
+    completion_inferred: bool = False
+    evidence_status: str | None = None
 
 
 @dataclass
@@ -75,37 +190,32 @@ class SessionSummary:
     session_best_damage: int | None
     session_final_damage: int | None
     ranking_point: int | None
-    result_timer_text: str | None
+    result_battle_time_ms: int | None
     result_video_time_ms: int | None
     warnings: list[str]
+    # A result is a point event.  Keep its frame anchor alongside its video
+    # time so downstream artifacts can seek while retaining local evidence.
+    result_frame_index: int | None = None
+    attempt_index: int = 1
+    result_outcome: ResultOutcome | None = None
+    attempt_status: str = "incomplete"
+    total_known_team_battle_time_ms: int | None = None
+    completion_inferred: bool = False
+    raid_phases: list[RaidPhaseSummary] | None = None
+    normalized_timeline: list[RaidTimelineSample] | None = None
+
+    @property
+    def teams(self) -> list[TeamSegmentSummary]:
+        """Explicit alias used by normalized attempt consumers."""
+        return self.team_segments
 
 
 def _load_student_names() -> list[str]:
-    global _cached_student_names
-    if _cached_student_names is not None:
-        return _cached_student_names
-    try:
-        with urllib.request.urlopen("https://schaledb.com/data/jp/students.json") as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        names = [entry["Name"] for entry in data.values() if "Name" in entry]
-        _cached_student_names = names
-        logger.info("Loaded %d student names from schaledb", len(names))
-    except Exception:
-        logger.warning("Failed to fetch student names from schaledb, falling back to raw names")
-        _cached_student_names = []
-    return _cached_student_names
+    return load_student_names()
 
 
 def _resolve_name(raw_name: str, known_names: list[str]) -> str:
-    if not raw_name or not known_names:
-        return raw_name
-    result = rfprocess.extractOne(raw_name, known_names)
-    if result is None:
-        return raw_name
-    match_name, score, _ = result
-    if score >= _FUZZY_MATCH_THRESHOLD:
-        return match_name
-    return raw_name
+    return resolve_name(raw_name, known_names)
 
 
 def _aggregate_students(observations: list[SceneObservation]) -> list[StudentResult]:
@@ -125,6 +235,7 @@ def _aggregate_students(observations: list[SceneObservation]) -> list[StudentRes
                 level=student.level,
                 star_yellow=student.star_yellow,
                 star_blue=student.star_blue,
+                raw_name=student.raw_name or student.name,
             )
             slot_data.setdefault(student.slot_index, []).append(resolved)
 
@@ -137,6 +248,7 @@ def _aggregate_students(observations: list[SceneObservation]) -> list[StudentRes
         level_counts: Counter[str] = Counter()
         yellow_counts: Counter[str] = Counter()
         blue_counts: Counter[str] = Counter()
+        raw_name_counts: Counter[str] = Counter()
 
         for entry in entries:
             if entry.name:
@@ -147,11 +259,14 @@ def _aggregate_students(observations: list[SceneObservation]) -> list[StudentRes
                 yellow_counts[entry.star_yellow] += 1
             if entry.star_blue:
                 blue_counts[entry.star_blue] += 1
+            if entry.raw_name:
+                raw_name_counts[entry.raw_name] += 1
 
         best_name = name_counts.most_common(1)[0][0] if name_counts else ""
         best_level = level_counts.most_common(1)[0][0] if level_counts else ""
         best_yellow = yellow_counts.most_common(1)[0][0] if yellow_counts else None
         best_blue = blue_counts.most_common(1)[0][0] if blue_counts else None
+        best_raw_name = raw_name_counts.most_common(1)[0][0] if raw_name_counts else best_name
 
         aggregated.append(StudentResult(
             slot_index=slot_index,
@@ -159,12 +274,17 @@ def _aggregate_students(observations: list[SceneObservation]) -> list[StudentRes
             level=best_level,
             star_yellow=best_yellow,
             star_blue=best_blue,
+            raw_name=best_raw_name,
         ))
 
     return aggregated
 
 
-def aggregate_session(observations: list[SceneObservation]) -> SessionSummary | None:
+def aggregate_session(
+    observations: list[SceneObservation],
+    *,
+    attempt_index: int = 1,
+) -> SessionSummary | None:
     ordered = sorted(observations, key=lambda item: item.frame_index)
 
     raid_started = False
@@ -185,6 +305,9 @@ def aggregate_session(observations: list[SceneObservation]) -> SessionSummary | 
     closed_cs_group: list[SceneObservation] | None = None
 
     for observation in ordered:
+        if observation.scene in {"raid_pause", "raid_notification"}:
+            continue
+
         if observation.scene == "character_select":
             pending_cs_group.append(observation)
             if not raid_started:
@@ -295,6 +418,7 @@ def aggregate_session(observations: list[SceneObservation]) -> SessionSummary | 
         )
 
     _finalize_segments(team_segments, canonical_total_hp)
+    _attach_skill_identity_summaries(team_segments, ordered)
 
     started_at = first_character_select_before_raid or first_raid_observation
     if started_at is None:
@@ -333,24 +457,30 @@ def aggregate_session(observations: list[SceneObservation]) -> SessionSummary | 
             for sample in segment.raid_timeline
         ),
         ranking_point=result_observation.result.ranking_point if result_observation is not None and result_observation.result is not None else None,
-        result_timer_text=result_observation.result.timer if result_observation is not None and result_observation.result is not None else None,
+        result_battle_time_ms=(
+            result_observation.result.battle_time_ms
+            if result_observation is not None and result_observation.result is not None
+            else None
+        ),
         result_video_time_ms=result_observation.video_time_ms if result_observation is not None else None,
         warnings=warnings,
+        result_frame_index=result_observation.frame_index if result_observation is not None else None,
+        attempt_index=attempt_index,
+        result_outcome=(
+            result_observation.result.outcome
+            if result_observation is not None and result_observation.result is not None
+            else None
+        ),
     )
 
 
 def parse_raid_timer_ms(text: str) -> int | None:
-    if not text or ":" not in text or "." not in text:
+    if not isinstance(text, str) or re.fullmatch(r"\d{2}:\d{2}\.\d{3}", text) is None:
         return None
-    try:
-        minutes_text, rest = text.split(":", maxsplit=1)
-        seconds_text, millis_text = rest.split(".", maxsplit=1)
-        minutes = int(minutes_text)
-        seconds = int(seconds_text)
-        millis = int(millis_text)
-    except ValueError:
-        return None
-    if seconds < 0 or seconds >= 60 or millis < 0 or millis >= 1000:
+    minutes = int(text[:2])
+    seconds = int(text[3:5])
+    millis = int(text[6:])
+    if seconds >= 60:
         return None
     return (minutes * 60_000) + (seconds * 1000) + millis
 
@@ -485,6 +615,268 @@ def _finalize_segments(
             segment.raid_start_timer_text = segment.raid_timeline[0].raid_timer_text or None
         if segment.raid_timeline:
             segment.raid_end_timer_text = segment.raid_timeline[-1].raid_timer_text or segment.raid_end_timer_text
+
+
+def _attach_skill_identity_summaries(
+    team_segments: list[TeamSegmentSummary],
+    observations: list[SceneObservation],
+) -> None:
+    for segment in team_segments:
+        raid_observations = [
+            observation
+            for observation in observations
+            if observation.scene == "raid"
+            and observation.raid is not None
+            and segment.started_at_frame_index
+            <= observation.frame_index
+            <= segment.ended_at_frame_index
+        ]
+        period_groups = _split_brightness_periods(raid_observations)
+        periods = [
+            _build_brightness_period(index, group, completed)
+            for index, (group, completed) in enumerate(period_groups, start=1)
+        ]
+        segment.brightness_periods = periods or None
+
+        per_identity: dict[str, dict[str, Any]] = {}
+        for period, (period_observations, _) in zip(
+            periods, period_groups, strict=True
+        ):
+            for run in period.identity_runs:
+                stats = per_identity.setdefault(
+                    run.skill_card_id,
+                    {
+                        "character_id": run.character_id,
+                        "frame_count": 0,
+                        "similarity_sum": 0.0,
+                        "best_similarity": run.best_similarity,
+                        "longest_run_frames": 0,
+                        "periods": set(),
+                        "raised_periods": set(),
+                        "raised_frame_count": 0,
+                    },
+                )
+                stats["frame_count"] += run.frame_count
+                stats["similarity_sum"] += run.mean_similarity * run.frame_count
+                stats["longest_run_frames"] = max(
+                    stats["longest_run_frames"], run.frame_count
+                )
+                stats["periods"].add(period.period_index)
+                if run.best_similarity > stats["best_similarity"]:
+                    stats["best_similarity"] = run.best_similarity
+                    stats["character_id"] = run.character_id
+
+            raised_counts: Counter[str] = Counter()
+            for observation in period_observations:
+                for skill in observation.raid.skills:
+                    if skill.raised_flag and skill.skill_card_id is not None:
+                        raised_counts[skill.skill_card_id] += 1
+            for identity, frame_count in raised_counts.items():
+                stats = per_identity.get(identity)
+                if stats is None:
+                    continue
+                stats["raised_periods"].add(period.period_index)
+                stats["raised_frame_count"] += frame_count
+
+        ranked = sorted(
+            per_identity.items(),
+            key=lambda item: (
+                -len(item[1]["raised_periods"]),
+                -int(item[1]["longest_run_frames"]),
+                -int(item[1]["frame_count"]),
+                -(float(item[1]["similarity_sum"]) / int(item[1]["frame_count"])),
+                item[0],
+            ),
+        )[:TEAM_SKILL_IDENTITY_LIMIT]
+        segment.skill_identities = [
+            SkillIdentitySummary(
+                rank=rank,
+                skill_card_id=identity,
+                character_id=(
+                    str(stats["character_id"])
+                    if stats["character_id"] is not None
+                    else None
+                ),
+                frame_count=int(stats["frame_count"]),
+                best_similarity=float(stats["best_similarity"]),
+                mean_similarity=(
+                    float(stats["similarity_sum"]) / int(stats["frame_count"])
+                ),
+                evidence_period_count=len(stats["periods"]),
+                raised_period_count=len(stats["raised_periods"]),
+                longest_run_frames=int(stats["longest_run_frames"]),
+                raised_frame_count=int(stats["raised_frame_count"]),
+            )
+            for rank, (identity, stats) in enumerate(ranked, start=1)
+        ] or None
+
+
+def _split_brightness_periods(
+    observations: list[SceneObservation],
+) -> list[tuple[list[SceneObservation], bool]]:
+    periods: list[tuple[list[SceneObservation], bool]] = []
+    current: list[SceneObservation] = []
+    for observation in observations:
+        current.append(observation)
+        if observation.raid is not None and observation.raid.brightness_recovery_triggered:
+            periods.append((current, True))
+            current = []
+    if current:
+        periods.append((current, False))
+    return periods
+
+
+def _build_brightness_period(
+    period_index: int,
+    observations: list[SceneObservation],
+    completed: bool,
+) -> BrightnessPeriodSummary:
+    first = observations[0]
+    last = observations[-1]
+    dark_start = next(
+        (
+            observation
+            for observation in observations
+            if observation.raid is not None
+            and (
+                observation.raid.brightness_darkened_triggered
+                or observation.raid.brightness_state == "dark"
+            )
+        ),
+        None,
+    )
+    recovery = next(
+        (
+            observation
+            for observation in reversed(observations)
+            if observation.raid is not None
+            and observation.raid.brightness_recovery_triggered
+        ),
+        None,
+    )
+    runs = _build_identity_runs(observations)
+    raised_skills = [
+        skill
+        for observation in observations
+        if observation.raid is not None
+        for skill in observation.raid.skills
+        if skill.raised_flag and skill.x_slot is not None
+    ]
+    raised_x_slot: int | None = None
+    raised_identity: str | None = None
+    if raised_skills:
+        slot_counts = Counter(skill.x_slot for skill in raised_skills)
+        raised_x_slot = min(
+            slot_counts,
+            key=lambda slot: (
+                -slot_counts[slot],
+                -sum(
+                    skill.raised_offset_ratio or 0.0
+                    for skill in raised_skills
+                    if skill.x_slot == slot
+                ),
+                slot,
+            ),
+        )
+        identity_candidates = [
+            skill
+            for skill in raised_skills
+            if skill.x_slot == raised_x_slot and skill.skill_card_id is not None
+        ]
+        if identity_candidates:
+            identity_counts = Counter(
+                skill.skill_card_id for skill in identity_candidates
+            )
+            raised_identity = min(
+                identity_counts,
+                key=lambda identity: (
+                    -identity_counts[identity],
+                    -sum(
+                        skill.similarity or 0.0
+                        for skill in identity_candidates
+                        if skill.skill_card_id == identity
+                    ),
+                    identity,
+                ),
+            )
+
+    return BrightnessPeriodSummary(
+        period_index=period_index,
+        started_at_frame_index=first.frame_index,
+        started_at_video_time_ms=first.video_time_ms,
+        ended_at_frame_index=last.frame_index,
+        ended_at_video_time_ms=last.video_time_ms,
+        dark_started_at_frame_index=dark_start.frame_index if dark_start else None,
+        dark_started_at_video_time_ms=dark_start.video_time_ms if dark_start else None,
+        recovered_at_frame_index=recovery.frame_index if recovery else None,
+        recovered_at_video_time_ms=recovery.video_time_ms if recovery else None,
+        completed=completed,
+        raised_x_slot=raised_x_slot,
+        raised_skill_card_id=raised_identity,
+        identity_runs=runs,
+    )
+
+
+def _build_identity_runs(
+    observations: list[SceneObservation],
+) -> list[SkillIdentityRunSummary]:
+    finished: list[SkillIdentityRunSummary] = []
+    active: dict[int, dict[str, Any]] = {}
+
+    def finish(slot: int) -> None:
+        run = active.pop(slot)
+        finished.append(
+            SkillIdentityRunSummary(
+                x_slot=slot,
+                skill_card_id=run["skill_card_id"],
+                character_id=run["character_id"],
+                started_at_frame_index=run["started_at_frame_index"],
+                ended_at_frame_index=run["ended_at_frame_index"],
+                frame_count=run["frame_count"],
+                best_similarity=run["best_similarity"],
+                mean_similarity=run["similarity_sum"] / run["frame_count"],
+            )
+        )
+
+    for observation in observations:
+        current = {
+            skill.x_slot: skill
+            for skill in observation.raid.skills
+            if skill.selected
+            and not skill.empty_flag
+            and skill.x_slot is not None
+            and skill.skill_card_id is not None
+            and skill.similarity is not None
+        }
+        for slot in list(active):
+            skill = current.get(slot)
+            if skill is None or skill.skill_card_id != active[slot]["skill_card_id"]:
+                finish(slot)
+        for slot, skill in current.items():
+            if slot not in active:
+                active[slot] = {
+                    "skill_card_id": skill.skill_card_id,
+                    "character_id": skill.character_id,
+                    "started_at_frame_index": observation.frame_index,
+                    "ended_at_frame_index": observation.frame_index,
+                    "frame_count": 0,
+                    "similarity_sum": 0.0,
+                    "best_similarity": skill.similarity,
+                }
+            run = active[slot]
+            run["ended_at_frame_index"] = observation.frame_index
+            run["frame_count"] += 1
+            run["similarity_sum"] += skill.similarity
+            if skill.similarity > run["best_similarity"]:
+                run["best_similarity"] = skill.similarity
+                run["character_id"] = skill.character_id
+
+    for slot in list(active):
+        finish(slot)
+    return sorted(
+        finished,
+        key=lambda run: (run.started_at_frame_index, run.x_slot, run.skill_card_id),
+    )
 
 
 def _add_warning(warnings: list[str], warning: str) -> None:

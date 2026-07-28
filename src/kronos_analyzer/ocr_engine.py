@@ -20,6 +20,7 @@ from .schemas import OCRDump, OCRLine
 RecognitionProfile = Literal["default", "digits"]
 OCRModelPreset = Literal["mobile", "server"]
 logger = logging.getLogger(__name__)
+_RAPIDOCR_REC_TENSORRT_MAX_WIDTH = 2048
 
 
 @dataclass(frozen=True)
@@ -270,9 +271,18 @@ class RapidOCREngine:
         self._shape_log_context: str | None = None
         self._engine = RapidOCR(params=build_rapidocr_params(config))
         self._ort_bindings = _bind_rapidocr_ort_sessions(self._engine, config)
+        rec_binding = self._ort_bindings.get("rec")
+        rec_max_input_width = (
+            _RAPIDOCR_REC_TENSORRT_MAX_WIDTH
+            if rec_binding is not None
+            and rec_binding.active_providers
+            and rec_binding.active_providers[0] == "TensorrtExecutionProvider"
+            else None
+        )
         _install_ocr_shape_logging(
             self._engine,
             context_provider=lambda: self._shape_log_context,
+            rec_max_input_width=rec_max_input_width,
         )
         self._log_execution_providers()
 
@@ -322,7 +332,16 @@ class RapidOCREngine:
         model_preset: OCRModelPreset | None = None,
     ) -> list[list[list[float]]]:
         _validate_fixed_engine_model_preset(self.config, model_preset)
-        result = self._engine(image_array, use_cls=False, use_rec=False)
+        previous_use_cls = self._engine.use_cls
+        previous_use_rec = self._engine.use_rec
+        try:
+            result = self._engine(image_array, use_cls=False, use_rec=False)
+        finally:
+            # RapidOCR persists non-None call options on the shared engine.
+            # Detection-only overrides must not disable classification or
+            # recognition for subsequent full-frame OCR calls.
+            self._engine.use_cls = previous_use_cls
+            self._engine.use_rec = previous_use_rec
         boxes = _coerce_sequence(getattr(result, "boxes", None))
         return [_normalize_box(box) for box in boxes]
 
@@ -507,10 +526,13 @@ class _ShapeLoggingOrtSession:
         session: Any,
         component_name: str,
         context_provider: Callable[[], str | None],
+        *,
+        max_input_width: int | None = None,
     ) -> None:
         self._session = session
         self._component_name = component_name
         self._context_provider = context_provider
+        self._max_input_width = max_input_width
 
     def run(self, output_names: Any, input_feed: Any, *args: Any, **kwargs: Any) -> Any:
         shapes = {
@@ -523,7 +545,14 @@ class _ShapeLoggingOrtSession:
             self._component_name,
             shapes,
         )
-        return self._session.run(output_names, input_feed, *args, **kwargs)
+        bounded_feed = input_feed
+        if self._max_input_width is not None:
+            bounded_feed = _bound_ocr_input_width(
+                input_feed,
+                component_name=self._component_name,
+                max_width=self._max_input_width,
+            )
+        return self._session.run(output_names, bounded_feed, *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -533,6 +562,7 @@ def _install_ocr_shape_logging(
     rapidocr_engine: Any,
     *,
     context_provider: Callable[[], str | None],
+    rec_max_input_width: int | None = None,
 ) -> None:
     for component_name, component in (
         ("det", getattr(rapidocr_engine, "text_det", None)),
@@ -547,7 +577,59 @@ def _install_ocr_shape_logging(
             session,
             component_name,
             context_provider,
+            max_input_width=(
+                rec_max_input_width if component_name == "rec" else None
+            ),
         )
+
+
+def _bound_ocr_input_width(
+    input_feed: Any,
+    *,
+    component_name: str,
+    max_width: int,
+) -> Any:
+    for input_name, value in input_feed.items():
+        shape = tuple(int(dimension) for dimension in getattr(value, "shape", ()))
+        if len(shape) != 4 or shape[-1] <= max_width:
+            continue
+
+        resized_value = _resize_nchw_width(value, max_width)
+        bounded_feed = dict(input_feed)
+        bounded_feed[input_name] = resized_value
+        logger.warning(
+            "OCR ORT input resized to TensorRT profile component=%s input=%s "
+            "original_shape=%s resized_shape=%s",
+            component_name,
+            input_name,
+            list(shape),
+            list(resized_value.shape),
+        )
+        return bounded_feed
+    return input_feed
+
+
+def _resize_nchw_width(value: Any, width: int) -> Any:
+    import cv2
+    import numpy as np
+
+    array = np.asarray(value)
+    batch_size, channels, height, _ = array.shape
+    resized_batch = np.empty(
+        (batch_size, channels, height, width),
+        dtype=array.dtype,
+    )
+    for index, image in enumerate(array):
+        image_hwc = np.transpose(image, (1, 2, 0))
+        resized_hwc = cv2.resize(
+            image_hwc,
+            (width, height),
+            interpolation=cv2.INTER_AREA,
+        )
+        if resized_hwc.ndim == 2:
+            resized_hwc = resized_hwc[:, :, np.newaxis]
+        resized_batch[index] = np.transpose(resized_hwc, (2, 0, 1))
+    return resized_batch
 
 
 def _bind_rapidocr_ort_sessions(
@@ -610,7 +692,7 @@ def _rapidocr_tensorrt_profile(
         "rec": (
             (1, 3, 48, 32),
             (8, 3, 48, 320),
-            (16, 3, 48, 2048),
+            (16, 3, 48, _RAPIDOCR_REC_TENSORRT_MAX_WIDTH),
         ),
     }
     try:

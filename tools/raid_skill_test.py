@@ -24,7 +24,7 @@ _ensure_workspace_paths()
 
 DEFAULT_YOLO_WEIGHTS = Path("training_runs/yolo/portrait_merged_yolo26n/weights/best.pt")
 DEFAULT_SKILL_CHECKPOINT = Path("training_runs/kronos_skill_arcface/best.pt")
-DEFAULT_CANONICAL_MANIFEST = Path(r"D:\kronos-training\skill_canonical\manifest.jsonl")
+DEFAULT_CANONICAL_SHARDS = r"D:\kronos-training\skill-canonical\skill-canonical-*.tar"
 DEFAULT_GLOB = "*.png"
 DEFAULT_TOPK = 5
 DEFAULT_CONF_THRESHOLD = 0.25
@@ -37,8 +37,9 @@ CANONICAL_CARD_ASPECT_RATIO = CANONICAL_CARD_WIDTH / CANONICAL_CARD_HEIGHT
 @dataclass(frozen=True)
 class CanonicalImageRecord:
     skill_card_id: str
-    character_id: str | None
-    image_path: Path
+    character_id: str
+    shard_path: Path
+    member_name: str
     render_mode: str | None = None
     variant_index: int | None = None
 
@@ -81,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--glob", default=DEFAULT_GLOB, help="Glob used when --input points to a directory.")
     parser.add_argument("--yolo-weights", type=Path, default=DEFAULT_YOLO_WEIGHTS)
     parser.add_argument("--skill-checkpoint", type=Path, default=DEFAULT_SKILL_CHECKPOINT)
-    parser.add_argument("--canonical-manifest", type=Path, default=DEFAULT_CANONICAL_MANIFEST)
+    parser.add_argument("--canonical-shards", action="append", default=None)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--topk", type=int, default=DEFAULT_TOPK)
     parser.add_argument("--conf-threshold", type=float, default=DEFAULT_CONF_THRESHOLD)
@@ -102,12 +103,13 @@ def run_cli(args: argparse.Namespace) -> int:
 
     image_paths = collect_input_images(input_path, args.glob)
     runtime = load_skill_runtime(args.skill_checkpoint, args.device)
-    canonical_records = load_canonical_records(args.canonical_manifest)
+    canonical_shards = args.canonical_shards or [DEFAULT_CANONICAL_SHARDS]
+    canonical_records = load_canonical_records(canonical_shards)
     canonical_index = build_canonical_index(canonical_records, runtime)
     detector = create_yolo_detector(args.yolo_weights, runtime.resolved_device_name)
 
     predict_fn = (
-        predict_crop_with_flash_recovery if args.flash_recovery else predict_crop
+        predict_crop_with_flash_recovery if getattr(args, "flash_recovery", False) else predict_crop
     )
 
     for image_path in image_paths:
@@ -117,7 +119,7 @@ def run_cli(args: argparse.Namespace) -> int:
             detector=detector,
             runtime=runtime,
             canonical_index=canonical_index,
-            canonical_manifest_path=args.canonical_manifest,
+            canonical_shards=canonical_shards,
             yolo_weights_path=args.yolo_weights,
             topk=args.topk,
             conf_threshold=args.conf_threshold,
@@ -136,40 +138,37 @@ def collect_input_images(input_path: Path, pattern: str) -> list[Path]:
     raise FileNotFoundError(f"Input not found: {input_path}")
 
 
-def load_canonical_records(manifest_path: Path) -> list[CanonicalImageRecord]:
-    dataset_root = manifest_path.parent
+def load_canonical_records(shard_patterns: list[str]) -> list[CanonicalImageRecord]:
+    from kronos_shared.webdataset_io import MappedShardStore, build_index, image_component, json_component
+
+    index = build_index(shard_patterns)
+    store = MappedShardStore()
     records: list[CanonicalImageRecord] = []
-    with manifest_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            payload = json.loads(line)
-            identity = payload.get("skill_card_id") or payload.get("character_id")
-            if not identity:
-                continue
-            image_path = payload.get("image_path")
-            if not image_path:
-                continue
+    try:
+        for sample in index.samples:
+            payload = json_component(sample, store)
+            skill_card_id = payload.get("skill_card_id")
+            character_id = payload.get("character_id")
+            if not skill_card_id:
+                raise ValueError(f"Canonical skill sample {sample.key!r} is missing skill_card_id")
+            if not character_id:
+                raise ValueError(f"Canonical skill sample {sample.key!r} is missing character_id")
+            location = image_component(sample)
             records.append(
                 CanonicalImageRecord(
-                    skill_card_id=str(identity),
-                    character_id=payload.get("character_id"),
-                    image_path=resolve_manifest_image_path(dataset_root, str(image_path)),
+                    skill_card_id=str(skill_card_id),
+                    character_id=str(character_id),
+                    shard_path=location.shard_path,
+                    member_name=location.member_name,
                     render_mode=payload.get("render_mode"),
                     variant_index=payload.get("variant_index"),
                 )
             )
+    finally:
+        store.close()
     if not records:
-        raise ValueError(f"Canonical manifest has no usable identity rows: {manifest_path}")
+        raise ValueError("Canonical WebDataset shards have no usable identity rows")
     return records
-
-
-def resolve_manifest_image_path(dataset_root: Path, image_path: str) -> Path:
-    path = Path(image_path)
-    if path.is_absolute():
-        return path
-    return dataset_root / path
 
 
 def load_skill_runtime(checkpoint_path: Path, requested_device_name: str) -> SkillRuntime:
@@ -201,13 +200,20 @@ def build_canonical_index(
 ) -> CanonicalIndex:
     from PIL import Image
     import torch
+    import tarfile
 
     embeddings: list[Any] = []
     batch_tensors: list[Any] = []
 
     with torch.no_grad():
         for record in records:
-            image = Image.open(record.image_path).convert("RGB")
+            with tarfile.open(record.shard_path, mode="r:") as archive:
+                extracted = archive.extractfile(record.member_name)
+                if extracted is None:
+                    raise FileNotFoundError(
+                        f"Canonical member not found: {record.shard_path}:{record.member_name}"
+                    )
+                image = Image.open(extracted).convert("RGB")
             batch_tensors.append(runtime.transform(image))
             if len(batch_tensors) >= batch_size:
                 embeddings.append(run_embedding_batch(batch_tensors, runtime))
@@ -284,7 +290,7 @@ def process_image(
     detector: Callable[[Path, float], list[PortraitDetection]],
     runtime: SkillRuntime,
     canonical_index: CanonicalIndex,
-    canonical_manifest_path: Path,
+    canonical_shards: list[str],
     yolo_weights_path: Path,
     topk: int,
     conf_threshold: float,
@@ -330,7 +336,7 @@ def process_image(
         "image_size": {"width": image.width, "height": image.height},
         "yolo_weights_path": str(yolo_weights_path.resolve()),
         "skill_checkpoint_path": str(runtime.checkpoint_path.resolve()),
-        "canonical_manifest_path": str(canonical_manifest_path.resolve()),
+        "canonical_shards": list(canonical_shards),
         "canonical_image_count": len(canonical_index.records),
         "json_path": str(json_path.resolve()),
         "overlay_path": str(overlay_path.resolve()),
@@ -411,7 +417,8 @@ def build_top_matches(similarities: Any, records: list[CanonicalImageRecord], to
                 "rank": rank,
                 "skill_card_id": record.skill_card_id,
                 "character_id": record.character_id,
-                "canonical_image_path": str(record.image_path.resolve()),
+                "canonical_shard_path": str(record.shard_path.resolve()),
+                "canonical_member_name": record.member_name,
                 "similarity": float(value),
             }
         )
