@@ -78,6 +78,31 @@ class OCREngineTests(unittest.TestCase):
         self.assertIn("component=rec", joined)
         self.assertIn("[22, 3, 48, 515]", joined)
 
+    def test_shape_logging_session_resizes_oversized_recognition_input(self) -> None:
+        received_shapes = []
+        session = SimpleNamespace(
+            run=lambda output_names, input_feed, *args, **kwargs: received_shapes.append(
+                tuple(input_feed["x"].shape)
+            )
+            or ["result"]
+        )
+        proxy = _ShapeLoggingOrtSession(
+            session,
+            "rec",
+            lambda: "frame_009804.png",
+            max_input_width=2048,
+        )
+        oversized = np.zeros((4, 3, 48, 2115), dtype=np.float32)
+
+        with self.assertLogs("kronos_analyzer.ocr_engine", level="INFO") as captured:
+            result = proxy.run(None, {"x": oversized})
+
+        self.assertEqual(result, ["result"])
+        self.assertEqual(received_shapes, [(4, 3, 48, 2048)])
+        joined = "\n".join(captured.output)
+        self.assertIn("original_shape=[4, 3, 48, 2115]", joined)
+        self.assertIn("resized_shape=[4, 3, 48, 2048]", joined)
+
     def test_build_rapidocr_params_defaults_use_configured_weights(self) -> None:
         with patch("kronos_analyzer.ocr_engine._get_onnxruntime_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
             params = build_rapidocr_params(OCRBackendConfig())
@@ -345,6 +370,57 @@ class OCREngineTests(unittest.TestCase):
 
         default_mock.assert_called_once()
         self.assertEqual(digits_mock.call_count, 2)
+
+    def test_detect_text_restores_rapidocr_flags(self) -> None:
+        class StatefulRapidOCR:
+            def __init__(self) -> None:
+                self.use_cls = True
+                self.use_rec = True
+
+            def __call__(self, image_array, *, use_cls=None, use_rec=None):
+                if use_cls is not None:
+                    self.use_cls = use_cls
+                if use_rec is not None:
+                    self.use_rec = use_rec
+                return SimpleNamespace(
+                    boxes=[[[1.0, 2.0], [3.0, 2.0], [3.0, 4.0], [1.0, 4.0]]]
+                )
+
+        backend = StatefulRapidOCR()
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._engine = backend
+
+        boxes = engine.detect_text(object())
+
+        self.assertEqual(
+            boxes,
+            [[[1.0, 2.0], [3.0, 2.0], [3.0, 4.0], [1.0, 4.0]]],
+        )
+        self.assertTrue(backend.use_cls)
+        self.assertTrue(backend.use_rec)
+
+    def test_detect_text_restores_rapidocr_flags_after_failure(self) -> None:
+        class FailingStatefulRapidOCR:
+            def __init__(self) -> None:
+                self.use_cls = True
+                self.use_rec = True
+
+            def __call__(self, image_array, *, use_cls=None, use_rec=None):
+                self.use_cls = use_cls
+                self.use_rec = use_rec
+                raise RuntimeError("detection failed")
+
+        backend = FailingStatefulRapidOCR()
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._engine = backend
+
+        with self.assertRaisesRegex(RuntimeError, "detection failed"):
+            engine.detect_text(object())
+
+        self.assertTrue(backend.use_cls)
+        self.assertTrue(backend.use_rec)
 
     def test_ocr_run_writes_visualization_without_exposing_backend_types(self) -> None:
         dump = OCRDump(image="frame.png", line_count=1, combined_text="alpha", lines=[OCRLine(text="alpha", score=0.9, box=[])])
