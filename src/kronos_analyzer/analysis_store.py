@@ -49,8 +49,6 @@ class VideoAnalysisStore:
         raid_boss: str = "Decagrammaton: Binah",
         flush_frame_interval: int = 512,
     ) -> None:
-        import duckdb
-
         if flush_frame_interval <= 0:
             raise ValueError("flush_frame_interval must be positive")
         self.output_path = Path(output_path).expanduser().resolve()
@@ -58,6 +56,10 @@ class VideoAnalysisStore:
         self.temp_path = self.output_path.parent / f".{self.output_path.name}.{uuid4().hex}.tmp"
         self.artifacts = artifacts
         self.raid_boss = resolve_raid_boss(raid_boss)
+        self._source_video_path = Path(source_video_path).expanduser().resolve()
+        self._analysis_fps = int(analysis_fps)
+        self._config = config
+        self._battle_cost_artifact = battle_cost_artifact
         self._connection: Any | None = None
         self._flush_frame_interval = flush_frame_interval
         self._pending_event_rows: list[list[Any]] = []
@@ -66,53 +68,6 @@ class VideoAnalysisStore:
         self._sampled_frame_count = 0
         self._resolved_event_count = 0
         self._detection_count = 0
-        try:
-            self._connection = duckdb.connect(str(self.temp_path))
-            self._create_schema()
-            self._connection.execute(
-                """
-                INSERT INTO analysis_run VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
-                """,
-                [
-                    ANALYSIS_STORE_SCHEMA_VERSION,
-                    str(Path(source_video_path).expanduser().resolve()),
-                    int(analysis_fps),
-                    artifacts.yolo_model_sha256,
-                    artifacts.skill_model_sha256,
-                    artifacts.canonical_source_sha256,
-                    artifacts.canonical_cache_schema_version,
-                    artifacts.embedding_dim,
-                    artifacts.image_size,
-                    artifacts.input_layout,
-                    artifacts.input_color,
-                    json.dumps(artifacts.input_mean),
-                    json.dumps(artifacts.input_std),
-                    json.dumps(artifacts.yolo_active_providers),
-                    json.dumps(artifacts.skill_active_providers),
-                    json.dumps(asdict(config), sort_keys=True),
-                    json.dumps(battle_cost_artifact, sort_keys=True),
-                    datetime.now(timezone.utc).isoformat(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    "[]",
-                    self.raid_boss.label,
-                    self.raid_boss.timer_max_ms,
-                    "{}",
-                ],
-            )
-            _record_lifecycle(
-                self.output_path,
-                "store_created",
-                temp_path=str(self.temp_path),
-                source_video_path=str(Path(source_video_path).expanduser().resolve()),
-            )
-        except BaseException:
-            self.abort()
-            raise
 
     def append_event(
         self,
@@ -132,7 +87,6 @@ class VideoAnalysisStore:
         brightness_darkened_triggered: bool = False,
         brightness_recovery_triggered: bool = False,
     ) -> None:
-        self._require_open()
         self._pending_event_rows.append(
             [
                 int(frame_index), int(video_time_ms), image_name, scene,
@@ -181,7 +135,7 @@ class VideoAnalysisStore:
 
     def apply_selection(self, summary: RaidSkillSelectionSummary) -> None:
         self._flush_pending_rows()
-        connection = self._require_open()
+        connection = self._ensure_open()
         _record_lifecycle(
             self.output_path,
             "selection_started",
@@ -219,7 +173,7 @@ class VideoAnalysisStore:
     def finalize(self) -> Path:
         _record_lifecycle(self.output_path, "finalize_started")
         self._flush_pending_rows()
-        connection = self._require_open()
+        connection = self._ensure_open()
         connection.execute(
             """
             UPDATE analysis_run SET sampled_frame_count = ?, resolved_event_count = ?,
@@ -271,7 +225,7 @@ class VideoAnalysisStore:
             event_count=pending_event_count,
             detection_count=pending_detection_count,
         )
-        connection = self._require_open()
+        connection = self._ensure_open()
         event_batch = (
             _event_arrow_table(self._pending_event_rows)
             if self._pending_event_rows
@@ -321,6 +275,60 @@ class VideoAnalysisStore:
         if self._connection is None:
             raise RuntimeError("Video analysis store is closed")
         return self._connection
+
+    def _ensure_open(self) -> Any:
+        if self._connection is not None:
+            return self._connection
+        import duckdb
+
+        try:
+            self._connection = duckdb.connect(str(self.temp_path))
+            self._create_schema()
+            self._connection.execute(
+                """
+                INSERT INTO analysis_run VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                [
+                    ANALYSIS_STORE_SCHEMA_VERSION,
+                    str(self._source_video_path),
+                    self._analysis_fps,
+                    self.artifacts.yolo_model_sha256,
+                    self.artifacts.skill_model_sha256,
+                    self.artifacts.canonical_source_sha256,
+                    self.artifacts.canonical_cache_schema_version,
+                    self.artifacts.embedding_dim,
+                    self.artifacts.image_size,
+                    self.artifacts.input_layout,
+                    self.artifacts.input_color,
+                    json.dumps(self.artifacts.input_mean),
+                    json.dumps(self.artifacts.input_std),
+                    json.dumps(self.artifacts.yolo_active_providers),
+                    json.dumps(self.artifacts.skill_active_providers),
+                    json.dumps(asdict(self._config), sort_keys=True),
+                    json.dumps(self._battle_cost_artifact, sort_keys=True),
+                    datetime.now(timezone.utc).isoformat(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    "[]",
+                    self.raid_boss.label,
+                    self.raid_boss.timer_max_ms,
+                    "{}",
+                ],
+            )
+            _record_lifecycle(
+                self.output_path,
+                "store_created",
+                temp_path=str(self.temp_path),
+                source_video_path=str(self._source_video_path),
+            )
+            return self._connection
+        except BaseException:
+            self.abort()
+            raise
 
     def _create_schema(self) -> None:
         connection = self._require_open()

@@ -146,10 +146,11 @@ def analyze_video(
     engine: OCREngine,
     raid_skill_analyzer: RaidSkillAnalyzer,
     battle_cost_classifier: BattleCostModelLayer | None = None,
-    battle_cost_source: Literal["classifier", "ocr"] = "classifier",
+    mobile_ocr_batch_size: int = 8,
     analysis_path: Path,
     raid_boss: str = "Decagrammaton: Binah",
     video_source: PyAVVideoSource | None = None,
+    pipeline_profile_path: Path | None = None,
 ) -> VideoAnalysisResult:
     from .raid_boss_catalog import resolve_raid_boss
 
@@ -170,21 +171,58 @@ def analyze_video(
     raid_tracker = RaidTracker(
         skill_analyzer=raid_skill_analyzer,
         cost_classifier=battle_cost_classifier,
-        cost_source=battle_cost_source,
+        cost_source="classifier",
         timer_max_ms=boss.timer_max_ms,
     )
+    from .pipeline_profiler import PipelineProfiler, profile_span
+
+    pipeline_profiler = (
+        PipelineProfiler(pipeline_profile_path)
+        if pipeline_profile_path is not None
+        else None
+    )
+    # Metadata has already been copied into the store. Runtime sessions are
+    # recreated, used, and destroyed inside their dedicated worker threads.
+    release_skills = getattr(
+        raid_skill_analyzer,
+        "release_runtime_sessions",
+        None,
+    )
+    if callable(release_skills):
+        release_skills()
+    release_cost = getattr(
+        battle_cost_classifier,
+        "release_runtime_session",
+        None,
+    )
+    if callable(release_cost):
+        release_cost()
     try:
-        result = _analyze_video_core(
+        from .offline_analyzer import analyze_offline_core
+
+        result = analyze_offline_core(
             video_path=video_path,
             engine=engine,
             raid_tracker=raid_tracker,
             analysis_store=analysis_store,
-            video_source=video_source,
+            video_source=video_source or create_video_source(),
+            analysis_frame_interval_ms=ANALYSIS_FRAME_INTERVAL_MS,
+            mobile_ocr_batch_size=mobile_ocr_batch_size,
+            pipeline_profiler=pipeline_profiler,
         )
-        finalized_path = analysis_store.finalize()
+        with profile_span(
+            pipeline_profiler,
+            "phase",
+            "canonical_finalize",
+        ):
+            finalized_path = analysis_store.finalize()
     except BaseException:
         analysis_store.abort()
+        if pipeline_profiler is not None:
+            pipeline_profiler.finalize(success=False)
         raise
+    if pipeline_profiler is not None:
+        pipeline_profiler.finalize(success=True)
     result.analysis_path = str(finalized_path)
     return result
 
@@ -230,7 +268,9 @@ def _analyze_video_core(
         detection: Any = None
         scene_diagnostics: dict[str, Any] = {}
         try:
-            model_preset: OCRModelPreset = "server" if previous_detected_scene == "character_select" else "mobile"
+            # Compatibility-only synchronous core follows the same primary-pass
+            # policy as the offline runtime: full-frame OCR is always mobile.
+            model_preset: OCRModelPreset = "mobile"
             stage_started = time.perf_counter()
             run = engine.run(image_array, frame.image_name, model_preset=model_preset)
             ocr_ms += _elapsed_ms(stage_started)
@@ -241,15 +281,6 @@ def _analyze_video_core(
             scene_detection_ms += _elapsed_ms(stage_started)
             detected_scene = detection.scene
             if detection.scene != previous_detected_scene:
-                if detection.scene == "character_select" and model_preset != "server":
-                    stage_started = time.perf_counter()
-                    run = engine.run(image_array, frame.image_name, model_preset="server")
-                    ocr_ms += _elapsed_ms(stage_started)
-                    stage_started = time.perf_counter()
-                    detection = detect_scene_details(run.dump)
-                    scene_detection_ms += _elapsed_ms(stage_started)
-                    detected_scene = detection.scene
-                    model_preset = "server"
                 logger.info(
                     "Scene changed at frame=%d time_ms=%d from=%s to=%s because %s text_excerpt=%r",
                     frame.frame_index,
@@ -390,6 +421,9 @@ def build_scene_observation(
     raid_tracker: RaidTracker | None = None,
     model_preset: OCRModelPreset | None = None,
     diagnostic_sink: dict[str, Any] | None = None,
+    cost_decision: Any = None,
+    skill_detections: Any = None,
+    precomputed_inference: bool = False,
 ) -> SceneObservation | None:
     from .cli import detect_scene
 
@@ -428,6 +462,14 @@ def build_scene_observation(
                 engine,
                 frame_index=frame_index,
                 video_time_ms=video_time_ms,
+                **(
+                    {
+                        "cost_decision": cost_decision,
+                        "skill_detections": skill_detections or (),
+                    }
+                    if precomputed_inference
+                    else {}
+                ),
             )
             if raid_tracker is not None
             else extract_raid_fields(dump)

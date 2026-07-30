@@ -4,8 +4,9 @@ from dataclasses import dataclass, field, replace
 import gc
 import logging
 from pathlib import Path
+import threading
 import time
-from typing import Any, Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol, Sequence
 
 from .ort_runtime import (
     OrtRuntimeConfig,
@@ -43,10 +44,13 @@ class OCRBackendConfig:
     det_model_type: str = "mobile"
     cls_model_type: str = "mobile"
     rec_model_type: str = "mobile"
+    det_batch_num: int = 8
     cls_batch_num: int = 64
     rec_batch_num: int = 16
 
     def __post_init__(self) -> None:
+        if not 1 <= self.det_batch_num <= 8:
+            raise ValueError("OCR detection batch size must be between 1 and 8")
         if self.cls_batch_num <= 0:
             raise ValueError("OCR classification batch size must be positive")
         if self.rec_batch_num <= 0:
@@ -76,6 +80,149 @@ class OCRRun:
         self._write_visualization(output_path)
 
 
+@dataclass(slots=True)
+class OCRPreparedTensorGroup:
+    """One stable equal-shape tensor ready for a detector session call."""
+
+    frame_indices: tuple[int, ...]
+    tensor: Any
+
+
+@dataclass(slots=True)
+class OCRPreparedBatch:
+    """CPU-prepared full frames awaiting one detector owner."""
+
+    image_names: tuple[str, ...]
+    frames: list[dict[str, Any]]
+    tensor_groups: tuple[OCRPreparedTensorGroup, ...] = ()
+
+
+@dataclass(slots=True)
+class OCRDetectedBatch:
+    """Detector outputs still awaiting per-frame box postprocessing."""
+
+    prepared: OCRPreparedBatch
+    det_seconds: float
+
+
+@dataclass(slots=True)
+class OCRCropBatch:
+    """Stable frame/crop envelope produced from one detector batch."""
+
+    detected: OCRDetectedBatch
+    crop_counts: tuple[int, ...]
+    crops: list[Any]
+
+
+@dataclass(slots=True)
+class OCRClassifiedBatch:
+    """Classified/rotated crops awaiting recognition."""
+
+    crop_batch: OCRCropBatch
+    classified_crops: list[Any]
+    cls_result: Any
+    cls_seconds: float
+
+
+@dataclass(slots=True)
+class OCRRecognizedBatch:
+    """Recognized crops ready to be regrouped into frame OCR runs."""
+
+    classified: OCRClassifiedBatch
+    rec_result: Any
+    rec_seconds: float
+
+
+def _opencv_detector_blob(
+    images: Sequence[Any],
+    mean: Sequence[float],
+    std: Sequence[float],
+) -> Any:
+    """Create one BGR NCHW float32 detector tensor without RapidOCR normalize."""
+
+    if not images:
+        raise ValueError("OCR detector tensor group cannot be empty")
+
+    import cv2
+    import numpy as np
+
+    first_shape = tuple(images[0].shape)
+    if any(tuple(image.shape) != first_shape for image in images):
+        raise ValueError("OCR detector tensor group images must have equal shapes")
+
+    mean_array = np.asarray(mean, dtype=np.float32)
+    std_array = np.asarray(std, dtype=np.float32)
+    if mean_array.shape != (3,) or std_array.shape != (3,):
+        raise ValueError("OCR detector normalization requires three BGR channels")
+    if np.any(std_array == 0):
+        raise ValueError("OCR detector normalization standard deviation cannot be zero")
+
+    if np.all(std_array == std_array[0]):
+        height, width = first_shape[:2]
+        return cv2.dnn.blobFromImages(
+            list(images),
+            scalefactor=float(1.0 / (255.0 * std_array[0])),
+            size=(width, height),
+            mean=tuple(float(value * 255.0) for value in mean_array),
+            swapRB=False,
+            crop=False,
+            ddepth=cv2.CV_32F,
+        )
+
+    # OpenCV exposes only one scale factor. Preserve support for future models
+    # with per-channel standard deviations while still avoiding RapidOCR's
+    # float64 intermediates and per-frame tensors.
+    tensor = np.stack(images).astype(np.float32, copy=False)
+    tensor *= np.float32(1.0 / 255.0)
+    tensor -= mean_array
+    tensor /= std_array
+    return np.ascontiguousarray(tensor.transpose(0, 3, 1, 2))
+
+
+def _build_detector_tensor_groups(
+    indexed_images: Sequence[tuple[int, Any, Any]],
+) -> tuple[OCRPreparedTensorGroup, ...]:
+    """Batch resized images by exact geometry and normalization in stable order."""
+
+    groups: dict[
+        tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...]],
+        list[tuple[int, Any]],
+    ] = {}
+    parameters: dict[
+        tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...]],
+        tuple[Sequence[float], Sequence[float]],
+    ] = {}
+    for frame_index, image, preprocess in indexed_images:
+        key = (
+            tuple(image.shape),
+            tuple(float(value) for value in preprocess.mean),
+            tuple(float(value) for value in preprocess.std),
+        )
+        groups.setdefault(key, []).append((frame_index, image))
+        parameters.setdefault(key, (preprocess.mean, preprocess.std))
+
+    return tuple(
+        OCRPreparedTensorGroup(
+            frame_indices=tuple(frame_index for frame_index, _image in group),
+            tensor=_opencv_detector_blob(
+                [image for _frame_index, image in group],
+                parameters[key][0],
+                parameters[key][1],
+            ),
+        )
+        for key, group in groups.items()
+    )
+
+
+@dataclass(slots=True)
+class OCRCropClassification:
+    """Classifier output reusable by full-frame and auxiliary crop requests."""
+
+    images: list[Any]
+    cls_result: Any
+    cls_seconds: float
+
+
 class OCREngine(Protocol):
     def run(
         self,
@@ -84,6 +231,80 @@ class OCREngine(Protocol):
         *,
         model_preset: OCRModelPreset | None = None,
     ) -> OCRRun:
+        ...
+
+    def run_batch(
+        self,
+        image_arrays: Sequence[Any],
+        image_names: Sequence[str],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRun, ...]:
+        ...
+
+    def prepare_detection_batch(
+        self,
+        image_arrays: Sequence[Any],
+        image_names: Sequence[str],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRPreparedBatch:
+        ...
+
+    def infer_detection_batch(
+        self,
+        prepared: OCRPreparedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRDetectedBatch:
+        ...
+
+    def postprocess_detection_batch(
+        self,
+        detected: OCRDetectedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRCropBatch:
+        ...
+
+    def classify_crop_batch(
+        self,
+        crops: OCRCropBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRClassifiedBatch:
+        ...
+
+    def recognize_crop_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognizedBatch:
+        ...
+
+    def assemble_ocr_batch(
+        self,
+        recognized: OCRRecognizedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRun, ...]:
+        ...
+
+    def classify_crops(
+        self,
+        crops: Sequence[Any],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRCropClassification:
+        ...
+
+    def recognize_classified_crops(
+        self,
+        classified: OCRCropClassification,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> list[OCRLine]:
         ...
 
     def detect_text(
@@ -207,6 +428,97 @@ class OnDemandOCREngine:
     ) -> OCRRun:
         return self._get_engine(model_preset=model_preset).run(image_array, image_name)
 
+    def run_batch(
+        self,
+        image_arrays: Sequence[Any],
+        image_names: Sequence[str],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRun, ...]:
+        return self._get_engine(model_preset=model_preset).run_batch(
+            image_arrays,
+            image_names,
+        )
+
+    def prepare_detection_batch(
+        self,
+        image_arrays: Sequence[Any],
+        image_names: Sequence[str],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRPreparedBatch:
+        return self._get_engine(
+            model_preset=model_preset
+        ).prepare_detection_batch(image_arrays, image_names)
+
+    def infer_detection_batch(
+        self,
+        prepared: OCRPreparedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRDetectedBatch:
+        return self._get_engine(
+            model_preset=model_preset
+        ).infer_detection_batch(prepared)
+
+    def postprocess_detection_batch(
+        self,
+        detected: OCRDetectedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRCropBatch:
+        return self._get_engine(
+            model_preset=model_preset
+        ).postprocess_detection_batch(detected)
+
+    def classify_crop_batch(
+        self,
+        crops: OCRCropBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRClassifiedBatch:
+        return self._get_engine(
+            model_preset=model_preset
+        ).classify_crop_batch(crops)
+
+    def recognize_crop_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognizedBatch:
+        return self._get_engine(
+            model_preset=model_preset
+        ).recognize_crop_batch(classified)
+
+    def assemble_ocr_batch(
+        self,
+        recognized: OCRRecognizedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRun, ...]:
+        return self._get_engine(
+            model_preset=model_preset
+        ).assemble_ocr_batch(recognized)
+
+    def classify_crops(
+        self,
+        crops: Sequence[Any],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRCropClassification:
+        return self._get_engine(model_preset=model_preset).classify_crops(crops)
+
+    def recognize_classified_crops(
+        self,
+        classified: OCRCropClassification,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> list[OCRLine]:
+        return self._get_engine(
+            model_preset=model_preset
+        ).recognize_classified_crops(classified)
+
     def detect_text(
         self,
         image_array: Any,
@@ -225,8 +537,13 @@ class OnDemandOCREngine:
         return self._get_engine(model_preset=model_preset).recognize_crops(crops, profile=profile)
 
     def unload(self) -> None:
+        active_engine = self._active_engine
         self._active_config = None
         self._active_engine = None
+        close = getattr(active_engine, "close", None)
+        if callable(close):
+            close()
+        del active_engine
         gc.collect()
 
     def _get_engine(self, *, model_preset: OCRModelPreset | None) -> OCREngine:
@@ -268,7 +585,7 @@ class RapidOCREngine:
         from rapidocr import RapidOCR
 
         self.config = config
-        self._shape_log_context: str | None = None
+        self._shape_log_context = threading.local()
         self._engine = RapidOCR(params=build_rapidocr_params(config))
         self._ort_bindings = _bind_rapidocr_ort_sessions(self._engine, config)
         rec_binding = self._ort_bindings.get("rec")
@@ -281,7 +598,7 @@ class RapidOCREngine:
         )
         _install_ocr_shape_logging(
             self._engine,
-            context_provider=lambda: self._shape_log_context,
+            context_provider=self._current_shape_log_context,
             rec_max_input_width=rec_max_input_width,
         )
         self._log_execution_providers()
@@ -295,12 +612,11 @@ class RapidOCREngine:
     ) -> OCRRun:
         _validate_fixed_engine_model_preset(self.config, model_preset)
         started = time.perf_counter()
-        previous_context = getattr(self, "_shape_log_context", None)
-        self._shape_log_context = image_name
+        previous_context = self._push_shape_log_context(image_name)
         try:
             result = self._engine(image_array)
         finally:
-            self._shape_log_context = previous_context
+            self._pop_shape_log_context(previous_context)
         wall_ms = (time.perf_counter() - started) * 1000.0
         component_times = list(getattr(result, "elapse_list", []) or [])
         component_times.extend([None] * (3 - len(component_times)))
@@ -324,6 +640,391 @@ class RapidOCREngine:
             dump=dump,
             _write_visualization=lambda output_path: result.vis(str(output_path)),
         )
+
+    def close(self) -> None:
+        """Break RapidOCR wrapper cycles before releasing native ORT sessions."""
+
+        engine = self._engine
+        bindings = self._ort_bindings
+        self._engine = None
+        self._ort_bindings = {}
+        sessions: list[Any] = []
+        for component in (
+            getattr(engine, "text_rec", None),
+            getattr(engine, "text_cls", None),
+            getattr(engine, "text_det", None),
+        ):
+            wrapper = getattr(component, "session", None)
+            session = getattr(wrapper, "session", None)
+            if isinstance(session, _ShapeLoggingOrtSession):
+                session._context_provider = lambda: None
+                native_session = session._session
+                session._session = None
+                wrapper.session = None
+                sessions.append(native_session)
+            elif session is not None:
+                wrapper.session = None
+                sessions.append(session)
+        bindings.clear()
+        del bindings, engine
+        while sessions:
+            sessions.pop()
+        gc.collect()
+
+    def run_batch(
+        self,
+        image_arrays: Sequence[Any],
+        image_names: Sequence[str],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRun, ...]:
+        """Synchronously compose the staged OCR API for compatibility callers."""
+
+        started = time.perf_counter()
+        prepared = self.prepare_detection_batch(
+            image_arrays,
+            image_names,
+            model_preset=model_preset,
+        )
+        detected = self.infer_detection_batch(
+            prepared,
+            model_preset=model_preset,
+        )
+        crops = self.postprocess_detection_batch(
+            detected,
+            model_preset=model_preset,
+        )
+        classified = self.classify_crop_batch(
+            crops,
+            model_preset=model_preset,
+        )
+        recognized = self.recognize_crop_batch(
+            classified,
+            model_preset=model_preset,
+        )
+        results = self.assemble_ocr_batch(
+            recognized,
+            model_preset=model_preset,
+        )
+        logger.info(
+            "OCR batch timing frames=%d lines=%d det_ms=%.3f cls_ms=%.3f "
+            "rec_ms=%.3f wall_ms=%.3f",
+            len(results),
+            sum(run.dump.line_count for run in results),
+            detected.det_seconds * 1000.0,
+            classified.cls_seconds * 1000.0,
+            recognized.rec_seconds * 1000.0,
+            (time.perf_counter() - started) * 1000.0,
+        )
+        return results
+
+    def prepare_detection_batch(
+        self,
+        image_arrays: Sequence[Any],
+        image_names: Sequence[str],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRPreparedBatch:
+        """Perform full-frame CPU preparation without invoking a model."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if len(image_arrays) != len(image_names):
+            raise ValueError("OCR batch images and names must have equal lengths")
+        if len(image_arrays) > self.config.det_batch_num:
+            raise ValueError(
+                "OCR batch exceeds configured detection batch size "
+                f"{self.config.det_batch_num}: {len(image_arrays)}"
+            )
+
+        from rapidocr.ch_ppocr_det import TextDetOutput
+        from rapidocr.utils.process_img import apply_vertical_padding
+
+        frames: list[dict[str, Any]] = []
+        resized_images: list[tuple[int, Any, Any]] = []
+        for frame_index, image_array in enumerate(image_arrays):
+            original = self._engine.load_img(image_array)
+            image, op_record = self._engine.preprocess_img(original)
+            image, op_record = apply_vertical_padding(
+                image,
+                op_record,
+                self._engine.width_height_ratio,
+                self._engine.min_height,
+            )
+            detector = self._engine.text_det
+            preprocess = detector.get_preprocess(
+                max(image.shape[0], image.shape[1])
+            )
+            resized = preprocess.resize(image)
+            frames.append(
+                {
+                    "original": original,
+                    "image": image,
+                    "op_record": op_record,
+                    "prediction": None,
+                    "det": TextDetOutput(),
+                    "crops": [],
+                }
+            )
+            if resized is not None:
+                resized_images.append((frame_index, resized, preprocess))
+        return OCRPreparedBatch(
+            tuple(str(name) for name in image_names),
+            frames,
+            _build_detector_tensor_groups(resized_images),
+        )
+
+    def infer_detection_batch(
+        self,
+        prepared: OCRPreparedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRDetectedBatch:
+        """Invoke only the detector session for one prepared frame envelope."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        import numpy as np
+
+        started = time.perf_counter()
+        detector = self._engine.text_det
+        previous_context = self._push_shape_log_context(
+            _ocr_batch_context(prepared.image_names, "det")
+        )
+        try:
+            for group in prepared.tensor_groups:
+                predictions = np.asarray(detector.session(group.tensor))
+                if predictions.shape[0] != len(group.frame_indices):
+                    raise ValueError(
+                        "OCR detector returned a different batch size: "
+                        f"expected {len(group.frame_indices)}, got {predictions.shape}"
+                    )
+                for batch_index, frame_index in enumerate(group.frame_indices):
+                    prepared.frames[frame_index]["prediction"] = predictions[
+                        batch_index : batch_index + 1
+                    ]
+        finally:
+            self._pop_shape_log_context(previous_context)
+        return OCRDetectedBatch(prepared, time.perf_counter() - started)
+
+    def postprocess_detection_batch(
+        self,
+        detected: OCRDetectedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRCropBatch:
+        """Postprocess detector maps and copy crops in stable frame/box order."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        from rapidocr.ch_ppocr_det import TextDetOutput
+
+        detector = self._engine.text_det
+        for item in detected.prepared.frames:
+            prediction = item["prediction"]
+            if prediction is None:
+                continue
+            image = item["image"]
+            boxes, scores = detector.postprocess_op(
+                prediction,
+                image.shape[:2],
+            )
+            if len(boxes) < 1:
+                continue
+            boxes = detector.sorted_boxes(boxes)
+            item["det"] = TextDetOutput(
+                img=image,
+                boxes=boxes,
+                scores=scores,
+            )
+            item["crops"] = self._engine.crop_text_regions(image, boxes)
+
+        crop_counts = tuple(
+            len(item["crops"]) for item in detected.prepared.frames
+        )
+        return OCRCropBatch(
+            detected,
+            crop_counts,
+            [
+                crop
+                for item in detected.prepared.frames
+                for crop in item["crops"]
+            ],
+        )
+
+    def classify_crop_batch(
+        self,
+        crops: OCRCropBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRClassifiedBatch:
+        """Invoke only the text classifier for one finite crop envelope."""
+
+        previous_context = self._push_shape_log_context(
+            _ocr_batch_context(
+                crops.detected.prepared.image_names,
+                "cls",
+            )
+        )
+        try:
+            output = self.classify_crops(
+                crops.crops,
+                model_preset=model_preset,
+            )
+        finally:
+            self._pop_shape_log_context(previous_context)
+        return OCRClassifiedBatch(
+            crops,
+            output.images,
+            output.cls_result,
+            output.cls_seconds,
+        )
+
+    def recognize_crop_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognizedBatch:
+        """Invoke only the text recognizer for one finite crop envelope."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        rec_result: Any = None
+        started = time.perf_counter()
+        previous_context = self._push_shape_log_context(
+            _ocr_batch_context(
+                classified.crop_batch.detected.prepared.image_names,
+                "rec",
+            )
+        )
+        try:
+            if classified.classified_crops and self._engine.use_rec:
+                rec_result = self._engine.recognize_txt(
+                    classified.classified_crops
+                )
+        finally:
+            self._pop_shape_log_context(previous_context)
+        return OCRRecognizedBatch(
+            classified,
+            rec_result,
+            time.perf_counter() - started,
+        )
+
+    def classify_crops(
+        self,
+        crops: Sequence[Any],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRCropClassification:
+        """Classify and rotate a finite crop list on the classifier owner."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        images = list(crops)
+        cls_result: Any = None
+        started = time.perf_counter()
+        if images and self._engine.use_cls:
+            images, cls_result = self._engine.cls_and_rotate(images)
+        return OCRCropClassification(
+            images,
+            cls_result,
+            time.perf_counter() - started,
+        )
+
+    def recognize_classified_crops(
+        self,
+        classified: OCRCropClassification,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> list[OCRLine]:
+        """Recognize already-classified crops on the recognizer owner."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if not classified.images:
+            return []
+        rec_res = self._engine.recognize_txt(classified.images)
+        txts = _coerce_sequence(getattr(rec_res, "txts", None))
+        scores = _coerce_sequence(getattr(rec_res, "scores", None))
+        return [
+            OCRLine(
+                text=str(text),
+                score=(
+                    float(scores[index])
+                    if index < len(scores) and scores[index] is not None
+                    else None
+                ),
+                box=[],
+            )
+            for index, text in enumerate(txts)
+        ]
+
+    def assemble_ocr_batch(
+        self,
+        recognized: OCRRecognizedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRun, ...]:
+        """Regroup crop evidence and build one result per original frame."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        from rapidocr.ch_ppocr_cls import TextClsOutput
+        from rapidocr.ch_ppocr_rec import TextRecOutput
+
+        classified = recognized.classified
+        crops = classified.crop_batch
+        detected = crops.detected
+        cls_result = classified.cls_result
+        rec_result = recognized.rec_result
+        results: list[OCRRun] = []
+        crop_offset = 0
+        for name, item, crop_count in zip(
+            detected.prepared.image_names,
+            detected.prepared.frames,
+            crops.crop_counts,
+            strict=True,
+        ):
+            stop = crop_offset + crop_count
+            if cls_result is None:
+                frame_cls = TextClsOutput()
+            else:
+                frame_cls = TextClsOutput(
+                    img_list=list(classified.classified_crops[crop_offset:stop]),
+                    cls_res=list(cls_result.cls_res[crop_offset:stop]),
+                    elapse=classified.cls_seconds,
+                )
+            if rec_result is None:
+                frame_rec = TextRecOutput()
+            else:
+                frame_rec = TextRecOutput(
+                    imgs=list(rec_result.imgs[crop_offset:stop]),
+                    txts=tuple(rec_result.txts[crop_offset:stop]),
+                    scores=list(rec_result.scores[crop_offset:stop]),
+                    word_results=tuple(
+                        rec_result.word_results[crop_offset:stop]
+                    ),
+                    elapse=recognized.rec_seconds,
+                    viser=rec_result.viser,
+                )
+            frame_det = item["det"]
+            if frame_det.boxes is not None:
+                frame_det.elapse = detected.det_seconds
+            result = self._engine.build_final_output(
+                item["original"],
+                frame_det,
+                frame_cls,
+                frame_rec,
+                item["crops"],
+                item["op_record"],
+            )
+            dump = _build_dump(name, result)
+            results.append(
+                OCRRun(
+                    dump=dump,
+                    _write_visualization=(
+                        lambda output_path, result=result: result.vis(
+                            str(output_path)
+                        )
+                    ),
+                )
+            )
+            crop_offset = stop
+        return tuple(results)
 
     def detect_text(
         self,
@@ -356,8 +1057,7 @@ class RapidOCREngine:
         if not crops:
             return []
         started = time.perf_counter()
-        previous_context = getattr(self, "_shape_log_context", None)
-        self._shape_log_context = f"crop:{profile}"
+        previous_context = self._push_shape_log_context(f"crop:{profile}")
         try:
             if profile == "default":
                 lines = self._recognize_default_crops(crops)
@@ -366,7 +1066,7 @@ class RapidOCREngine:
             else:
                 raise ValueError(f"Unsupported recognition profile: {profile}")
         finally:
-            self._shape_log_context = previous_context
+            self._pop_shape_log_context(previous_context)
         logger.info(
             "OCR crop timing profile=%s crops=%d total_ms=%.3f",
             profile,
@@ -413,6 +1113,27 @@ class RapidOCREngine:
 
         text, score = _decode_digits_only_preds(preds, text_rec.postprocess_op)
         return OCRLine(text=text, score=score, box=[])
+
+    def _current_shape_log_context(self) -> str | None:
+        state = getattr(self, "_shape_log_context", None)
+        if isinstance(state, threading.local):
+            return getattr(state, "value", None)
+        return state if isinstance(state, str) else None
+
+    def _push_shape_log_context(self, value: str) -> str | None:
+        state = getattr(self, "_shape_log_context", None)
+        if not isinstance(state, threading.local):
+            state = threading.local()
+            self._shape_log_context = state
+        previous = getattr(state, "value", None)
+        state.value = value
+        return previous
+
+    def _pop_shape_log_context(self, previous: str | None) -> None:
+        state = getattr(self, "_shape_log_context", None)
+        if not isinstance(state, threading.local):
+            return
+        state.value = previous
 
     def _log_execution_providers(self) -> None:
         component_sessions = {
@@ -465,6 +1186,15 @@ def _validate_fixed_engine_model_preset(
     raise ValueError(
         "This OCR engine instance is fixed to a different model preset; "
         "use create_ocr_engine() for on-demand switching."
+    )
+
+
+def _ocr_batch_context(image_names: Sequence[str], component: str) -> str:
+    if not image_names:
+        return f"batch:empty:0:{component}"
+    return (
+        f"batch:{image_names[0]}..{image_names[-1]}:"
+        f"{len(image_names)}:{component}"
     )
 
 
@@ -650,7 +1380,12 @@ def _bind_rapidocr_ort_sessions(
                 f"RapidOCR {component_name} does not expose an ONNX Runtime session and model path"
             )
         profile = (
-            _rapidocr_tensorrt_profile(component_name, session)
+            _rapidocr_tensorrt_profile(
+                component_name,
+                session,
+                preset=config.det_model_type,
+                det_batch_num=config.det_batch_num,
+            )
             if runtime_config.preferred_provider == "tensorrt"
             else None
         )
@@ -671,6 +1406,9 @@ def _bind_rapidocr_ort_sessions(
 def _rapidocr_tensorrt_profile(
     component_name: str,
     session: Any,
+    *,
+    preset: str = "mobile",
+    det_batch_num: int = 8,
 ) -> TensorRTShapeProfile:
     inputs = list(session.get_inputs())
     if len(inputs) != 1 or not getattr(inputs[0], "name", None):
@@ -678,16 +1416,18 @@ def _rapidocr_tensorrt_profile(
             f"RapidOCR {component_name} must expose exactly one named ONNX input"
         )
     input_name = str(inputs[0].name)
+    det_opt_batch = det_batch_num if preset == "mobile" else 1
+    det_max_batch = det_batch_num if preset == "mobile" else 1
     shapes = {
         "det": (
             (1, 3, 32, 32),
-            (1, 3, 736, 736),
-            (1, 3, 2048, 2048),
+            (det_opt_batch, 3, 736, 736),
+            (det_max_batch, 3, 2048, 2048),
         ),
         "cls": (
-            (1, 3, 48, 192),
-            (6, 3, 48, 192),
-            (64, 3, 48, 192),
+            (1, 3, 80, 160),
+            (6, 3, 80, 160),
+            (64, 3, 80, 160),
         ),
         "rec": (
             (1, 3, 48, 32),

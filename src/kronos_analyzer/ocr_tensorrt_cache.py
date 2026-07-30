@@ -148,7 +148,12 @@ def _resolve_build_request(
         providers=["CPUExecutionProvider"],
     )
     try:
-        profile = _rapidocr_tensorrt_profile(component, session)
+        profile = _rapidocr_tensorrt_profile(
+            component,
+            session,
+            preset=preset,
+            det_batch_num=config.det_batch_num,
+        )
     finally:
         del session
         gc.collect()

@@ -38,6 +38,7 @@ from .schemas import OCRDump
 from .session_aggregator import parse_raid_timer_ms
 
 logger = logging.getLogger(__name__)
+_INFERENCE_NOT_SUPPLIED = object()
 
 _EMA_ALPHA = 0.2
 _MIN_SAMPLES_FOR_REOCR = 3
@@ -158,6 +159,8 @@ class RaidTracker:
         *,
         frame_index: int | None = None,
         video_time_ms: int | None = None,
+        cost_decision: CostDecision | None | object = _INFERENCE_NOT_SUPPLIED,
+        skill_detections: tuple[RaidSkillFrameDetection, ...] | object = _INFERENCE_NOT_SUPPLIED,
     ) -> RaidResult:
         if self.cost_source == "classifier":
             return self._extract_classifier_cost(
@@ -166,6 +169,8 @@ class RaidTracker:
                 engine,
                 frame_index=frame_index,
                 video_time_ms=video_time_ms,
+                cost_decision=cost_decision,
+                skill_detections=skill_detections,
             )
         if self.cost_source == "ocr":
             return self._extract_ocr_cost(
@@ -176,6 +181,38 @@ class RaidTracker:
                 video_time_ms=video_time_ms,
             )
         raise ValueError(f"Unsupported cost source: {self.cost_source!r}")
+
+    def prepared_cost_classifier_input(
+        self, image_array: Any
+    ) -> tuple[Any, CostColorState] | None:
+        """Return the crop established during the latest ordered preparation."""
+
+        diagnostic = self.last_field_diagnostics.get("cost", {})
+        classifier = diagnostic.get("classifier") or {}
+        region = classifier.get("region_xyxy")
+        color = (diagnostic.get("color_evidence") or {}).get("state", "unknown")
+        if not isinstance(region, (list, tuple)) or len(region) != 4:
+            return None
+        left, top, right, bottom = (int(value) for value in region)
+        if right <= left or bottom <= top:
+            return None
+        return np.ascontiguousarray(image_array[top:bottom, left:right]), color
+
+    def prepared_skill_frame_input(
+        self, image_array: Any
+    ) -> tuple[Any, tuple[int, int, int, int]] | None:
+        """Resolve the latest named-anchor skill ROI without running a model."""
+
+        if self.skill_analyzer is None:
+            return None
+        roi = resolve_raid_skill_roi(
+            image_array,
+            cost_box=self.cost_label_tracker.avg_box,
+            auto_box=self.auto_tracker.avg_box,
+            timer_box=self.timer_tracker.avg_box,
+            midpoint_ratio=self.skill_analyzer.config.roi_vertical_midpoint_ratio,
+        )
+        return (image_array, roi) if roi is not None else None
 
     def _extract_ocr_cost(
         self,
@@ -565,6 +602,8 @@ class RaidTracker:
         *,
         frame_index: int | None,
         video_time_ms: int | None,
+        cost_decision: CostDecision | None | object,
+        skill_detections: tuple[RaidSkillFrameDetection, ...] | object,
     ) -> RaidResult:
         """Extract raid fields while making the badge classifier the sole cost source."""
         hp_line = find_boss_hp_line(dump.lines)
@@ -700,7 +739,10 @@ class RaidTracker:
 
         if cost_issue is not None:
             cost_diagnostic["classifier"] = {"accepted": False, "issue": cost_issue}
-        elif self.cost_classifier is None:
+        elif (
+            self.cost_classifier is None
+            and cost_decision is _INFERENCE_NOT_SUPPLIED
+        ):
             cost_issue = "classifier_unavailable"
             cost_diagnostic["classifier"] = {"accepted": False, "issue": cost_issue}
         else:
@@ -717,19 +759,35 @@ class RaidTracker:
             else:
                 left, top, right, bottom = roi
                 try:
-                    classifier_decision = self.cost_classifier.predict(
-                        image_array[top:bottom, left:right], cost_color_evidence.state
-                    )
-                    payload = classifier_decision.diagnostics()
-                    payload["region_xyxy"] = [left, top, right, bottom]
-                    payload["anchor_source"] = classifier_anchor_source
-                    payload["geometry_source"] = classifier_geometry_source
-                    cost_diagnostic["classifier"] = payload
-                    if classifier_decision.accepted:
+                    if cost_decision is _INFERENCE_NOT_SUPPLIED:
+                        assert self.cost_classifier is not None
+                        classifier_decision = self.cost_classifier.predict(
+                            image_array[top:bottom, left:right],
+                            cost_color_evidence.state,
+                        )
+                    else:
+                        classifier_decision = cost_decision
+                    if classifier_decision is None:
+                        cost_issue = "classifier_candidate_missing"
+                        cost_diagnostic["classifier"] = {
+                            "accepted": False,
+                            "issue": cost_issue,
+                            "region_xyxy": [left, top, right, bottom],
+                            "selection_reason": "no_precomputed_candidate",
+                        }
+                    else:
+                        payload = classifier_decision.diagnostics()
+                        payload["region_xyxy"] = [left, top, right, bottom]
+                        payload["anchor_source"] = classifier_anchor_source
+                        payload["geometry_source"] = classifier_geometry_source
+                        if cost_decision is not _INFERENCE_NOT_SUPPLIED:
+                            payload["selection_reason"] = "offline_microbatch_candidate"
+                        cost_diagnostic["classifier"] = payload
+                    if classifier_decision is not None and classifier_decision.accepted:
                         assert classifier_decision.final_value is not None
                         result.cost = classifier_decision.final_value
                         selected_sources["cost"] = "classifier"
-                    else:
+                    elif classifier_decision is not None:
                         cost_issue = classifier_decision.issue or "classifier_rejected"
                 except (TypeError, ValueError, RuntimeError) as exc:
                     logger.warning("Battle-cost classifier failed: %s", exc)
@@ -823,7 +881,9 @@ class RaidTracker:
                 midpoint_ratio=self.skill_analyzer.config.roi_vertical_midpoint_ratio,
             )
             frame_detections = ()
-            if roi_xyxy is not None:
+            if skill_detections is not _INFERENCE_NOT_SUPPLIED:
+                frame_detections = skill_detections
+            elif roi_xyxy is not None:
                 frame_detections = self.skill_analyzer.analyze_frame(
                     image_array, roi_xyxy, frame_index=frame_index, video_time_ms=video_time_ms
                 )

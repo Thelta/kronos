@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import gc
 import math
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from .ort_runtime import OrtRuntimeConfig, OrtSessionBinding, TensorRTShapeProfile, create_ort_session
 
@@ -183,14 +184,41 @@ class BattleCostModelLayer:
         return np.ascontiguousarray(((rgb - 0.5) / 0.5).transpose(2, 0, 1)[None], dtype=np.float32)
 
     def predict(self, image: Any, color_state: CostColorState) -> CostDecision:
+        return self.predict_batch([image], [color_state])[0]
+
+    def predict_batch(
+        self,
+        images: Sequence[Any],
+        color_states: Sequence[CostColorState],
+    ) -> tuple[CostDecision, ...]:
         import numpy as np
-        logits = np.asarray(self.session.run(["logits"], {self.input_names[0]: self.preprocess(image)})[0], dtype=np.float64)
-        if logits.shape != (1, 45) or not np.isfinite(logits).all():
-            raise ValueError(f"battle-cost ONNX logits must have shape (1, 45), got {logits.shape}")
-        scaled = logits[0] / self.temperature
-        scaled -= scaled.max()
-        probabilities = np.exp(scaled); probabilities /= probabilities.sum()
-        return decode_battle_cost_probabilities(probabilities, color_state=color_state, policy=self.config.policy)
+
+        if not images:
+            raise ValueError("battle-cost predict_batch() requires at least one image")
+        if len(images) != len(color_states):
+            raise ValueError("battle-cost images and color states must have equal lengths")
+        tensor = np.concatenate([self.preprocess(image) for image in images], axis=0)
+        logits = np.asarray(
+            self.session.run(["logits"], {self.input_names[0]: tensor})[0],
+            dtype=np.float64,
+        )
+        expected_shape = (len(images), 45)
+        if logits.shape != expected_shape or not np.isfinite(logits).all():
+            raise ValueError(
+                f"battle-cost ONNX logits must have shape {expected_shape}, got {logits.shape}"
+            )
+        scaled = logits / self.temperature
+        scaled -= scaled.max(axis=1, keepdims=True)
+        probabilities = np.exp(scaled)
+        probabilities /= probabilities.sum(axis=1, keepdims=True)
+        return tuple(
+            decode_battle_cost_probabilities(
+                row,
+                color_state=color_state,
+                policy=self.config.policy,
+            )
+            for row, color_state in zip(probabilities, color_states, strict=True)
+        )
 
     def artifact_metadata(self) -> dict[str, Any]:
         return {
@@ -200,3 +228,13 @@ class BattleCostModelLayer:
             "onnx_metadata": self.metadata,
             "acceptance_policy": asdict(self.config.policy),
         }
+
+    def release_runtime_session(self) -> None:
+        """Release the orchestration-side session before worker ownership."""
+
+        session = self.session
+        binding = self.binding
+        self.session = None
+        self.binding = None
+        del session, binding
+        gc.collect()

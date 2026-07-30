@@ -617,7 +617,10 @@ class VideoPipelineTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result.sampled_frame_count, 2)
+        # Mobile OCR, model preparation, and ordered reduction share one
+        # bounded in-flight frame; only server-selected frames are replayed.
         self.assertEqual(materialized_frames, [0, 2])
+        self.assertNotIn(1, materialized_frames)
 
     def test_analyze_video_persists_defeat_result_payload(self) -> None:
         frames = [
@@ -720,7 +723,7 @@ class VideoPipelineTests(unittest.TestCase):
                 battle_cost_model=temp_path / "battle-cost.onnx",
                 battle_cost_provider="cpu",
                 battle_cost_device_id=0,
-                battle_cost_source="classifier",
+                mobile_ocr_batch_size=8,
                 battle_cost_known_threshold=0.95,
                 battle_cost_unknown_threshold=0.95,
                 battle_cost_min_value=-5,
@@ -767,7 +770,11 @@ class VideoPipelineTests(unittest.TestCase):
                 ["prepare_ocr", "create_ocr", "create_raid", "create_cost"],
             )
             self.assertEqual(
-                analyze_video_mock.call_args.kwargs["battle_cost_source"], "classifier"
+                analyze_video_mock.call_args.kwargs["mobile_ocr_batch_size"], 8
+            )
+            self.assertNotIn(
+                "battle_cost_source",
+                analyze_video_mock.call_args.kwargs,
             )
             self.assertFalse((output_dir / "raid.session.json").exists())
             self.assertFalse((output_dir / "raid.events.json").exists())

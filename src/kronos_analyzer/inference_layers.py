@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gc
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence, TypeVar
@@ -99,6 +100,14 @@ class OrtModelLayer:
         requested_outputs = tuple(output_names or self.output_names)
         values = self.binding.warmup(feeds, requested_outputs)
         return dict(zip(requested_outputs, values, strict=True))
+
+    def release_runtime_session(self) -> None:
+        """Drop the ORT session on the thread that constructed this layer."""
+
+        binding = self.binding
+        self.binding = None
+        del binding
+        gc.collect()
 
     def _validate_feeds(self, feeds: Mapping[str, Any]) -> None:
         missing = [name for name in self.input_names if name not in feeds]
@@ -243,9 +252,29 @@ class YOLOModelLayer(OrtModelLayer):
             raise ValueError("YOLO class_names must be provided by config or ONNX metadata")
 
     def predict(self, image: Any) -> list[Detection]:
-        tensor, transform = self.preprocess(image)
-        raw = self.run_input(tensor, self.output_names)[self.output_names[0]]
-        return self.postprocess(raw, transform)
+        return self.predict_batch([image])[0]
+
+    def predict_batch(self, images: Sequence[Any]) -> tuple[list[Detection], ...]:
+        """Run real cross-image YOLO inference in one ORT invocation."""
+
+        import numpy as np
+
+        if not images:
+            raise ValueError("YOLO predict_batch() requires at least one image")
+        prepared = [self.preprocess(image) for image in images]
+        tensor = np.concatenate([item[0] for item in prepared], axis=0)
+        raw = np.asarray(
+            self.run_input(tensor, self.output_names)[self.output_names[0]]
+        )
+        if raw.ndim != 3 or raw.shape[0] != len(images) or raw.shape[2] != 6:
+            raise ValueError(
+                "YOLO26 batched output must have shape "
+                f"(batch, detections, 6), got {raw.shape}"
+            )
+        return tuple(
+            self.postprocess(rows, transform)
+            for rows, (_, transform) in zip(raw, prepared, strict=True)
+        )
 
     def preprocess(self, image: Any) -> tuple[np.ndarray, _LetterboxTransform]:
         import cv2

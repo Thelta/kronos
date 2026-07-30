@@ -95,8 +95,10 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument("--battle-cost-provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
     video_parser.add_argument("--battle-cost-device-id", type=int, default=0)
     video_parser.add_argument(
-        "--battle-cost-source", choices=("classifier", "ocr"), default="classifier",
-        help="Cost source; classifier is the production default and OCR is the rollback path.",
+        "--mobile-ocr-batch-size",
+        type=_ocr_batch_size,
+        default=8,
+        help="Cross-frame mobile OCR detection batch size (1-8).",
     )
     video_parser.add_argument("--battle-cost-known-threshold", type=float, default=0.70,
                               help="Provisional known-color magnitude confidence threshold.")
@@ -166,7 +168,17 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument("--battle-cost-model", type=Path, required=True)
     batch_parser.add_argument("--battle-cost-provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
     batch_parser.add_argument("--battle-cost-device-id", type=int, default=0)
-    batch_parser.add_argument("--battle-cost-source", choices=("classifier", "ocr"), default="classifier")
+    batch_parser.add_argument(
+        "--mobile-ocr-batch-size",
+        type=_ocr_batch_size,
+        default=8,
+        help="Cross-frame mobile OCR detection batch size (1-8).",
+    )
+    video_parser.add_argument(
+        "--pipeline-profile",
+        action="store_true",
+        help="Write Perfetto/Chrome pipeline trace and bottleneck summary sidecars.",
+    )
     batch_parser.add_argument("--battle-cost-known-threshold", type=float, default=0.70)
     batch_parser.add_argument("--battle-cost-unknown-threshold", type=float, default=0.70)
     batch_parser.add_argument("--battle-cost-min-value", type=int, default=-5)
@@ -337,7 +349,8 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    ocr_config = OCRBackendConfig()
+    mobile_ocr_batch_size = getattr(args, "mobile_ocr_batch_size", 8)
+    ocr_config = OCRBackendConfig(det_batch_num=mobile_ocr_batch_size)
     prepare_ocr_tensorrt_caches(ocr_config)
     engine = create_ocr_engine(ocr_config)
     from .raid_skills import create_raid_skill_analyzer
@@ -346,6 +359,7 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         yolo_model_path=args.raid_skill_yolo_model,
         skill_model_path=args.raid_skill_model,
         canonical_cache_path=args.raid_skill_cache,
+        runtime=OrtRuntimeConfig(preferred_provider="cuda"),
     )
     battle_cost_classifier = BattleCostModelLayer(
         BattleCostModelConfig(
@@ -368,9 +382,14 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         engine=engine,
         raid_skill_analyzer=raid_skill_analyzer,
         battle_cost_classifier=battle_cost_classifier,
-        battle_cost_source=args.battle_cost_source,
+        mobile_ocr_batch_size=mobile_ocr_batch_size,
         analysis_path=analysis_path,
         raid_boss=getattr(args, "raid_boss", "Decagrammaton: Binah"),
+        pipeline_profile_path=(
+            output_dir / f"{input_path.stem}.pipeline-trace.json"
+            if getattr(args, "pipeline_profile", False)
+            else None
+        ),
     )
 
     logger.info(
@@ -449,7 +468,7 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
             engine=engine,
             raid_skill_analyzer=raid_skill_analyzer,
             battle_cost_classifier=battle_cost_classifier,
-            battle_cost_source=args.battle_cost_source,
+            mobile_ocr_batch_size=getattr(args, "mobile_ocr_batch_size", 8),
             analysis_path=analysis_path,
             raid_boss=candidate.raid_label,
         )
@@ -478,7 +497,9 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
 
 
 def _create_video_analysis_runtime(args: argparse.Namespace) -> tuple[Any, Any, Any]:
-    ocr_config = OCRBackendConfig()
+    ocr_config = OCRBackendConfig(
+        det_batch_num=getattr(args, "mobile_ocr_batch_size", 8)
+    )
     prepare_ocr_tensorrt_caches(ocr_config)
     engine = create_ocr_engine(ocr_config)
     from .raid_skills import create_raid_skill_analyzer
@@ -487,6 +508,7 @@ def _create_video_analysis_runtime(args: argparse.Namespace) -> tuple[Any, Any, 
         yolo_model_path=args.raid_skill_yolo_model,
         skill_model_path=args.raid_skill_model,
         canonical_cache_path=args.raid_skill_cache,
+        runtime=OrtRuntimeConfig(preferred_provider="cuda"),
     )
     battle_cost_classifier = BattleCostModelLayer(
         BattleCostModelConfig(
@@ -517,6 +539,13 @@ def _log_youtube_batch_result(result: Any) -> None:
     )
     for failure in result.failures:
         logger.error("YouTube batch failure video=%s stage=%s error=%s", failure.video_id, failure.stage, failure.message)
+
+
+def _ocr_batch_size(value: str) -> int:
+    batch_size = int(value)
+    if not 1 <= batch_size <= 8:
+        raise argparse.ArgumentTypeError("mobile OCR batch size must be between 1 and 8")
+    return batch_size
 
 
 def handle_build_season_db(args: argparse.Namespace) -> int:

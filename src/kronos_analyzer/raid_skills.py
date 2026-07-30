@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 import logging
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from .config import RAID_SKILL_CONFIG, RaidSkillConfig
 from .inference_layers import (
@@ -46,6 +46,23 @@ class RaidSkillFrameDetection:
     top_matches: tuple[dict[str, Any], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedRaidSkillFrame:
+    roi: Any
+    roi_xyxy: tuple[int, int, int, int]
+    detector_image: Any | None
+    canvas_offset_x: int
+    canvas_offset_y: int
+    frame_index: int | None
+    video_time_ms: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DetectedRaidSkillFrame:
+    prepared: PreparedRaidSkillFrame
+    cards: tuple[tuple[Detection, Any], ...]
+
+
 class RaidSkillAnalyzer:
     """Detect and embed every skill card inside an anchor-derived raid ROI."""
 
@@ -79,6 +96,223 @@ class RaidSkillAnalyzer:
             yolo_active_providers=tuple(self.detector.active_providers),
             skill_active_providers=tuple(self.skill_layer.active_providers),
         )
+
+    def release_runtime_sessions(self) -> None:
+        """Keep configs/indexes but release orchestration-side ORT sessions."""
+
+        self.detector.release_runtime_session()
+        self.skill_layer.release_runtime_session()
+
+    def prepare_frame(
+        self,
+        image: Any,
+        roi_xyxy: tuple[int, int, int, int],
+        *,
+        frame_index: int | None = None,
+        video_time_ms: int | None = None,
+    ) -> PreparedRaidSkillFrame:
+        """Copy the named raid ROI and prepare its detector canvas off-GPU."""
+
+        import numpy as np
+
+        left, top, right, bottom = roi_xyxy
+        # Always own the ROI buffer. A full-width contiguous slice can make
+        # ``ascontiguousarray`` return a view and accidentally retain the
+        # decoded full frame through the model queues.
+        roi = np.array(
+            image[top:bottom, left:right],
+            copy=True,
+            order="C",
+        )
+        if roi.size == 0:
+            return PreparedRaidSkillFrame(
+                roi=roi,
+                roi_xyxy=roi_xyxy,
+                detector_image=None,
+                canvas_offset_x=0,
+                canvas_offset_y=0,
+                frame_index=frame_index,
+                video_time_ms=video_time_ms,
+            )
+        detector_image, offset_x, offset_y = _place_roi_on_canvas(
+            roi,
+            scale=self.config.yolo_roi_canvas_scale,
+            fill_value=self.config.yolo_roi_canvas_fill_value,
+        )
+        return PreparedRaidSkillFrame(
+            roi=roi,
+            roi_xyxy=roi_xyxy,
+            detector_image=detector_image,
+            canvas_offset_x=offset_x,
+            canvas_offset_y=offset_y,
+            frame_index=frame_index,
+            video_time_ms=video_time_ms,
+        )
+
+    def detect_prepared_frames(
+        self,
+        frames: Sequence[PreparedRaidSkillFrame],
+    ) -> tuple[DetectedRaidSkillFrame, ...]:
+        """Batch YOLO for prepared frame ROIs and materialize card crops."""
+
+        detector_inputs = [
+            frame.detector_image
+            for frame in frames
+            if frame.detector_image is not None
+        ]
+        detections = (
+            iter(self.detector.predict_batch(detector_inputs))
+            if detector_inputs
+            else iter(())
+        )
+        results: list[DetectedRaidSkillFrame] = []
+        for frame in frames:
+            if frame.detector_image is None:
+                results.append(DetectedRaidSkillFrame(frame, ()))
+                continue
+            mapped = _apply_nms(
+                [
+                    candidate
+                    for detection in next(detections)
+                    if detection.class_name == self.config.detector_class_name
+                    for candidate in (
+                        _map_detection_from_canvas(
+                            detection,
+                            offset_x=frame.canvas_offset_x,
+                            offset_y=frame.canvas_offset_y,
+                            roi_width=frame.roi.shape[1],
+                            roi_height=frame.roi.shape[0],
+                        ),
+                    )
+                    if candidate is not None
+                ],
+                iou_threshold=self.config.yolo_nms_iou_threshold,
+            )
+            mapped.sort(
+                key=lambda item: (
+                    (item.x1 + item.x2) / 2.0,
+                    (item.y1 + item.y2) / 2.0,
+                )
+            )
+            cards = tuple(
+                (detection, crop)
+                for detection in mapped
+                for crop in (
+                    _crop_detection_for_recognition(
+                        frame.roi,
+                        detection,
+                        self.config.canonical_card_aspect_ratio,
+                    ),
+                )
+                if crop is not None
+            )
+            results.append(DetectedRaidSkillFrame(frame, cards))
+        return tuple(results)
+
+    def recognize_detected_frames(
+        self,
+        frames: Sequence[DetectedRaidSkillFrame],
+        *,
+        card_batch_size: int = 32,
+    ) -> tuple[tuple[RaidSkillFrameDetection, ...], ...]:
+        """Batch ArcFace crops across YOLO frames and regroup deterministically."""
+
+        import numpy as np
+
+        if card_batch_size <= 0:
+            raise ValueError("skill ArcFace card batch size must be positive")
+        all_cards = [
+            card
+            for frame in frames
+            for card in frame.cards
+        ]
+        if not all_cards:
+            return tuple(() for _ in frames)
+
+        embedding_parts: list[Any] = []
+        probability_parts: list[Any] = []
+        crops = [crop for _, crop in all_cards]
+        for start in range(0, len(crops), card_batch_size):
+            output = self.skill_layer.predict_batch(
+                crops[start : start + card_batch_size]
+            )
+            embedding_parts.append(output.embeddings)
+            probability_parts.append(output.empty_probabilities)
+        embeddings = np.concatenate(embedding_parts, axis=0)
+        empty_probabilities = np.concatenate(probability_parts, axis=0)
+        empty_flags = [
+            float(probability) >= self.config.empty_probability_threshold
+            for probability in empty_probabilities
+        ]
+        nonempty_indices = [
+            index for index, empty_flag in enumerate(empty_flags) if not empty_flag
+        ]
+        recognition_by_index: dict[int, Any] = {}
+        if nonempty_indices:
+            recognized = self.recognizer.recognize_embeddings(
+                embeddings[nonempty_indices]
+            )
+            recognition_by_index = dict(
+                zip(nonempty_indices, recognized, strict=True)
+            )
+
+        results: list[tuple[RaidSkillFrameDetection, ...]] = []
+        global_index = 0
+        for frame in frames:
+            left, top, _, _ = frame.prepared.roi_xyxy
+            frame_results: list[RaidSkillFrameDetection] = []
+            for detection_index, (detection, _) in enumerate(frame.cards):
+                embedding = embeddings[global_index]
+                probability = float(empty_probabilities[global_index])
+                empty_flag = empty_flags[global_index]
+                recognition = recognition_by_index.get(global_index)
+                compact = RaidSkillResult(
+                    detection_index=detection_index,
+                    box_xyxy=(
+                        detection.x1 + left,
+                        detection.y1 + top,
+                        detection.x2 + left,
+                        detection.y2 + top,
+                    ),
+                    yolo_confidence=detection.confidence,
+                    class_id=detection.class_id,
+                    class_name=detection.class_name,
+                    empty_probability=probability,
+                    empty_flag=empty_flag,
+                    skill_card_id=(
+                        recognition.skill_card_id if recognition is not None else None
+                    ),
+                    character_id=(
+                        recognition.character_id if recognition is not None else None
+                    ),
+                    similarity=(
+                        recognition.similarity if recognition is not None else None
+                    ),
+                    similarity_margin=(
+                        recognition.similarity_margin
+                        if recognition is not None
+                        else None
+                    ),
+                    rejection_reason="empty" if empty_flag else "pending_x_slot",
+                )
+                frame_results.append(
+                    RaidSkillFrameDetection(
+                        result=compact,
+                        roi_xyxy=frame.prepared.roi_xyxy,
+                        embedding=np.ascontiguousarray(
+                            embedding,
+                            dtype=np.float32,
+                        ),
+                        top_matches=(
+                            tuple(asdict(match) for match in recognition.top_matches)
+                            if recognition is not None
+                            else ()
+                        ),
+                    )
+                )
+                global_index += 1
+            results.append(tuple(frame_results))
+        return tuple(results)
 
     def analyze_frame(
         self,
@@ -230,6 +464,32 @@ class RaidSkillAnalyzer:
             total_started,
         )
         return tuple(frame_results)
+
+    def analyze_frames(
+        self,
+        frames: Sequence[
+            tuple[
+                Any,
+                tuple[int, int, int, int],
+                int | None,
+                int | None,
+            ]
+        ],
+    ) -> tuple[tuple[RaidSkillFrameDetection, ...], ...]:
+        """Compatibility wrapper around the split YOLO and ArcFace stages."""
+
+        prepared = tuple(
+            self.prepare_frame(
+                image,
+                roi_xyxy,
+                frame_index=frame_index,
+                video_time_ms=video_time_ms,
+            )
+            for image, roi_xyxy, frame_index, video_time_ms in frames
+        )
+        return self.recognize_detected_frames(
+            self.detect_prepared_frames(prepared)
+        )
 
 
 def create_raid_skill_analyzer(

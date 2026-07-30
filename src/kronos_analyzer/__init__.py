@@ -1,3 +1,11 @@
+import os as _os
+
+# Arrow's bundled allocator corrupts the Windows process heap when combined
+# with this analyzer's native GPU runtimes. This must be selected before the
+# first PyArrow import; package initialization precedes both supported CLI
+# entrypoints and all kronos_analyzer submodules.
+_os.environ["ARROW_DEFAULT_MEMORY_POOL"] = "system"
+
 from .cli import main
 from .model_layers import (
     ArcFaceModelConfig,
