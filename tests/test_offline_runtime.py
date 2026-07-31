@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import weakref
 
 import numpy as np
@@ -22,6 +24,7 @@ from kronos_analyzer.offline_analyzer import (
     _FramePlan,
     _ModelResult,
     _OwnerOCREngineProxy,
+    _release_torch_cuda_cache,
     _SingleOwnerModelExecutor,
     _SkillFrameWork,
     _iter_replayed_frames,
@@ -64,6 +67,30 @@ def run(coroutine):
 
 
 class OfflineRuntimeTests(unittest.TestCase):
+ def test_release_torch_cuda_cache_synchronizes_collects_and_empties(self) -> None:
+    calls: list[str] = []
+    allocated = iter((64 * 1024 * 1024, 0))
+    reserved = iter((128 * 1024 * 1024, 0))
+    fake_cuda = SimpleNamespace(
+        is_available=lambda: True,
+        memory_allocated=lambda: next(allocated),
+        memory_reserved=lambda: next(reserved),
+        synchronize=lambda: calls.append("synchronize"),
+        empty_cache=lambda: calls.append("empty_cache"),
+    )
+    fake_torch = SimpleNamespace(cuda=fake_cuda)
+
+    with (
+        patch.dict(sys.modules, {"torch": fake_torch}),
+        patch(
+            "kronos_analyzer.offline_analyzer.gc.collect",
+            side_effect=lambda: calls.append("gc"),
+        ),
+    ):
+        _release_torch_cuda_cache("test")
+
+    self.assertEqual(calls, ["synchronize", "gc", "empty_cache"])
+
  def test_queue_close_drains_items_and_rejects_new_puts(self) -> None:
     async def scenario():
         queue = BoundedCloseableQueue[int](1)
@@ -197,7 +224,9 @@ class OfflineRuntimeTests(unittest.TestCase):
     run(scenario())
 
 
- def test_auxiliary_ocr_uses_one_recognition_owner_thread(self) -> None:
+ def test_auxiliary_ocr_pins_classification_and_recognition_to_own_threads(
+     self,
+ ) -> None:
     async def scenario():
         classifier_threads = []
         recognizer_threads = []
@@ -221,6 +250,10 @@ class OfflineRuntimeTests(unittest.TestCase):
             name="test-ocr-det",
             factory=lambda: engine,
         )
+        classification_owner = _SingleOwnerModelExecutor(
+            name="test-ocr-classification",
+            factory=lambda: engine,
+        )
         recognition_owner = _SingleOwnerModelExecutor(
             name="test-ocr-recognition",
             factory=lambda: engine,
@@ -229,6 +262,7 @@ class OfflineRuntimeTests(unittest.TestCase):
             engine=engine,
             loop=asyncio.get_running_loop(),
             detector_owner=detector_owner,
+            classification_owner=classification_owner,
             recognition_owner=recognition_owner,
         )
         try:
@@ -238,13 +272,15 @@ class OfflineRuntimeTests(unittest.TestCase):
             )
         finally:
             await detector_owner.close()
+            await classification_owner.close()
             await recognition_owner.close()
 
         assert len(classifier_threads) == 2
         assert len(set(classifier_threads)) == 1
         assert len(recognizer_threads) == 2
         assert len(set(recognizer_threads)) == 1
-        assert classifier_threads[0] == recognizer_threads[0]
+        # Classification must not queue behind recognition on one worker.
+        assert classifier_threads[0] != recognizer_threads[0]
 
     run(scenario())
 

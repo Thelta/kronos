@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 _WINDOWS_DLL_DIRECTORY_HANDLES: list[Any] = []
 _WINDOWS_DLL_DIRECTORIES: set[str] = set()
 _WINDOWS_TENSORRT_DLL_HANDLES: list[Any] = []
+_TENSORRT_LIBRARY_DISTRIBUTIONS: tuple[str, ...] = (
+    "tensorrt-cu13-libs",
+    "tensorrt-cu12-libs",
+)
 
 
 @dataclass(frozen=True)
@@ -114,6 +118,64 @@ class OrtSessionBinding:
         """Run representative inputs once, allowing TensorRT to build its engine cache."""
         return list(self.session.run(output_names, dict(feeds)))
 
+    def run_torch_input(
+        self,
+        input_tensor: Any,
+        *,
+        input_name: str | None = None,
+        output_names: Sequence[str] | None = None,
+    ) -> list[Any]:
+        """Run one contiguous CUDA torch tensor without staging it through NumPy."""
+        import numpy as np
+        import torch
+
+        if not isinstance(input_tensor, torch.Tensor) or not input_tensor.is_cuda:
+            raise TypeError("run_torch_input requires a CUDA torch.Tensor")
+        if input_tensor.dtype is not torch.float32:
+            raise TypeError("ORT CUDA-bound input must have dtype torch.float32")
+        if not input_tensor.is_contiguous():
+            raise ValueError("ORT CUDA-bound input must be contiguous")
+
+        native_session = self.session
+        # OCR shape logging wraps the native session but deliberately proxies
+        # all ORT methods. Unwrap when available so fake/native IOBinding both
+        # see the real session object.
+        native_session = getattr(native_session, "_session", native_session)
+        inputs = list(native_session.get_inputs())
+        resolved_input_name = input_name or (
+            str(inputs[0].name) if len(inputs) == 1 else None
+        )
+        if not resolved_input_name:
+            raise ValueError("input_name is required for a multi-input ORT session")
+        resolved_outputs = list(output_names) if output_names is not None else [
+            str(output.name) for output in native_session.get_outputs()
+        ]
+
+        device_index = input_tensor.device.index
+        if device_index is None:
+            device_index = 0
+        # PyTorch preprocessing may have been enqueued on a non-ORT stream.
+        # Completing it before handing ORT the raw pointer makes ownership and
+        # readiness explicit; the tensor remains strongly referenced below.
+        torch.cuda.current_stream(input_tensor.device).synchronize()
+        binding = native_session.io_binding()
+        binding.bind_input(
+            name=resolved_input_name,
+            device_type="cuda",
+            device_id=device_index,
+            element_type=np.float32,
+            shape=tuple(input_tensor.shape),
+            buffer_ptr=input_tensor.data_ptr(),
+        )
+        for output_name in resolved_outputs:
+            binding.bind_output(output_name, "cpu")
+        binding.synchronize_inputs()
+        native_session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        # Detector postprocessing is NumPy/OpenCV based, so only outputs cross
+        # to host. `input_tensor` is still alive until the call completes.
+        return list(binding.copy_outputs_to_cpu())
+
 
 @dataclass(frozen=True)
 class TensorRTEngineCacheStatus:
@@ -143,6 +205,10 @@ def create_ort_session(
     """Create a new ORT session using the shared provider and cache policy."""
     resolved_path = _require_model_path(model_path)
     resolved_config = config or OrtRuntimeConfig()
+    if resolved_config.preferred_provider != "cpu":
+        # On Windows ORT documents that PyTorch must be imported before ORT so
+        # its CUDA/cuDNN DLLs are discoverable by CUDA and TensorRT EPs.
+        preload_onnxruntime_gpu_dlls()
     ort = _import_onnxruntime()
     providers, cache_paths, requested_tensorrt = _resolve_provider_configuration(
         resolved_path,
@@ -228,6 +294,7 @@ def bind_ort_session(
 
 def get_available_providers() -> list[str]:
     try:
+        preload_onnxruntime_gpu_dlls()
         ort = _import_onnxruntime()
     except ImportError:
         return []
@@ -266,6 +333,22 @@ def inspect_tensorrt_engine_cache(
 
 
 def preload_onnxruntime_gpu_dlls() -> None:
+    """Prepare the process-local GPU DLL search path before importing ORT.
+
+    PyTorch's CUDA 13 wheels package CUDA, cuDNN, and other NVIDIA DLLs in
+    ``torch/lib``.  Windows does not discover those DLLs for ORT worker
+    processes automatically.  Keep the ``add_dll_directory`` handles alive
+    for the process rather than mutating ``PATH``; spawned workers run this
+    function independently before constructing an ORT session.
+    """
+    if os.name == "nt":
+        try:
+            _prepare_windows_pytorch_dlls()
+        except RuntimeError as exc:
+            # Keep the CPU path usable in deliberately CPU-only installs. A
+            # GPU request will subsequently resolve to ORT's available
+            # providers and report its normal CUDA/CPU fallback.
+            logger.warning("Unable to prepare PyTorch GPU DLLs: %s", exc)
     try:
         ort = _import_onnxruntime()
     except ImportError:
@@ -389,8 +472,7 @@ def _resolve_tensorrt_cache_paths(
     model_sha256 = _sha256_file(model_path)
     runtime_payload = {
         "ort": _distribution_version("onnxruntime-gpu"),
-        "tensorrt": _distribution_version("tensorrt-cu12"),
-        "cuda_runtime": _distribution_version("nvidia-cuda-runtime-cu12"),
+        **_tensorrt_runtime_identity(),
         "device": config.cuda_device_id,
         "fp16": config.fp16,
     }
@@ -443,43 +525,113 @@ def _prepare_tensorrt_runtime() -> None:
     if os.name != "nt":
         return
 
-    try:
-        tensorrt_dist = metadata.distribution("tensorrt-cu12-libs")
-    except metadata.PackageNotFoundError as exc:
-        raise RuntimeError("tensorrt-cu12-libs is required for TensorRT inference") from exc
+    resolved_distribution = _find_tensorrt_library_distribution()
+    if resolved_distribution is None:
+        candidates = ", ".join(_TENSORRT_LIBRARY_DISTRIBUTIONS)
+        raise RuntimeError(
+            "A TensorRT library distribution is required for TensorRT inference; "
+            f"looked for: {candidates}"
+        )
+    distribution_name, tensorrt_dist = resolved_distribution
 
     site_packages = Path(tensorrt_dist.locate_file(""))
     tensorrt_libs = Path(tensorrt_dist.locate_file("tensorrt_libs"))
     dll_directories = [tensorrt_libs]
     nvidia_root = site_packages / "nvidia"
     if nvidia_root.is_dir():
-        dll_directories.extend(
-            path for path in sorted(nvidia_root.glob("*/bin")) if path.is_dir()
-        )
-
-    existing_path_entries = os.environ.get("PATH", "").split(os.pathsep)
-    new_path_entries = [
-        str(path) for path in dll_directories if str(path) not in existing_path_entries
-    ]
-    if new_path_entries:
-        os.environ["PATH"] = os.pathsep.join((*new_path_entries, *existing_path_entries))
-
-    add_dll_directory = getattr(os, "add_dll_directory", None)
-    if add_dll_directory is not None:
-        for path in dll_directories:
-            path_str = str(path)
-            if path_str in _WINDOWS_DLL_DIRECTORIES:
+        for bin_directory in sorted(nvidia_root.rglob("bin")):
+            if not bin_directory.is_dir():
                 continue
-            _WINDOWS_DLL_DIRECTORY_HANDLES.append(add_dll_directory(path_str))
-            _WINDOWS_DLL_DIRECTORIES.add(path_str)
+            dll_directories.append(bin_directory)
+            # CUDA 13's Windows wheel stores cudart in bin/x86_64.
+            dll_directories.extend(
+                path for path in sorted(bin_directory.iterdir()) if path.is_dir()
+            )
+    _add_windows_dll_directories(dll_directories)
+    logger.info(
+        "Prepared TensorRT Windows DLL directories distribution=%s directories=%s",
+        distribution_name,
+        [str(path) for path in dll_directories],
+    )
 
     import ctypes
 
     if not _WINDOWS_TENSORRT_DLL_HANDLES:
-        for dll_name in ("nvinfer_10.dll", "nvinfer_plugin_10.dll", "nvonnxparser_10.dll"):
+        dll_names = [
+            "nvinfer_10.dll",
+            "nvinfer_plugin_10.dll",
+            "nvonnxparser_10.dll",
+            *(
+                path.name
+                for path in sorted(tensorrt_libs.glob("nvinfer_builder_resource_*.dll"))
+            ),
+        ]
+        for dll_name in dll_names:
             dll_path = tensorrt_libs / dll_name
             if dll_path.is_file():
                 _WINDOWS_TENSORRT_DLL_HANDLES.append(ctypes.WinDLL(str(dll_path)))
+
+
+def _prepare_windows_pytorch_dlls() -> None:
+    """Load PyTorch first and register its bundled CUDA 13 DLL directory."""
+    try:
+        import torch
+    except Exception as exc:
+        raise RuntimeError(
+            "PyTorch must be importable before ONNX Runtime GPU initialization on Windows"
+        ) from exc
+
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    if not torch_lib.is_dir():
+        raise RuntimeError(f"PyTorch DLL directory is missing: {torch_lib}")
+    _add_windows_dll_directories([torch_lib])
+
+
+def _add_windows_dll_directories(directories: Sequence[Path]) -> None:
+    """Register existing DLL directories and retain their Windows handles."""
+    add_dll_directory = getattr(os, "add_dll_directory", None)
+    if add_dll_directory is None:
+        return
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        directory_str = str(directory.resolve())
+        if directory_str in _WINDOWS_DLL_DIRECTORIES:
+            continue
+        _WINDOWS_DLL_DIRECTORY_HANDLES.append(add_dll_directory(directory_str))
+        _WINDOWS_DLL_DIRECTORIES.add(directory_str)
+
+
+def _find_tensorrt_library_distribution() -> tuple[str, Any] | None:
+    """Return the installed TensorRT CUDA library package, preferring CUDA 13."""
+    for distribution_name in _TENSORRT_LIBRARY_DISTRIBUTIONS:
+        try:
+            return distribution_name, metadata.distribution(distribution_name)
+        except metadata.PackageNotFoundError:
+            continue
+    return None
+
+
+def _tensorrt_runtime_identity() -> dict[str, str]:
+    """Include the actual installed TensorRT CUDA package in cache identities."""
+    resolved_distribution = _find_tensorrt_library_distribution()
+    if resolved_distribution is None:
+        return {
+            "tensorrt_distribution": "unknown",
+            "tensorrt": "unknown",
+            "cuda_runtime": "unknown",
+        }
+    distribution_name, distribution = resolved_distribution
+    return {
+        "tensorrt_distribution": distribution_name,
+        "tensorrt": distribution.version,
+        "torch": _distribution_version("torch"),
+        "cuda_runtime": _distribution_version(
+            "nvidia-cuda-runtime-cu13"
+            if "cu13" in distribution_name
+            else "nvidia-cuda-runtime-cu12"
+        ),
+    }
 
 
 def _normalize_shape_map(value: ShapeMap, field_name: str) -> dict[str, tuple[int, ...]]:

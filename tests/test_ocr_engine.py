@@ -25,10 +25,11 @@ from kronos_analyzer.ocr_engine import (  # noqa: E402
     OCRPreparedBatch,
     OCRPreparedTensorGroup,
     OCRRun,
+    OCRFrameTensor,
     RapidOCREngine,
     _bind_rapidocr_ort_sessions,
     _build_detector_tensor_groups,
-    _opencv_detector_blob,
+    _torch_detector_tensor,
     _ort_runtime_config_from_ocr,
     _preload_onnxruntime_gpu_dlls,
     _rapidocr_tensorrt_profile,
@@ -74,7 +75,7 @@ class OCREngineTests(unittest.TestCase):
         )
         proxy = _ShapeLoggingOrtSession(session, "rec", lambda: "frame_001.png")
 
-        with self.assertLogs("kronos_analyzer.ocr_engine", level="INFO") as captured:
+        with self.assertLogs("kronos_analyzer.ocr_engine", level="DEBUG") as captured:
             result = proxy.run(None, {"x": np.zeros((22, 3, 48, 515), dtype=np.float32)})
 
         self.assertEqual(result, ["result"])
@@ -118,6 +119,7 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(params["Rec.model_type"].value, "mobile")
         self.assertEqual(params["Cls.cls_batch_num"], 64)
         self.assertEqual(params["Rec.rec_batch_num"], 16)
+        self.assertFalse(params["Global.use_cls"])
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 0)
 
@@ -227,6 +229,25 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1], ["a.png", "b.png"])
 
+    def test_on_demand_engine_forwards_detection_materialization(self) -> None:
+        calls = []
+
+        class BuiltEngine:
+            def materialize_detection_batch(self, prepared, images):
+                calls.append((prepared, list(images)))
+
+        prepared = object()
+        images = [object(), object()]
+        engine = OnDemandOCREngine(engine_builder=lambda _config: BuiltEngine())
+
+        engine.materialize_detection_batch(
+            prepared,
+            images,
+            model_preset="mobile",
+        )
+
+        self.assertEqual(calls, [(prepared, images)])
+
     def test_build_rapidocr_params_honors_non_default_values(self) -> None:
         with patch("kronos_analyzer.ocr_engine._get_onnxruntime_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
             params = build_rapidocr_params(
@@ -240,6 +261,7 @@ class OCREngineTests(unittest.TestCase):
                     rec_model_type="mobile",
                     cls_batch_num=32,
                     rec_batch_num=48,
+                    use_cls=True,
                 )
             )
 
@@ -251,6 +273,7 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(params["Rec.model_type"].value, "mobile")
         self.assertEqual(params["Cls.cls_batch_num"], 32)
         self.assertEqual(params["Rec.rec_batch_num"], 48)
+        self.assertTrue(params["Global.use_cls"])
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 2)
 
@@ -380,7 +403,7 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(profile.opt_shapes["det_input"][0], 1)
         self.assertEqual(profile.max_shapes["det_input"][0], 1)
 
-    def test_opencv_detector_blob_matches_rapidocr_normalization(self) -> None:
+    def test_torch_detector_tensor_matches_rapidocr_normalization(self) -> None:
         image = np.array(
             [[[0, 20, 40], [60, 80, 100]], [[120, 140, 160], [180, 200, 255]]],
             dtype=np.uint8,
@@ -393,11 +416,33 @@ class OCREngineTests(unittest.TestCase):
             axis=0,
         ).astype(np.float32)
 
-        blob = _opencv_detector_blob([image], [0.5] * 3, [0.5] * 3)
+        blob = _torch_detector_tensor([image], [0.5] * 3, [0.5] * 3)
 
         self.assertEqual(blob.dtype, np.float32)
         self.assertTrue(blob.flags.c_contiguous)
         np.testing.assert_allclose(blob, rapidocr_reference, rtol=0.0, atol=2e-7)
+
+    def test_torch_detector_tensor_keeps_cuda_rgb_input_on_device(self) -> None:
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        rgb = torch.tensor([[[10, 20, 30]]], dtype=torch.uint8, device="cuda")
+
+        tensor = _torch_detector_tensor(
+            [OCRFrameTensor(rgb, channel_order="rgb")],
+            [0.0] * 3,
+            [1.0] * 3,
+        )
+
+        self.assertTrue(tensor.is_cuda)
+        self.assertEqual(tuple(tensor.shape), (1, 3, 1, 1))
+        np.testing.assert_allclose(
+            tensor.cpu().numpy(),
+            np.array([[[[30 / 255]], [[20 / 255]], [[10 / 255]]]], dtype=np.float32),
+            rtol=0.0,
+            atol=1e-7,
+        )
 
     def test_detector_tensor_groups_preserve_shape_and_frame_order(self) -> None:
         preprocess = SimpleNamespace(

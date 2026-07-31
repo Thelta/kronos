@@ -51,6 +51,27 @@ def make_status(model_path: Path, *, complete: bool) -> TensorRTEngineCacheStatu
 
 
 class OCRTensorRTCacheTests(unittest.TestCase):
+    def test_isolated_worker_prepares_gpu_runtime_before_building(self) -> None:
+        from kronos_analyzer import ocr_tensorrt_cache
+
+        order: list[str] = []
+        sent: list[OCRTensorRTBuildResult] = []
+        sender = SimpleNamespace(send=sent.append, close=lambda: order.append("close"))
+        with (
+            patch(
+                "kronos_analyzer.ocr_tensorrt_cache.preload_onnxruntime_gpu_dlls",
+                side_effect=lambda: order.append("preload"),
+            ),
+            patch(
+                "kronos_analyzer.ocr_tensorrt_cache._build_ocr_tensorrt_cache",
+                side_effect=lambda request: order.append("build"),
+            ),
+        ):
+            ocr_tensorrt_cache._build_worker_entry(SimpleNamespace(), sender)
+
+        self.assertEqual(order, ["preload", "build", "close"])
+        self.assertEqual(sent, [OCRTensorRTBuildResult(success=True)])
+
     def test_preparation_builds_missing_components_serially_in_priority_order(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

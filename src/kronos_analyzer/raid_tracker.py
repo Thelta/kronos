@@ -309,10 +309,38 @@ class RaidTracker:
             "cost": "primary" if cost_problem is None else "missing",
         }
 
-        # Attempt re-OCR for HP if needed
-        if hp_problem is not None and self.hp_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR:
-            logger.info("HP anomaly detected: %s; attempting re-OCR", hp_problem)
-            reocr_hp = self._reocr_hp(image_array, engine)
+        # Attempt re-OCR for HP and the timer. Both problems were established
+        # from `primary` above and each fallback reads only its own tracked box,
+        # so the two crops are independent and share one recognition call. The
+        # results are still applied in the original order because the timer
+        # candidate is built from the HP fallback's outcome.
+        hp_reocr_attempted = (
+            hp_problem is not None
+            and self.hp_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
+        )
+        timer_reocr_attempted = (
+            timer_problem is not None
+            and self.timer_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
+        )
+        hp_crop = timer_crop = None
+        if hp_reocr_attempted:
+            logger.debug("HP anomaly detected: %s; attempting re-OCR", hp_problem)
+            hp_crop = self._prepare_field_reocr(
+                "boss_hp", image_array, self.hp_tracker
+            )
+        if timer_reocr_attempted:
+            logger.debug("Timer anomaly detected: %s; attempting re-OCR", timer_problem)
+            timer_crop = self._prepare_field_reocr(
+                "timer", image_array, self.timer_tracker
+            )
+        hp_lines, timer_lines = self._recognize_field_reocr_crops(
+            engine, hp_crop, timer_crop
+        )
+
+        if hp_reocr_attempted:
+            reocr_hp = (
+                self._finish_hp_reocr(hp_lines) if hp_lines is not None else None
+            )
             if reocr_hp is not None:
                 remaining, total = reocr_hp
                 candidate = RaidResult(
@@ -332,10 +360,12 @@ class RaidTracker:
             else:
                 self._finish_unparsed_fallback("boss_hp", "remaining_hp_parse_failure")
 
-        # Attempt re-OCR for timer if needed
-        if timer_problem is not None and self.timer_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR:
-            logger.info("Timer anomaly detected: %s; attempting re-OCR", timer_problem)
-            reocr_timer = self._reocr_timer(image_array, engine)
+        if timer_reocr_attempted:
+            reocr_timer = (
+                self._finish_timer_reocr(timer_lines)
+                if timer_lines is not None
+                else None
+            )
             if reocr_timer is not None:
                 candidate = RaidResult(
                     boss_remaining_hp=result.boss_remaining_hp,
@@ -573,14 +603,15 @@ class RaidTracker:
             else:
                 inference_ms = 0.0
             self.last_frame_detections = tuple(frame_detections)
-            logger.info(
-                "Raid skill frame timing frame=%d time_ms=%d detections=%d "
-                "inference_ms=%.3f",
-                frame_index,
-                video_time_ms,
-                len(frame_detections),
-                inference_ms,
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Raid skill frame timing frame=%d time_ms=%d detections=%d "
+                    "inference_ms=%.3f",
+                    frame_index,
+                    video_time_ms,
+                    len(frame_detections),
+                    inference_ms,
+                )
             skills = [item.result for item in frame_detections]
         return RaidResult(
             boss_remaining_hp=result.boss_remaining_hp,
@@ -798,8 +829,35 @@ class RaidTracker:
                     }
         cost_diagnostic["color_evidence"] = asdict(cost_color_evidence)
 
-        if hp_problem is not None and self.hp_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR:
-            reocr_hp = self._reocr_hp(image_array, engine)
+        # Both problems come from `primary`, and neither fallback touches the
+        # other's tracked box, so one recognition call covers both crops. The
+        # application order below is unchanged: the timer candidate still reads
+        # the HP fallback's committed `result`.
+        hp_reocr_attempted = (
+            hp_problem is not None
+            and self.hp_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
+        )
+        timer_reocr_attempted = (
+            timer_problem is not None
+            and self.timer_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
+        )
+        hp_crop = timer_crop = None
+        if hp_reocr_attempted:
+            hp_crop = self._prepare_field_reocr(
+                "boss_hp", image_array, self.hp_tracker
+            )
+        if timer_reocr_attempted:
+            timer_crop = self._prepare_field_reocr(
+                "timer", image_array, self.timer_tracker
+            )
+        hp_lines, timer_lines = self._recognize_field_reocr_crops(
+            engine, hp_crop, timer_crop
+        )
+
+        if hp_reocr_attempted:
+            reocr_hp = (
+                self._finish_hp_reocr(hp_lines) if hp_lines is not None else None
+            )
             if reocr_hp is not None:
                 remaining, total = reocr_hp
                 candidate = RaidResult(remaining, total, result.timer, result.cost)
@@ -812,8 +870,12 @@ class RaidTracker:
             else:
                 self._finish_unparsed_fallback("boss_hp", "remaining_hp_parse_failure")
 
-        if timer_problem is not None and self.timer_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR:
-            reocr_timer = self._reocr_timer(image_array, engine)
+        if timer_reocr_attempted:
+            reocr_timer = (
+                self._finish_timer_reocr(timer_lines)
+                if timer_lines is not None
+                else None
+            )
             if reocr_timer is not None:
                 candidate = RaidResult(result.boss_remaining_hp, result.boss_total_hp, reocr_timer, result.cost)
                 candidate_problem = self._detect_timer_problem(candidate)
@@ -982,17 +1044,55 @@ class RaidTracker:
             recovery_triggered=recovery_triggered,
         )
 
-    def _reocr_hp(
-        self, image_array: Any, engine: OCREngine
-    ) -> tuple[int | None, int | None] | None:
-        box = self.hp_tracker.avg_box
+    def _prepare_field_reocr(
+        self, name: str, image_array: Any, tracker: RaidFieldTracker
+    ) -> Any | None:
+        """Open the fallback diagnostic and return the crop awaiting recognition.
+
+        Returns ``None`` both when the tracked box is missing (nothing is
+        recorded, so ``_finish_unparsed_fallback`` stays a no-op) and when the
+        crop cannot be cut (``attempted`` is already recorded), matching the
+        two distinct early exits of the original per-field re-OCR helpers.
+        """
+
+        box = tracker.avg_box
         if box is None:
             return None
-        self._start_fallback("boss_hp", image_array, box)
-        crop = _crop_from_box(image_array, box)
-        if crop is None:
-            return None
-        lines = engine.recognize_crops([crop])
+        self._start_fallback(name, image_array, box)
+        return _crop_from_box(image_array, box)
+
+    def _recognize_field_reocr_crops(
+        self,
+        engine: OCREngine,
+        hp_crop: Any | None,
+        timer_crop: Any | None,
+    ) -> tuple[Any | None, Any | None]:
+        """Recognize the independent HP and timer crops in one engine call.
+
+        The two fallbacks read different tracked boxes and neither mutates the
+        other's, so their recognition can share a single call. Under the offline
+        analyzer that call is one owner-thread acquisition instead of two.
+        ``None`` means "no crop was submitted" and is distinct from an empty
+        line list.
+        """
+
+        if hp_crop is not None and timer_crop is not None:
+            lines = engine.recognize_crops([hp_crop, timer_crop])
+            if len(lines) == 2:
+                return lines[0:1], lines[1:2]
+            # An engine that does not answer one line per crop gives no safe way
+            # to split the batch, and attributing one field's text to the other
+            # would corrupt evidence. Fall back to the original per-crop calls.
+            return (
+                engine.recognize_crops([hp_crop]),
+                engine.recognize_crops([timer_crop]),
+            )
+        return (
+            engine.recognize_crops([hp_crop]) if hp_crop is not None else None,
+            engine.recognize_crops([timer_crop]) if timer_crop is not None else None,
+        )
+
+    def _finish_hp_reocr(self, lines: Any) -> tuple[int | None, int | None] | None:
         self._record_fallback_lines("boss_hp", lines)
         if not lines:
             return None
@@ -1002,15 +1102,7 @@ class RaidTracker:
             return None
         return remaining, total
 
-    def _reocr_timer(self, image_array: Any, engine: OCREngine) -> str | None:
-        box = self.timer_tracker.avg_box
-        if box is None:
-            return None
-        self._start_fallback("timer", image_array, box)
-        crop = _crop_from_box(image_array, box)
-        if crop is None:
-            return None
-        lines = engine.recognize_crops([crop])
+    def _finish_timer_reocr(self, lines: Any) -> str | None:
         self._record_fallback_lines("timer", lines)
         if not lines:
             return None

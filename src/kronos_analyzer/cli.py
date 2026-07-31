@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from .ocr_tensorrt_cache import prepare_ocr_tensorrt_caches
 from .raid import extract_raid_fields
 from .result import extract_result_fields
 from .schemas import OCRDump
-from .video import analyze_video
+from .video import analyze_video, create_video_source
 from .ort_runtime import OrtRuntimeConfig
 from .video_discovery import DEFAULT_MAX_RESULTS_PER_QUERY, DEFAULT_QUERY_SLICE_HOURS
 
@@ -100,6 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=8,
         help="Cross-frame mobile OCR detection batch size (1-8).",
     )
+    video_parser.add_argument(
+        "--video-decoder-device",
+        choices=("auto", "cuda", "cpu"),
+        default="auto",
+        help="TorchCodec decode device; auto selects CUDA when available.",
+    )
     video_parser.add_argument("--battle-cost-known-threshold", type=float, default=0.70,
                               help="Provisional known-color magnitude confidence threshold.")
     video_parser.add_argument("--battle-cost-unknown-threshold", type=float, default=0.70,
@@ -173,6 +180,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_ocr_batch_size,
         default=8,
         help="Cross-frame mobile OCR detection batch size (1-8).",
+    )
+    batch_parser.add_argument(
+        "--video-decoder-device",
+        choices=("auto", "cuda", "cpu"),
+        default="auto",
     )
     video_parser.add_argument(
         "--pipeline-profile",
@@ -342,6 +354,7 @@ def handle_dump_ocr(args: argparse.Namespace) -> int:
 
 
 def handle_analyze_video(args: argparse.Namespace) -> int:
+    started_at = time.perf_counter()
     input_path = Path(args.input)
     if not input_path.is_file():
         raise FileNotFoundError(f"Video input not found: {input_path}")
@@ -383,6 +396,9 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         raid_skill_analyzer=raid_skill_analyzer,
         battle_cost_classifier=battle_cost_classifier,
         mobile_ocr_batch_size=mobile_ocr_batch_size,
+        video_source=create_video_source(
+            getattr(args, "video_decoder_device", "auto")
+        ),
         analysis_path=analysis_path,
         raid_boss=getattr(args, "raid_boss", "Decagrammaton: Binah"),
         pipeline_profile_path=(
@@ -392,12 +408,15 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         ),
     )
 
+    elapsed_seconds = time.perf_counter() - started_at
     logger.info(
-        "Video analysis completed for %s: sampled_frames=%d, resolved_events=%d, skill_detections=%d",
+        "Video analysis completed for %s: sampled_frames=%d, resolved_events=%d, "
+        "skill_detections=%d, total_elapsed_seconds=%.3f",
         input_path.name,
         result.sampled_frame_count,
         result.resolved_event_count,
         result.skill_detection_count,
+        elapsed_seconds,
     )
     print(f"{input_path.name} -> {analysis_path.name}")
     return 0
@@ -469,6 +488,9 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
             raid_skill_analyzer=raid_skill_analyzer,
             battle_cost_classifier=battle_cost_classifier,
             mobile_ocr_batch_size=getattr(args, "mobile_ocr_batch_size", 8),
+            video_source=create_video_source(
+                getattr(args, "video_decoder_device", "auto")
+            ),
             analysis_path=analysis_path,
             raid_boss=candidate.raid_label,
         )

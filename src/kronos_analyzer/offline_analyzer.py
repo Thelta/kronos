@@ -19,6 +19,7 @@ from .evidence_checkpoint import (
     MobileEvidenceCheckpoint,
     policy_fingerprint,
 )
+from .ocr_engine import OCRCropClassification
 from .offline_runtime import (
     BoundedCloseableQueue,
     MessageKey,
@@ -335,6 +336,14 @@ class _LegacyStagedOCREngineAdapter:
     def assemble_ocr_batch(self, recognized: Any, **_: Any) -> tuple[Any, ...]:
         return tuple(recognized)
 
+    @property
+    def classification_enabled(self) -> bool:
+        # Delegate to the wrapped engine so the adapter never reports a state the
+        # real engine does not have. Unknown engines are treated as enabled,
+        # which keeps the original two-stage call path.
+        enabled = getattr(self.engine, "classification_enabled", None)
+        return True if enabled is None else bool(enabled)
+
     def classify_crops(self, crops: list[Any], **_: Any) -> _LegacyCropClassification:
         return _LegacyCropClassification(list(crops))
 
@@ -394,11 +403,13 @@ class _OwnerOCREngineProxy:
         detector_owner: (
             _SingleOwnerModelExecutor | _ConcurrentSharedModelExecutor
         ),
+        classification_owner: _SingleOwnerModelExecutor,
         recognition_owner: _SingleOwnerModelExecutor,
     ):
         self._engine = engine
         self._loop = loop
         self._detector_owner = detector_owner
+        self._classification_owner = classification_owner
         self._recognition_owner = recognition_owner
 
     def _wait(self, coroutine: Any) -> Any:
@@ -406,6 +417,17 @@ class _OwnerOCREngineProxy:
             coroutine,
             self._loop,
         ).result()
+
+    def _classification_enabled(self) -> bool:
+        """Read the engine's real classifier state, defaulting to enabled.
+
+        ``_LegacyStagedOCREngineAdapter`` forwards this to the engine it wraps,
+        so both shapes the proxy can hold answer from live engine state instead
+        of a flag captured at construction time.
+        """
+
+        enabled = getattr(self._engine, "classification_enabled", None)
+        return True if enabled is None else bool(enabled)
 
     def detect_text(self, image_array: Any, **_: Any) -> list[list[list[float]]]:
         return self._wait(self._detect_text(image_array))
@@ -468,12 +490,18 @@ class _OwnerOCREngineProxy:
             )
         if profile != "default":
             raise ValueError(f"Unsupported recognition profile: {profile}")
-        classified = await self._recognition_owner.call(
-            lambda owner: owner.classify_crops(
-                crops,
-                model_preset="mobile",
-            ),
-        )
+        if self._classification_enabled():
+            classified: Any = await self._classification_owner.call(
+                lambda owner: owner.classify_crops(
+                    crops,
+                    model_preset="mobile",
+                ),
+            )
+        else:
+            # With the 0/180 classifier off, ``classify_crops`` short-circuits and
+            # hands the images straight back. Building that same result locally
+            # avoids a full cross-thread owner acquisition that would do nothing.
+            classified = OCRCropClassification(list(crops), None, 0.0)
         return await self._recognition_owner.call(
             lambda owner: owner.recognize_classified_crops(
                 classified,
@@ -550,6 +578,7 @@ def analyze_offline_core(
             mobile_ocr_batch_size=mobile_ocr_batch_size,
             pipeline_profiler=pipeline_profiler,
         )
+    _release_torch_cuda_cache("after_mobile")
 
     with profile_span(pipeline_profiler, "service", "timer.provisional_normalize"):
         provisional = resolve_raid_timers(
@@ -584,6 +613,7 @@ def analyze_offline_core(
                 logger.info("Unloading server OCR preset on orchestration thread")
                 unload()
                 logger.info("Unloaded server OCR preset")
+            _release_torch_cuda_cache("after_server")
     else:
         server = ServerPassResult({}, {}, {}, {}, {})
 
@@ -746,6 +776,16 @@ def _run_or_restore_mobile_pass(
             max_in_flight=2,
             profiler=pipeline_profiler,
         )
+        # The classifier gets its own owner thread rather than sharing the
+        # recognizer's: classification is a cheap per-crop stage that would
+        # otherwise sit queued behind whole recognition batches, stalling the
+        # stage pipeline. The cls and rec ORT sessions are distinct objects, so
+        # both owners can drive the one shared engine concurrently.
+        classification_owner = _SingleOwnerModelExecutor(
+            name="kronos-mobile-ocr-classification",
+            factory=lambda: staged_engine,
+            profiler=pipeline_profiler,
+        )
         recognition_owner = _SingleOwnerModelExecutor(
             name="kronos-mobile-ocr-recognition",
             factory=lambda: staged_engine,
@@ -755,6 +795,7 @@ def _run_or_restore_mobile_pass(
             engine=staged_engine,
             loop=asyncio.get_running_loop(),
             detector_owner=detector_owner,
+            classification_owner=classification_owner,
             recognition_owner=recognition_owner,
         )
 
@@ -795,9 +836,12 @@ def _run_or_restore_mobile_pass(
                     sampled_indices.add(source_frame.frame_index)
                     lease = await frame_residency.acquire()
                     try:
-                        image = await reader.materialize(source_frame)
                         await decoded_queue.put(
-                            _DecodedFrame(source_frame, image, lease)
+                            _DecodedFrame(
+                                source_frame,
+                                getattr(source_frame, "image_array", None),
+                                lease,
+                            )
                         )
                     except BaseException:
                         lease.release()
@@ -815,6 +859,16 @@ def _run_or_restore_mobile_pass(
                     decoded = await decoded_queue.get()
                     if decoded is None:
                         break
+                    if (
+                        decoded.source.frame_index in restored
+                        and decoded.image is None
+                    ):
+                        # Restored frames bypass detector preparation but still
+                        # need CPU pixels downstream. Materialize them in stream
+                        # order while inferred frames remain tensor-resident.
+                        decoded.image = await asyncio.to_thread(
+                            decoded.source.materialize_image
+                        )
                     batch.append(decoded)
                     if len(batch) == mobile_ocr_batch_size:
                         await ocr_batch_queue.put(
@@ -853,7 +907,10 @@ def _run_or_restore_mobile_pass(
                             run_profiled_executor(
                                 ocr_prepare_executor,
                                 lambda work=work: staged_engine.prepare_detection_batch(
-                                    [decoded.image for decoded in work.missing],
+                                    [
+                                        _detector_input(decoded)
+                                        for decoded in work.missing
+                                    ],
                                     [
                                         decoded.source.image_name
                                         for decoded in work.missing
@@ -948,10 +1005,11 @@ def _run_or_restore_mobile_pass(
                             envelope.work,
                             run_profiled_executor(
                                 ocr_postprocess_executor,
-                                lambda detected=envelope.payload: (
-                                    staged_engine.postprocess_detection_batch(
+                                lambda detected=envelope.payload, work=envelope.work: (
+                                    _materialize_and_postprocess_detection_batch(
+                                        staged_engine,
                                         detected,
-                                        model_preset="mobile",
+                                        work.missing,
                                     )
                                 ),
                                 profiler=pipeline_profiler,
@@ -986,7 +1044,7 @@ def _run_or_restore_mobile_pass(
                         payload = await checked_ocr_stage(
                             "classify",
                             envelope.work,
-                            recognition_owner.call(
+                            classification_owner.call(
                                 lambda owner, crops=envelope.payload: (
                                     owner.classify_crop_batch(
                                         crops,
@@ -1248,6 +1306,7 @@ def _run_or_restore_mobile_pass(
             )
         finally:
             await detector_owner.close()
+            await classification_owner.close()
             await recognition_owner.close()
             ocr_prepare_executor.shutdown(wait=True, cancel_futures=False)
             ocr_postprocess_executor.shutdown(wait=True, cancel_futures=False)
@@ -1278,7 +1337,7 @@ def _run_or_restore_mobile_pass(
                 summarize_combined_text(frame.dump.combined_text),
             )
             previous_scene = scene
-        logger.info(
+        logger.debug(
             "Frame timing frame=%d time_ms=%d scene=%s status=mobile_evidence "
             "ocr_ms=deferred scene_detection_ms=deferred scene_processing_ms=deferred total_ms=deferred",
             frame.frame_index,
@@ -1322,7 +1381,7 @@ def _log_ocr_stage(
     work: _MobileOCRBatch,
     seconds: float,
 ) -> None:
-    logger.info(
+    logger.debug(
         "OCR pipeline stage batch_id=%d stage=%s frames=%d inferred_frames=%d "
         "wall_ms=%.3f",
         work.batch_id,
@@ -1331,6 +1390,75 @@ def _log_ocr_stage(
         len(work.missing),
         seconds * 1000.0,
     )
+
+
+def _release_torch_cuda_cache(stage: str) -> None:
+    """Release unused PyTorch CUDA blocks between independently-owned phases."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return
+        allocated_before = int(torch.cuda.memory_allocated())
+        reserved_before = int(torch.cuda.memory_reserved())
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        allocated_after = int(torch.cuda.memory_allocated())
+        reserved_after = int(torch.cuda.memory_reserved())
+        logger.info(
+            "Released PyTorch CUDA cache stage=%s "
+            "allocated_before_mb=%.1f allocated_after_mb=%.1f "
+            "reserved_before_mb=%.1f reserved_after_mb=%.1f",
+            stage,
+            allocated_before / (1024 * 1024),
+            allocated_after / (1024 * 1024),
+            reserved_before / (1024 * 1024),
+            reserved_after / (1024 * 1024),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Unable to release PyTorch CUDA cache stage=%s: %s",
+            stage,
+            exc,
+        )
+
+
+def _materialize_and_postprocess_detection_batch(
+    engine: Any,
+    detected: Any,
+    decoded_frames: tuple[_DecodedFrame, ...],
+) -> Any:
+    """Cross sampled frames to CPU only after detector inference completed."""
+    materialize = getattr(engine, "materialize_detection_batch", None)
+    if callable(materialize):
+        images = []
+        for decoded in decoded_frames:
+            if decoded.image is None:
+                decoded.image = decoded.source.materialize_image()
+            images.append(decoded.image)
+        materialize(detected.prepared, images, model_preset="mobile")
+    return engine.postprocess_detection_batch(
+        detected,
+        model_preset="mobile",
+    )
+
+
+def _detector_input(decoded: _DecodedFrame) -> Any:
+    """Prefer a tensor-resident detector input and cache CPU fallbacks."""
+    if decoded.image is not None:
+        return decoded.image
+    factory = getattr(decoded.source, "detector_input", None)
+    value = (
+        factory()
+        if callable(factory)
+        else decoded.source.materialize_image()
+    )
+    from .ocr_engine import OCRFrameTensor
+
+    if not isinstance(value, OCRFrameTensor):
+        decoded.image = value
+    return value
 
 
 async def _publish_mobile_ocr_batch(
@@ -1354,6 +1482,11 @@ async def _publish_mobile_ocr_batch(
 
     for decoded in work.frames:
         source = decoded.source
+        if decoded.image is None:
+            # Checkpoint-restored frames skip detector work but downstream scene
+            # processing still needs BGR. This is intentionally after the
+            # primary detector boundary.
+            decoded.image = await asyncio.to_thread(source.materialize_image)
         record = restored.get(source.frame_index)
         if record is None:
             run = inferred_by_index[source.frame_index]

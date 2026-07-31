@@ -23,6 +23,7 @@ from .ort_runtime import (
     create_ort_session,
     get_available_providers,
     inspect_tensorrt_engine_cache,
+    preload_onnxruntime_gpu_dlls,
 )
 
 
@@ -215,6 +216,9 @@ def _run_isolated_build(request: OCRTensorRTBuildRequest) -> OCRTensorRTBuildRes
 
 def _build_worker_entry(request: OCRTensorRTBuildRequest, sender: Any) -> None:
     try:
+        # ``spawn`` starts a fresh Windows process.  Register PyTorch's CUDA
+        # DLL directory before any OCR worker code can create an ORT session.
+        preload_onnxruntime_gpu_dlls()
         _build_ocr_tensorrt_cache(request)
         result = OCRTensorRTBuildResult(success=True)
     except BaseException:

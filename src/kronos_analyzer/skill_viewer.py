@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .video import _pts_to_ms
+from .video import _torchcodec_tensor_to_bgr
 
 
 # ---------------------------------------------------------------------------
@@ -401,55 +401,55 @@ def _optional_str(value: Any) -> str | None:
 class VideoFrameReader:
     """Random-access frame reader keyed by the DB's video_time_ms."""
 
-    def __init__(self, video_path: str | Path) -> None:
-        import av
-
+    def __init__(
+        self,
+        video_path: str | Path,
+        *,
+        device: str = "cpu",
+        decoder_factory: Any | None = None,
+    ) -> None:
         self.video_path = Path(video_path).expanduser().resolve()
         if not self.video_path.is_file():
             raise FileNotFoundError(f"Video input not found: {self.video_path}")
-        self._container = av.open(str(self.video_path))
-        streams = self._container.streams.video
-        if not streams:
-            raise ValueError(f"No video stream found in {self.video_path}")
-        self._stream = streams[0]
+        self._device = device
+        try:
+            if decoder_factory is None:
+                from torchcodec.decoders import VideoDecoder
+
+                decoder_factory = VideoDecoder
+            self._decoder = decoder_factory(
+                self.video_path,
+                dimension_order="NHWC",
+                device=device,
+                seek_mode="exact",
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"Unable to open video decoder for {self.video_path}: {exc}"
+            ) from exc
 
     def frame_at(self, video_time_ms: int) -> Any:
-        """Return the decoded BGR frame closest to ``video_time_ms``."""
-        import av
+        """Return the BGR frame playing at ``video_time_ms``.
 
-        time_base = self._stream.time_base
-        if time_base is not None and getattr(self._stream, "start_time", None) is not None:
-            target_pts = int(video_time_ms / 1000.0 / float(time_base))
-            try:
-                self._container.seek(
-                    target_pts, stream=self._stream, any_frame=False, backward=True
-                )
-            except av.AVError:
-                self._container.seek(0)
-        else:
-            self._container.seek(0)
-
-        best_frame = None
-        best_delta: int | None = None
-        for frame in self._container.decode(video=0):
-            pts = getattr(frame, "pts", None)
-            if pts is None:
-                continue
-            frame_ms = _pts_to_ms(pts, getattr(frame, "time_base", None))
-            delta = abs(frame_ms - video_time_ms)
-            if best_delta is None or delta < best_delta:
-                best_frame = frame
-                best_delta = delta
-            if frame_ms >= video_time_ms:
-                break
-        if best_frame is None:
+        TorchCodec owns seek/index state for the lifetime of the reader.  Its
+        timestamp API avoids recreating or scanning a decoder per GUI update.
+        CPU is the default; a future tensor-first renderer can construct this
+        reader on CUDA and defer conversion until the GUI needs a NumPy image.
+        """
+        if video_time_ms < 0:
+            raise ValueError("video_time_ms must be non-negative")
+        try:
+            frame = self._decoder.get_frame_played_at(video_time_ms / 1000.0)
+        except Exception as exc:
             raise ValueError(
                 f"Unable to decode a frame near {video_time_ms}ms in {self.video_path}"
-            )
-        return best_frame.to_ndarray(format="bgr24")
+            ) from exc
+        return _torchcodec_tensor_to_bgr(frame.data)
 
     def close(self) -> None:
-        self._container.close()
+        close = getattr(self._decoder, "close", None)
+        if callable(close):
+            close()
 
 
 # ---------------------------------------------------------------------------

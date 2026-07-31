@@ -340,7 +340,10 @@ class OrtRuntimeTests(unittest.TestCase):
         recorded = []
         fake_ort = SimpleNamespace(preload_dlls=lambda **kwargs: recorded.append(kwargs))
 
-        with patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort):
+        with (
+            patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort),
+            patch.object(ort_runtime, "_prepare_windows_pytorch_dlls"),
+        ):
             ort_runtime.preload_onnxruntime_gpu_dlls()
 
         self.assertEqual(
@@ -359,6 +362,7 @@ class OrtRuntimeTests(unittest.TestCase):
                 "nvinfer_10.dll",
                 "nvinfer_plugin_10.dll",
                 "nvonnxparser_10.dll",
+                "nvinfer_builder_resource_sm75_10.dll",
             ):
                 (tensorrt_libs / dll_name).touch()
 
@@ -392,6 +396,7 @@ class OrtRuntimeTests(unittest.TestCase):
                 patch.dict(os.environ, {"PATH": "existing"}),
             ):
                 ort_runtime._prepare_tensorrt_runtime()
+                self.assertEqual(os.environ["PATH"], "existing")
 
             self.assertEqual(
                 added_directories,
@@ -403,8 +408,54 @@ class OrtRuntimeTests(unittest.TestCase):
                     str(tensorrt_libs / "nvinfer_10.dll"),
                     str(tensorrt_libs / "nvinfer_plugin_10.dll"),
                     str(tensorrt_libs / "nvonnxparser_10.dll"),
+                    str(tensorrt_libs / "nvinfer_builder_resource_sm75_10.dll"),
                 ],
             )
+
+    def test_windows_pytorch_dll_preparation_keeps_loader_handle_and_does_not_mutate_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            package_root = Path(temp_dir) / "torch"
+            torch_lib = package_root / "lib"
+            torch_lib.mkdir(parents=True)
+            fake_torch = SimpleNamespace(__file__=str(package_root / "__init__.py"))
+            added_directories = []
+
+            with (
+                patch.object(ort_runtime.os, "name", "nt"),
+                patch.object(
+                    ort_runtime.os,
+                    "add_dll_directory",
+                    side_effect=lambda path: added_directories.append(path) or path,
+                    create=True,
+                ),
+                patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORY_HANDLES", []),
+                patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORIES", set()),
+                patch.dict(sys.modules, {"torch": fake_torch}),
+                patch.dict(os.environ, {"PATH": "unchanged"}),
+            ):
+                ort_runtime._prepare_windows_pytorch_dlls()
+                self.assertEqual(os.environ["PATH"], "unchanged")
+
+            self.assertEqual(added_directories, [str(torch_lib.resolve())])
+
+    def test_tensorrt_library_resolution_prefers_cuda_13_and_cache_identity_records_it(self) -> None:
+        cuda13 = SimpleNamespace(version="13.1")
+        cuda12 = SimpleNamespace(version="12.9")
+
+        def distribution(name: str):
+            if name == "tensorrt-cu13-libs":
+                return cuda13
+            if name == "tensorrt-cu12-libs":
+                return cuda12
+            raise ort_runtime.metadata.PackageNotFoundError(name)
+
+        with patch.object(ort_runtime.metadata, "distribution", side_effect=distribution):
+            resolved = ort_runtime._find_tensorrt_library_distribution()
+            identity = ort_runtime._tensorrt_runtime_identity()
+
+        self.assertEqual(resolved, ("tensorrt-cu13-libs", cuda13))
+        self.assertEqual(identity["tensorrt_distribution"], "tensorrt-cu13-libs")
+        self.assertEqual(identity["tensorrt"], "13.1")
 
 
 if __name__ == "__main__":

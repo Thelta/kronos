@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any, Callable, Literal, Protocol, Sequence
 
+import numpy as np
+
 from .ort_runtime import (
     OrtRuntimeConfig,
     OrtSessionBinding,
@@ -47,6 +49,10 @@ class OCRBackendConfig:
     det_batch_num: int = 8
     cls_batch_num: int = 64
     rec_batch_num: int = 16
+    # RapidOCR's "classifier" is a binary 0/180 upside-down-text detector, not a
+    # script or language classifier. Kronos only ever sees upright text in a fixed
+    # game UI, so every crop costs a classifier inference to be told "0".
+    use_cls: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.det_batch_num <= 8:
@@ -86,6 +92,14 @@ class OCRPreparedTensorGroup:
 
     frame_indices: tuple[int, ...]
     tensor: Any
+
+
+@dataclass(frozen=True, slots=True)
+class OCRFrameTensor:
+    """An HWC uint8 frame tensor plus its explicit channel interpretation."""
+
+    tensor: Any
+    channel_order: Literal["rgb", "bgr"] = "bgr"
 
 
 @dataclass(slots=True)
@@ -133,21 +147,28 @@ class OCRRecognizedBatch:
     rec_seconds: float
 
 
-def _opencv_detector_blob(
+def _torch_detector_tensor(
     images: Sequence[Any],
     mean: Sequence[float],
     std: Sequence[float],
 ) -> Any:
-    """Create one BGR NCHW float32 detector tensor without RapidOCR normalize."""
+    """Create one BGR NCHW float32 detector tensor using torch operations.
+
+    CPU inputs return a NumPy view over the torch-owned contiguous storage so
+    the existing CPU ORT feed remains unchanged. CUDA inputs remain tensors.
+    """
 
     if not images:
         raise ValueError("OCR detector tensor group cannot be empty")
 
-    import cv2
-    import numpy as np
+    import torch
 
-    first_shape = tuple(images[0].shape)
-    if any(tuple(image.shape) != first_shape for image in images):
+    unwrapped = [
+        image.tensor if isinstance(image, OCRFrameTensor) else image
+        for image in images
+    ]
+    first_shape = tuple(unwrapped[0].shape)
+    if any(tuple(image.shape) != first_shape for image in unwrapped):
         raise ValueError("OCR detector tensor group images must have equal shapes")
 
     mean_array = np.asarray(mean, dtype=np.float32)
@@ -157,26 +178,142 @@ def _opencv_detector_blob(
     if np.any(std_array == 0):
         raise ValueError("OCR detector normalization standard deviation cannot be zero")
 
-    if np.all(std_array == std_array[0]):
-        height, width = first_shape[:2]
-        return cv2.dnn.blobFromImages(
-            list(images),
-            scalefactor=float(1.0 / (255.0 * std_array[0])),
-            size=(width, height),
-            mean=tuple(float(value * 255.0) for value in mean_array),
-            swapRB=False,
-            crop=False,
-            ddepth=cv2.CV_32F,
+    tensors = []
+    for source, value in zip(images, unwrapped, strict=True):
+        tensor = (
+            value
+            if isinstance(value, torch.Tensor)
+            else torch.from_numpy(np.asarray(value))
         )
+        if isinstance(source, OCRFrameTensor) and source.channel_order == "rgb":
+            tensor = tensor.flip(-1)
+        tensors.append(tensor)
+    device = tensors[0].device
+    if any(tensor.device != device for tensor in tensors):
+        raise ValueError("OCR detector tensor group images must share one device")
+    batch = torch.stack(tensors).to(dtype=torch.float32)
+    batch.mul_(1.0 / 255.0)
+    mean_tensor = torch.as_tensor(mean_array, device=device).view(1, 1, 1, 3)
+    std_tensor = torch.as_tensor(std_array, device=device).view(1, 1, 1, 3)
+    batch.sub_(mean_tensor).div_(std_tensor)
+    batch = batch.permute(0, 3, 1, 2).contiguous()
+    return batch if batch.is_cuda else batch.numpy()
 
-    # OpenCV exposes only one scale factor. Preserve support for future models
-    # with per-channel standard deviations while still avoiding RapidOCR's
-    # float64 intermediates and per-frame tensors.
-    tensor = np.stack(images).astype(np.float32, copy=False)
-    tensor *= np.float32(1.0 / 255.0)
-    tensor -= mean_array
-    tensor /= std_array
-    return np.ascontiguousarray(tensor.transpose(0, 3, 1, 2))
+
+def _resize_hwc_uint8_tensor(image: Any, size: tuple[int, int]) -> Any:
+    """Resize HWC uint8 with torch, retaining the source device."""
+    import torch
+    import torch.nn.functional as functional
+
+    height, width = size
+    if tuple(image.shape[:2]) == (height, width):
+        return image
+    nchw = image.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+    resized = functional.interpolate(
+        nchw,
+        size=(height, width),
+        mode="bilinear",
+        align_corners=False,
+    )
+    return resized.round_().clamp_(0, 255).to(dtype=torch.uint8)[0].permute(1, 2, 0)
+
+
+def _rounded_resize_shape(height: int, width: int, ratio: float) -> tuple[int, int]:
+    resized_height = int(round(int(height * ratio) / 32) * 32)
+    resized_width = int(round(int(width * ratio) / 32) * 32)
+    if resized_height <= 0 or resized_width <= 0:
+        raise ValueError("OCR tensor resize produced a non-positive dimension")
+    return resized_height, resized_width
+
+
+def _prepare_tensor_detection_frame(
+    image_input: OCRFrameTensor,
+    backend: Any,
+) -> tuple[dict[str, Any], Any, Any]:
+    """Mirror RapidOCR's full-frame geometry without leaving torch/device."""
+    import torch
+    import torch.nn.functional as functional
+    from rapidocr.ch_ppocr_det import TextDetOutput
+
+    image = image_input.tensor
+    if not isinstance(image, torch.Tensor):
+        image = torch.as_tensor(image)
+    if image.ndim != 3 or image.shape[-1] != 3 or image.dtype is not torch.uint8:
+        raise ValueError("OCRFrameTensor must be an HWC uint8 three-channel tensor")
+    height, width = (int(image.shape[0]), int(image.shape[1]))
+
+    ratio_h = ratio_w = 1.0
+    resized = image
+    maximum = max(height, width)
+    if maximum > backend.max_side_len:
+        ratio = float(backend.max_side_len) / maximum
+        resize_shape = _rounded_resize_shape(height, width, ratio)
+        resized = _resize_hwc_uint8_tensor(resized, resize_shape)
+        ratio_h, ratio_w = height / resize_shape[0], width / resize_shape[1]
+    current_h, current_w = int(resized.shape[0]), int(resized.shape[1])
+    minimum = min(current_h, current_w)
+    if minimum < backend.min_side_len:
+        ratio = float(backend.min_side_len) / minimum
+        resize_shape = _rounded_resize_shape(current_h, current_w, ratio)
+        resized = _resize_hwc_uint8_tensor(resized, resize_shape)
+        # Match RapidOCR: the second resize overwrites, rather than composes,
+        # the recorded ratios.
+        ratio_h, ratio_w = current_h / resize_shape[0], current_w / resize_shape[1]
+
+    op_record: dict[str, Any] = {
+        "preprocess": {"ratio_h": ratio_h, "ratio_w": ratio_w}
+    }
+    current_h, current_w = int(resized.shape[0]), int(resized.shape[1])
+    use_limit_ratio = (
+        backend.width_height_ratio != -1
+        and current_w / current_h > backend.width_height_ratio
+    )
+    if current_h <= backend.min_height or use_limit_ratio:
+        new_h = max(
+            int(current_w / backend.width_height_ratio),
+            backend.min_height,
+        ) * 2
+        padding_h = int(abs(new_h - current_h) / 2)
+        nchw = resized.permute(2, 0, 1).unsqueeze(0)
+        resized = functional.pad(
+            nchw,
+            (0, 0, padding_h, padding_h),
+            value=0,
+        )[0].permute(1, 2, 0)
+    else:
+        padding_h = 0
+    op_record["padding_1"] = {"top": padding_h, "left": 0}
+
+    detector = backend.text_det
+    preprocess = detector.get_preprocess(max(int(resized.shape[0]), int(resized.shape[1])))
+    det_h, det_w = int(resized.shape[0]), int(resized.shape[1])
+    if preprocess.limit_type == "max":
+        ratio = (
+            float(preprocess.limit_side_len) / max(det_h, det_w)
+            if max(det_h, det_w) > preprocess.limit_side_len
+            else 1.0
+        )
+    else:
+        ratio = (
+            float(preprocess.limit_side_len) / min(det_h, det_w)
+            if min(det_h, det_w) < preprocess.limit_side_len
+            else 1.0
+        )
+    detector_shape = _rounded_resize_shape(det_h, det_w, ratio)
+    detector_image = _resize_hwc_uint8_tensor(resized, detector_shape)
+    if image_input.channel_order == "rgb":
+        detector_image = detector_image.flip(-1)
+
+    frame = {
+        "original": None,
+        "image": None,
+        "expected_image_shape": tuple(resized.shape),
+        "op_record": op_record,
+        "prediction": None,
+        "det": TextDetOutput(),
+        "crops": [],
+    }
+    return frame, OCRFrameTensor(detector_image, channel_order="bgr"), preprocess
 
 
 def _build_detector_tensor_groups(
@@ -193,8 +330,15 @@ def _build_detector_tensor_groups(
         tuple[Sequence[float], Sequence[float]],
     ] = {}
     for frame_index, image, preprocess in indexed_images:
+        image_value = image.tensor if isinstance(image, OCRFrameTensor) else image
+        device_key = str(getattr(image_value, "device", "cpu"))
+        channel_order = (
+            image.channel_order if isinstance(image, OCRFrameTensor) else "bgr"
+        )
         key = (
-            tuple(image.shape),
+            tuple(image_value.shape),
+            device_key,
+            channel_order,
             tuple(float(value) for value in preprocess.mean),
             tuple(float(value) for value in preprocess.std),
         )
@@ -204,7 +348,7 @@ def _build_detector_tensor_groups(
     return tuple(
         OCRPreparedTensorGroup(
             frame_indices=tuple(frame_index for frame_index, _image in group),
-            tensor=_opencv_detector_blob(
+            tensor=_torch_detector_tensor(
                 [image for _frame_index, image in group],
                 parameters[key][0],
                 parameters[key][1],
@@ -259,6 +403,15 @@ class OCREngine(Protocol):
     ) -> OCRDetectedBatch:
         ...
 
+    def materialize_detection_batch(
+        self,
+        prepared: OCRPreparedBatch,
+        image_arrays: Sequence[Any],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> None:
+        ...
+
     def postprocess_detection_batch(
         self,
         detected: OCRDetectedBatch,
@@ -289,6 +442,10 @@ class OCREngine(Protocol):
         *,
         model_preset: OCRModelPreset | None = None,
     ) -> tuple[OCRRun, ...]:
+        ...
+
+    @property
+    def classification_enabled(self) -> bool:
         ...
 
     def classify_crops(
@@ -461,6 +618,17 @@ class OnDemandOCREngine:
             model_preset=model_preset
         ).infer_detection_batch(prepared)
 
+    def materialize_detection_batch(
+        self,
+        prepared: OCRPreparedBatch,
+        image_arrays: Sequence[Any],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> None:
+        self._get_engine(
+            model_preset=model_preset
+        ).materialize_detection_batch(prepared, image_arrays)
+
     def postprocess_detection_batch(
         self,
         detected: OCRDetectedBatch,
@@ -500,6 +668,20 @@ class OnDemandOCREngine:
         return self._get_engine(
             model_preset=model_preset
         ).assemble_ocr_batch(recognized)
+
+    @property
+    def classification_enabled(self) -> bool:
+        """Report whether ``classify_crops`` would do any work.
+
+        Answered without forcing an engine build: the resolved per-preset config
+        only ever overrides model types, so ``use_cls`` is preset-invariant. When
+        an engine is already live its own live flag wins.
+        """
+
+        active = self._active_engine
+        if active is not None:
+            return bool(getattr(active, "classification_enabled", True))
+        return bool(self._base_config.use_cls)
 
     def classify_crops(
         self,
@@ -564,6 +746,7 @@ def build_rapidocr_params(config: OCRBackendConfig) -> dict[str, object]:
     use_cuda = _resolve_cuda_enabled(config)
     return {
         "Global.log_level": config.log_level,
+        "Global.use_cls": config.use_cls,
         "EngineConfig.onnxruntime.use_cuda": use_cuda,
         "EngineConfig.onnxruntime.cuda_ep_cfg.device_id": config.cuda_device_id,
         "Det.lang_type": _map_enum(config.det_lang, LangDet, "det_lang"),
@@ -624,17 +807,18 @@ class RapidOCREngine:
             float(value) * 1000.0 if value is not None else 0.0
             for value in component_times[:3]
         ]
-        logger.info(
-            "OCR frame timing image=%s lines=%d det_ms=%.3f cls_ms=%.3f "
-            "rec_ms=%.3f backend_total_ms=%.3f wall_ms=%.3f",
-            image_name,
-            len(_coerce_sequence(getattr(result, "txts", None))),
-            det_ms,
-            cls_ms,
-            rec_ms,
-            det_ms + cls_ms + rec_ms,
-            wall_ms,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "OCR frame timing image=%s lines=%d det_ms=%.3f cls_ms=%.3f "
+                "rec_ms=%.3f backend_total_ms=%.3f wall_ms=%.3f",
+                image_name,
+                len(_coerce_sequence(getattr(result, "txts", None))),
+                det_ms,
+                cls_ms,
+                rec_ms,
+                det_ms + cls_ms + rec_ms,
+                wall_ms,
+            )
         dump = _build_dump(image_name, result)
         return OCRRun(
             dump=dump,
@@ -706,16 +890,17 @@ class RapidOCREngine:
             recognized,
             model_preset=model_preset,
         )
-        logger.info(
-            "OCR batch timing frames=%d lines=%d det_ms=%.3f cls_ms=%.3f "
-            "rec_ms=%.3f wall_ms=%.3f",
-            len(results),
-            sum(run.dump.line_count for run in results),
-            detected.det_seconds * 1000.0,
-            classified.cls_seconds * 1000.0,
-            recognized.rec_seconds * 1000.0,
-            (time.perf_counter() - started) * 1000.0,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "OCR batch timing frames=%d lines=%d det_ms=%.3f cls_ms=%.3f "
+                "rec_ms=%.3f wall_ms=%.3f",
+                len(results),
+                sum(run.dump.line_count for run in results),
+                detected.det_seconds * 1000.0,
+                classified.cls_seconds * 1000.0,
+                recognized.rec_seconds * 1000.0,
+                (time.perf_counter() - started) * 1000.0,
+            )
         return results
 
     def prepare_detection_batch(
@@ -725,7 +910,11 @@ class RapidOCREngine:
         *,
         model_preset: OCRModelPreset | None = None,
     ) -> OCRPreparedBatch:
-        """Perform full-frame CPU preparation without invoking a model."""
+        """Prepare full frames without invoking a model.
+
+        Tensor-backed frames stay on their source device through detector
+        preprocessing. CPU scene/crop images are hydrated after inference.
+        """
 
         _validate_fixed_engine_model_preset(self.config, model_preset)
         if len(image_arrays) != len(image_names):
@@ -742,6 +931,14 @@ class RapidOCREngine:
         frames: list[dict[str, Any]] = []
         resized_images: list[tuple[int, Any, Any]] = []
         for frame_index, image_array in enumerate(image_arrays):
+            if isinstance(image_array, OCRFrameTensor):
+                frame, resized, preprocess = _prepare_tensor_detection_frame(
+                    image_array,
+                    self._engine,
+                )
+                frames.append(frame)
+                resized_images.append((frame_index, resized, preprocess))
+                continue
             original = self._engine.load_img(image_array)
             image, op_record = self._engine.preprocess_img(original)
             image, op_record = apply_vertical_padding(
@@ -773,6 +970,41 @@ class RapidOCREngine:
             _build_detector_tensor_groups(resized_images),
         )
 
+    def materialize_detection_batch(
+        self,
+        prepared: OCRPreparedBatch,
+        image_arrays: Sequence[Any],
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> None:
+        """Hydrate CPU BGR images after tensor-resident detector inference."""
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if len(image_arrays) != len(prepared.frames):
+            raise ValueError("OCR materialization image count differs from prepared frames")
+
+        from rapidocr.utils.process_img import apply_vertical_padding
+
+        for item, image_array in zip(prepared.frames, image_arrays, strict=True):
+            if item["image"] is not None:
+                continue
+            original = self._engine.load_img(image_array)
+            image, op_record = self._engine.preprocess_img(original)
+            image, op_record = apply_vertical_padding(
+                image,
+                op_record,
+                self._engine.width_height_ratio,
+                self._engine.min_height,
+            )
+            expected_shape = tuple(item.pop("expected_image_shape"))
+            if tuple(image.shape) != expected_shape:
+                raise ValueError(
+                    "GPU and CPU OCR frame preparation geometry differed: "
+                    f"gpu={expected_shape}, cpu={tuple(image.shape)}"
+                )
+            item["original"] = original
+            item["image"] = image
+            item["op_record"] = op_record
+
     def infer_detection_batch(
         self,
         prepared: OCRPreparedBatch,
@@ -791,7 +1023,25 @@ class RapidOCREngine:
         )
         try:
             for group in prepared.tensor_groups:
-                predictions = np.asarray(detector.session(group.tensor))
+                tensor = group.tensor
+                if bool(getattr(tensor, "is_cuda", False)):
+                    det_binding = getattr(self, "_ort_bindings", {}).get("det")
+                    if det_binding is None:
+                        raise RuntimeError(
+                            "CUDA OCR detector tensor requires a bound ORT detector session"
+                        )
+                    outputs = det_binding.run_torch_input(tensor)
+                    if not outputs:
+                        raise RuntimeError("OCR detector ORT session returned no outputs")
+                    predictions = np.asarray(outputs[0])
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "OCR detector used CUDA pointer binding shape=%s device=%s",
+                            tuple(tensor.shape),
+                            tensor.device,
+                        )
+                else:
+                    predictions = np.asarray(detector.session(tensor))
                 if predictions.shape[0] != len(group.frame_indices):
                     raise ValueError(
                         "OCR detector returned a different batch size: "
@@ -906,6 +1156,17 @@ class RapidOCREngine:
             rec_result,
             time.perf_counter() - started,
         )
+
+    @property
+    def classification_enabled(self) -> bool:
+        """Expose the live RapidOCR flag that gates every classifier stage.
+
+        This is the same attribute ``classify_crops`` and
+        ``_recognize_default_crops`` branch on, so callers that read it get the
+        engine's real state rather than a copy that could drift from it.
+        """
+
+        return bool(self._engine.use_cls)
 
     def classify_crops(
         self,
@@ -1067,12 +1328,13 @@ class RapidOCREngine:
                 raise ValueError(f"Unsupported recognition profile: {profile}")
         finally:
             self._pop_shape_log_context(previous_context)
-        logger.info(
-            "OCR crop timing profile=%s crops=%d total_ms=%.3f",
-            profile,
-            len(crops),
-            (time.perf_counter() - started) * 1000.0,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "OCR crop timing profile=%s crops=%d total_ms=%.3f",
+                profile,
+                len(crops),
+                (time.perf_counter() - started) * 1000.0,
+            )
         return lines
 
     def _recognize_default_crops(self, crops: list[Any]) -> list[OCRLine]:
@@ -1084,12 +1346,13 @@ class RapidOCREngine:
         rec_started = time.perf_counter()
         rec_res = self._engine.recognize_txt(crop_images)
         rec_ms = (time.perf_counter() - rec_started) * 1000.0
-        logger.info(
-            "OCR crop component timing crops=%d cls_ms=%.3f rec_ms=%.3f",
-            len(crop_images),
-            cls_ms,
-            rec_ms,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "OCR crop component timing crops=%d cls_ms=%.3f rec_ms=%.3f",
+                len(crop_images),
+                cls_ms,
+                rec_ms,
+            )
 
         txts = _coerce_sequence(getattr(rec_res, "txts", None))
         scores = _coerce_sequence(getattr(rec_res, "scores", None))
@@ -1265,16 +1528,17 @@ class _ShapeLoggingOrtSession:
         self._max_input_width = max_input_width
 
     def run(self, output_names: Any, input_feed: Any, *args: Any, **kwargs: Any) -> Any:
-        shapes = {
-            str(name): list(getattr(value, "shape", ()))
-            for name, value in input_feed.items()
-        }
-        logger.info(
-            "OCR ORT input shape context=%s component=%s inputs=%s",
-            self._context_provider() or "unknown",
-            self._component_name,
-            shapes,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            shapes = {
+                str(name): list(getattr(value, "shape", ()))
+                for name, value in input_feed.items()
+            }
+            logger.debug(
+                "OCR ORT input shape context=%s component=%s inputs=%s",
+                self._context_provider() or "unknown",
+                self._component_name,
+                shapes,
+            )
         bounded_feed = input_feed
         if self._max_input_width is not None:
             bounded_feed = _bound_ocr_input_width(
