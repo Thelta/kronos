@@ -21,7 +21,7 @@ from .raid import extract_raid_fields
 from .result import extract_result_fields
 from .schemas import OCRDump
 from .video import analyze_video, create_video_source
-from .ort_runtime import OrtRuntimeConfig
+from .ort_runtime import OrtRuntimeConfig, configure_cuda_device_schedule
 from .video_discovery import DEFAULT_MAX_RESULTS_PER_QUERY, DEFAULT_QUERY_SLICE_HOURS
 
 logger = logging.getLogger(__name__)
@@ -96,10 +96,36 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument("--battle-cost-provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
     video_parser.add_argument("--battle-cost-device-id", type=int, default=0)
     video_parser.add_argument(
+        "--cuda-schedule",
+        choices=("auto", "blocking"),
+        default="blocking",
+        help="CUDA host-wait policy; blocking frees CPU threads during GPU synchronization.",
+    )
+    video_parser.add_argument(
         "--mobile-ocr-batch-size",
         type=_ocr_batch_size,
         default=8,
         help="Cross-frame mobile OCR detection batch size (1-8).",
+    )
+    video_parser.add_argument(
+        "--ocr-rec-batch-size",
+        type=int,
+        choices=(16, 32, 64),
+        default=32,
+        help="Maximum OCR recognition bucket batch size.",
+    )
+    video_parser.add_argument(
+        "--server-ocr-rec-batch-size",
+        type=int,
+        choices=(8, 16, 32),
+        default=16,
+        help="RapidOCR recognition batch size for the selective server pass.",
+    )
+    video_parser.add_argument(
+        "--ocr-rec-preprocess",
+        choices=("opencv", "torch_two_stage", "torch_fused"),
+        default="torch_fused",
+        help="Recognition crop preprocessing implementation.",
     )
     video_parser.add_argument(
         "--video-decoder-device",
@@ -176,10 +202,32 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument("--battle-cost-provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
     batch_parser.add_argument("--battle-cost-device-id", type=int, default=0)
     batch_parser.add_argument(
+        "--cuda-schedule",
+        choices=("auto", "blocking"),
+        default="blocking",
+    )
+    batch_parser.add_argument(
         "--mobile-ocr-batch-size",
         type=_ocr_batch_size,
         default=8,
         help="Cross-frame mobile OCR detection batch size (1-8).",
+    )
+    batch_parser.add_argument(
+        "--ocr-rec-batch-size",
+        type=int,
+        choices=(16, 32, 64),
+        default=32,
+    )
+    batch_parser.add_argument(
+        "--server-ocr-rec-batch-size",
+        type=int,
+        choices=(8, 16, 32),
+        default=16,
+    )
+    batch_parser.add_argument(
+        "--ocr-rec-preprocess",
+        choices=("opencv", "torch_two_stage", "torch_fused"),
+        default="torch_fused",
     )
     batch_parser.add_argument(
         "--video-decoder-device",
@@ -301,6 +349,12 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     parser = build_parser()
     args = parser.parse_args(argv)
+    cuda_schedule = getattr(args, "cuda_schedule", None)
+    if cuda_schedule is not None:
+        configure_cuda_device_schedule(
+            cuda_schedule,
+            device_ids=(0, getattr(args, "battle_cost_device_id", 0)),
+        )
     return args.handler(args)
 
 
@@ -363,7 +417,12 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     mobile_ocr_batch_size = getattr(args, "mobile_ocr_batch_size", 8)
-    ocr_config = OCRBackendConfig(det_batch_num=mobile_ocr_batch_size)
+    ocr_config = OCRBackendConfig(
+        det_batch_num=mobile_ocr_batch_size,
+        rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
+        server_rec_batch_num=getattr(args, "server_ocr_rec_batch_size", 16),
+        rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
+    )
     prepare_ocr_tensorrt_caches(ocr_config)
     engine = create_ocr_engine(ocr_config)
     from .raid_skills import create_raid_skill_analyzer
@@ -520,7 +579,10 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
 
 def _create_video_analysis_runtime(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     ocr_config = OCRBackendConfig(
-        det_batch_num=getattr(args, "mobile_ocr_batch_size", 8)
+        det_batch_num=getattr(args, "mobile_ocr_batch_size", 8),
+        rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
+        server_rec_batch_num=getattr(args, "server_ocr_rec_batch_size", 16),
+        rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
     )
     prepare_ocr_tensorrt_caches(ocr_config)
     engine = create_ocr_engine(ocr_config)

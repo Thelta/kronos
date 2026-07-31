@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import gc
 import logging
+import math
 from pathlib import Path
 import threading
 import time
@@ -22,8 +24,30 @@ from .schemas import OCRDump, OCRLine
 
 RecognitionProfile = Literal["default", "digits"]
 OCRModelPreset = Literal["mobile", "server"]
+OCRRecognitionPreprocess = Literal["opencv", "torch_two_stage", "torch_fused"]
 logger = logging.getLogger(__name__)
-_RAPIDOCR_REC_TENSORRT_MAX_WIDTH = 2048
+_RAPIDOCR_DET_TENSORRT_HEIGHT = 1088
+_RAPIDOCR_DET_TENSORRT_WIDTH = 1920
+_RAPIDOCR_REC_TENSORRT_MAX_WIDTH = 1664
+
+
+@lru_cache(maxsize=1)
+def _lazy_torch_runtime() -> tuple[Any, Any]:
+    """Import Torch once when an OCR tensor path is first exercised."""
+
+    import torch
+    import torch.nn.functional as functional
+
+    return torch, functional
+
+
+@lru_cache(maxsize=1)
+def _lazy_cv2() -> Any:
+    """Import OpenCV once when an OCR image path is first exercised."""
+
+    import cv2
+
+    return cv2
 
 
 @dataclass(frozen=True)
@@ -49,6 +73,8 @@ class OCRBackendConfig:
     det_batch_num: int = 8
     cls_batch_num: int = 64
     rec_batch_num: int = 16
+    server_rec_batch_num: int = 16
+    rec_preprocess: OCRRecognitionPreprocess = "torch_fused"
     # RapidOCR's "classifier" is a binary 0/180 upside-down-text detector, not a
     # script or language classifier. Kronos only ever sees upright text in a fixed
     # game UI, so every crop costs a classifier inference to be told "0".
@@ -61,6 +87,10 @@ class OCRBackendConfig:
             raise ValueError("OCR classification batch size must be positive")
         if self.rec_batch_num <= 0:
             raise ValueError("OCR recognition batch size must be positive")
+        if self.server_rec_batch_num <= 0:
+            raise ValueError("Server OCR recognition batch size must be positive")
+        if self.rec_preprocess not in ("opencv", "torch_two_stage", "torch_fused"):
+            raise ValueError(f"Unsupported OCR recognition preprocessing: {self.rec_preprocess}")
 
     def with_model_types(
         self,
@@ -69,11 +99,19 @@ class OCRBackendConfig:
         cls_model_type: str | None = None,
         rec_model_type: str | None = None,
     ) -> OCRBackendConfig:
+        resolved_rec_model_type = (
+            self.rec_model_type if rec_model_type is None else rec_model_type
+        )
         return replace(
             self,
             det_model_type=self.det_model_type if det_model_type is None else det_model_type,
             cls_model_type=self.cls_model_type if cls_model_type is None else cls_model_type,
-            rec_model_type=self.rec_model_type if rec_model_type is None else rec_model_type,
+            rec_model_type=resolved_rec_model_type,
+            rec_batch_num=(
+                self.server_rec_batch_num
+                if resolved_rec_model_type == "server"
+                else self.rec_batch_num
+            ),
         )
 
 
@@ -147,6 +185,40 @@ class OCRRecognizedBatch:
     rec_seconds: float
 
 
+@dataclass(frozen=True, slots=True)
+class OCRRecognitionCrop:
+    """One text crop that can be scheduled independently across frame batches."""
+
+    crop: Any
+    source: OCRFrameTensor | None
+    box: Any
+    width: int
+    aspect_ratio: float
+    source_width: int | None = None
+    pixel_width: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OCRRecognitionResult:
+    """One decoded recognition result in the scheduler's stable crop order."""
+
+    text: str
+    score: float
+    word_result: Any
+
+
+@dataclass(frozen=True, slots=True)
+class OCRDeferredCrop:
+    """Geometry-only crop whose pixels will be sampled from a retained tensor."""
+
+    height: int
+    width: int
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.height, self.width, 3)
+
+
 def _torch_detector_tensor(
     images: Sequence[Any],
     mean: Sequence[float],
@@ -161,7 +233,7 @@ def _torch_detector_tensor(
     if not images:
         raise ValueError("OCR detector tensor group cannot be empty")
 
-    import torch
+    torch, _ = _lazy_torch_runtime()
 
     unwrapped = [
         image.tensor if isinstance(image, OCRFrameTensor) else image
@@ -202,8 +274,7 @@ def _torch_detector_tensor(
 
 def _resize_hwc_uint8_tensor(image: Any, size: tuple[int, int]) -> Any:
     """Resize HWC uint8 with torch, retaining the source device."""
-    import torch
-    import torch.nn.functional as functional
+    torch, functional = _lazy_torch_runtime()
 
     height, width = size
     if tuple(image.shape[:2]) == (height, width):
@@ -216,6 +287,279 @@ def _resize_hwc_uint8_tensor(image: Any, size: tuple[int, int]) -> Any:
         align_corners=False,
     )
     return resized.round_().clamp_(0, 255).to(dtype=torch.uint8)[0].permute(1, 2, 0)
+
+
+def _prepare_scheduled_recognition_tensor(
+    crops: Sequence[OCRRecognitionCrop],
+    bucket_width: int,
+    *,
+    mode: OCRRecognitionPreprocess,
+) -> Any:
+    """Build one BGR NCHW float32 recognizer input on the source device."""
+
+    if mode == "opencv":
+        cv2 = _lazy_cv2()
+
+        batch = np.zeros((len(crops), 3, 48, bucket_width), dtype=np.float32)
+        for index, item in enumerate(crops):
+            resized = cv2.resize(item.crop, (item.width, 48)).astype(np.float32)
+            normalized = resized.transpose((2, 0, 1)) / 255.0
+            normalized -= 0.5
+            normalized /= 0.5
+            batch[index, :, :, : item.width] = normalized
+        return batch
+
+    torch, functional = _lazy_torch_runtime()
+
+    target_device = torch.device("cpu")
+    for item in crops:
+        source_tensor = getattr(item.source, "tensor", None)
+        if isinstance(source_tensor, torch.Tensor) and source_tensor.is_cuda:
+            target_device = source_tensor.device
+            break
+
+    prepared: list[Any | None] = [None] * len(crops)
+    if mode == "torch_fused":
+        source_groups: dict[int, list[tuple[int, OCRRecognitionCrop, np.ndarray]]] = {}
+        for index, item in enumerate(crops):
+            source_tensor = getattr(item.source, "tensor", None)
+            if (
+                isinstance(source_tensor, torch.Tensor)
+                and item.box is not None
+                and source_tensor.device == target_device
+            ):
+                _, _, rotated_points = _recognition_crop_geometry(item.box)
+                source_groups.setdefault(id(source_tensor), []).append(
+                    (index, item, rotated_points)
+                )
+        for group in source_groups.values():
+            source = group[0][1].source
+            sampled = _torch_perspective_sample_batch(
+                source,
+                [entry[2] for entry in group],
+                content_widths=[entry[1].width for entry in group],
+                output_height=48,
+                output_width=bucket_width,
+            )
+            sampled = sampled.clamp(0, 255).mul(1.0 / 255.0).sub(0.5).div(0.5)
+            widths = torch.as_tensor(
+                [entry[1].width for entry in group],
+                dtype=torch.int64,
+                device=target_device,
+            )
+            padding_mask = (
+                torch.arange(bucket_width, device=target_device)[None, None, None, :]
+                >= widths[:, None, None, None]
+            )
+            sampled.masked_fill_(padding_mask, 0.0)
+            for group_index, (crop_index, _, _) in enumerate(group):
+                prepared[crop_index] = sampled[group_index]
+
+    for index, item in enumerate(crops):
+        if prepared[index] is not None:
+            continue
+        source_tensor = getattr(item.source, "tensor", None)
+        can_warp_source = (
+            isinstance(source_tensor, torch.Tensor)
+            and item.box is not None
+            and source_tensor.device == target_device
+        )
+        if can_warp_source:
+            native_h, native_w, rotated_points = _recognition_crop_geometry(item.box)
+            if mode == "torch_fused":
+                image = _torch_perspective_sample(
+                    item.source,
+                    rotated_points,
+                    output_height=48,
+                    output_width=item.width,
+                )
+            else:
+                image = _torch_perspective_sample(
+                    item.source,
+                    rotated_points,
+                    output_height=native_h,
+                    output_width=native_w,
+                )
+                image = functional.interpolate(
+                    image.unsqueeze(0),
+                    size=(48, item.width),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=False,
+                )[0]
+        else:
+            image = torch.as_tensor(item.crop, device=target_device)
+            if image.ndim != 3 or image.shape[-1] != 3:
+                raise ValueError("OCR recognition crop must be HWC with three channels")
+            image = image.permute(2, 0, 1).to(dtype=torch.float32)
+            image = functional.interpolate(
+                image.unsqueeze(0),
+                size=(48, item.width),
+                mode="bilinear",
+                align_corners=False,
+                antialias=False,
+            )[0]
+
+        # OpenCV's uint8 perspective result saturates cubic overshoot before
+        # the subsequent normalization. Match that observable boundary.
+        image = image.clamp(0, 255)
+        normalized = image.mul(1.0 / 255.0).sub(0.5).div(0.5)
+        padded = torch.zeros(
+            (3, 48, bucket_width),
+            dtype=torch.float32,
+            device=target_device,
+        )
+        padded[:, :, : item.width] = normalized
+        prepared[index] = padded
+    batch = torch.stack([item for item in prepared if item is not None]).contiguous()
+    return batch if batch.is_cuda else batch.numpy()
+
+
+def _recognition_crop_geometry(box: Any) -> tuple[int, int, np.ndarray]:
+    """Return RapidOCR-compatible crop dimensions and oriented source points."""
+
+    points = np.asarray(box, dtype=np.float32).reshape(4, 2)
+    width = max(
+        int(np.linalg.norm(points[0] - points[1])),
+        int(np.linalg.norm(points[2] - points[3])),
+        1,
+    )
+    height = max(
+        int(np.linalg.norm(points[0] - points[3])),
+        int(np.linalg.norm(points[1] - points[2])),
+        1,
+    )
+    if height / float(width) >= 1.5:
+        # Equivalent to RapidOCR's np.rot90 after the perspective warp.
+        return width, height, points[[1, 2, 3, 0]]
+    return height, width, points
+
+
+def _torch_perspective_sample(
+    source: OCRFrameTensor,
+    points: np.ndarray,
+    *,
+    output_height: int,
+    output_width: int,
+) -> Any:
+    """Sample one quadrilateral into CHW float32 without leaving Torch."""
+
+    cv2 = _lazy_cv2()
+    torch, functional = _lazy_torch_runtime()
+
+    image = source.tensor
+    if not isinstance(image, torch.Tensor):
+        image = torch.as_tensor(image)
+    if image.ndim != 3 or image.shape[-1] != 3:
+        raise ValueError("OCR recognition source must be HWC with three channels")
+    destination = np.asarray(
+        [
+            [0.0, 0.0],
+            [float(output_width), 0.0],
+            [float(output_width), float(output_height)],
+            [0.0, float(output_height)],
+        ],
+        dtype=np.float32,
+    )
+    # grid_sample requires destination -> source coordinates.
+    transform = cv2.getPerspectiveTransform(destination, points.astype(np.float32))
+    transform_tensor = torch.as_tensor(
+        transform,
+        dtype=torch.float32,
+        device=image.device,
+    )
+    ys, xs = torch.meshgrid(
+        torch.arange(output_height, dtype=torch.float32, device=image.device),
+        torch.arange(output_width, dtype=torch.float32, device=image.device),
+        indexing="ij",
+    )
+    homogeneous = torch.stack((xs, ys, torch.ones_like(xs)), dim=-1)
+    mapped = homogeneous @ transform_tensor.T
+    denominator = mapped[..., 2].clamp_min(1e-8)
+    source_x = mapped[..., 0] / denominator
+    source_y = mapped[..., 1] / denominator
+    height, width = int(image.shape[0]), int(image.shape[1])
+    normalized_x = source_x.mul(2.0 / max(width - 1, 1)).sub(1.0)
+    normalized_y = source_y.mul(2.0 / max(height - 1, 1)).sub(1.0)
+    grid = torch.stack((normalized_x, normalized_y), dim=-1).unsqueeze(0)
+    nchw = image.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+    sampled = functional.grid_sample(
+        nchw,
+        grid,
+        mode="bicubic",
+        padding_mode="border",
+        align_corners=True,
+    )[0]
+    if source.channel_order == "rgb":
+        sampled = sampled.flip(0)
+    return sampled
+
+
+def _torch_perspective_sample_batch(
+    source: OCRFrameTensor,
+    points: Sequence[np.ndarray],
+    *,
+    content_widths: Sequence[int],
+    output_height: int,
+    output_width: int,
+) -> Any:
+    """Sample same-frame quadrilaterals with one source conversion and CUDA launch."""
+
+    cv2 = _lazy_cv2()
+    torch, functional = _lazy_torch_runtime()
+
+    if len(points) != len(content_widths):
+        raise ValueError("OCR perspective points and widths differ in length")
+    image = source.tensor
+    if not isinstance(image, torch.Tensor):
+        image = torch.as_tensor(image)
+    if image.ndim != 3 or image.shape[-1] != 3:
+        raise ValueError("OCR recognition source must be HWC with three channels")
+
+    transforms = []
+    for crop_points, content_width in zip(points, content_widths, strict=True):
+        destination = np.asarray(
+            [
+                [0.0, 0.0],
+                [float(content_width), 0.0],
+                [float(content_width), float(output_height)],
+                [0.0, float(output_height)],
+            ],
+            dtype=np.float32,
+        )
+        transforms.append(
+            cv2.getPerspectiveTransform(destination, crop_points.astype(np.float32))
+        )
+    transform_tensor = torch.as_tensor(
+        np.stack(transforms),
+        dtype=torch.float32,
+        device=image.device,
+    )
+    ys, xs = torch.meshgrid(
+        torch.arange(output_height, dtype=torch.float32, device=image.device),
+        torch.arange(output_width, dtype=torch.float32, device=image.device),
+        indexing="ij",
+    )
+    homogeneous = torch.stack((xs, ys, torch.ones_like(xs)), dim=-1)
+    mapped = torch.einsum("hwc,nkc->nhwk", homogeneous, transform_tensor)
+    denominator = mapped[..., 2].clamp_min(1e-8)
+    source_x = mapped[..., 0] / denominator
+    source_y = mapped[..., 1] / denominator
+    height, width = int(image.shape[0]), int(image.shape[1])
+    normalized_x = source_x.mul(2.0 / max(width - 1, 1)).sub(1.0)
+    normalized_y = source_y.mul(2.0 / max(height - 1, 1)).sub(1.0)
+    grid = torch.stack((normalized_x, normalized_y), dim=-1)
+    nchw = image.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+    sampled = functional.grid_sample(
+        nchw.expand(len(points), -1, -1, -1),
+        grid,
+        mode="bicubic",
+        padding_mode="border",
+        align_corners=True,
+    )
+    if source.channel_order == "rgb":
+        sampled = sampled.flip(1)
+    return sampled
 
 
 def _rounded_resize_shape(height: int, width: int, ratio: float) -> tuple[int, int]:
@@ -231,8 +575,7 @@ def _prepare_tensor_detection_frame(
     backend: Any,
 ) -> tuple[dict[str, Any], Any, Any]:
     """Mirror RapidOCR's full-frame geometry without leaving torch/device."""
-    import torch
-    import torch.nn.functional as functional
+    torch, functional = _lazy_torch_runtime()
     from rapidocr.ch_ppocr_det import TextDetOutput
 
     image = image_input.tensor
@@ -307,6 +650,10 @@ def _prepare_tensor_detection_frame(
     frame = {
         "original": None,
         "image": None,
+        # Detector boxes are expressed in this pre-detector image geometry.
+        # Retaining the tensor lets recognition extract those boxes without a
+        # CUDA -> CPU -> CUDA round trip.
+        "crop_source": OCRFrameTensor(resized, channel_order=image_input.channel_order),
         "expected_image_shape": tuple(resized.shape),
         "op_record": op_record,
         "prediction": None,
@@ -436,6 +783,33 @@ class OCREngine(Protocol):
     ) -> OCRRecognizedBatch:
         ...
 
+    def split_recognition_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionCrop, ...]:
+        ...
+
+    def recognize_scheduled_crops(
+        self,
+        crops: Sequence[OCRRecognitionCrop],
+        *,
+        bucket_width: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionResult, ...]:
+        ...
+
+    def merge_recognition_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        results: Sequence[OCRRecognitionResult],
+        *,
+        rec_seconds: float,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognizedBatch:
+        ...
+
     def assemble_ocr_batch(
         self,
         recognized: OCRRecognizedBatch,
@@ -446,6 +820,10 @@ class OCREngine(Protocol):
 
     @property
     def classification_enabled(self) -> bool:
+        ...
+
+    @property
+    def recognition_batch_size(self) -> int:
         ...
 
     def classify_crops(
@@ -659,6 +1037,39 @@ class OnDemandOCREngine:
             model_preset=model_preset
         ).recognize_crop_batch(classified)
 
+    def split_recognition_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionCrop, ...]:
+        return self._get_engine(
+            model_preset=model_preset
+        ).split_recognition_batch(classified)
+
+    def recognize_scheduled_crops(
+        self,
+        crops: Sequence[OCRRecognitionCrop],
+        *,
+        bucket_width: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionResult, ...]:
+        return self._get_engine(
+            model_preset=model_preset
+        ).recognize_scheduled_crops(crops, bucket_width=bucket_width)
+
+    def merge_recognition_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        results: Sequence[OCRRecognitionResult],
+        *,
+        rec_seconds: float,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognizedBatch:
+        return self._get_engine(
+            model_preset=model_preset
+        ).merge_recognition_batch(classified, results, rec_seconds=rec_seconds)
+
     def assemble_ocr_batch(
         self,
         recognized: OCRRecognizedBatch,
@@ -682,6 +1093,13 @@ class OnDemandOCREngine:
         if active is not None:
             return bool(getattr(active, "classification_enabled", True))
         return bool(self._base_config.use_cls)
+
+    @property
+    def recognition_batch_size(self) -> int:
+        active = self._active_engine
+        if active is not None:
+            return int(getattr(active, "recognition_batch_size", self._base_config.rec_batch_num))
+        return self._base_config.rec_batch_num
 
     def classify_crops(
         self,
@@ -1084,7 +1502,20 @@ class RapidOCREngine:
                 boxes=boxes,
                 scores=scores,
             )
-            item["crops"] = self._engine.crop_text_regions(image, boxes)
+            defer_tensor_crops = (
+                self.config.rec_preprocess != "opencv"
+                and item.get("crop_source") is not None
+                and not self.classification_enabled
+                and not self._engine.return_word_box
+            )
+            if defer_tensor_crops:
+                item["crops"] = [
+                    OCRDeferredCrop(height=height, width=width)
+                    for box in boxes
+                    for height, width, _points in [_recognition_crop_geometry(box)]
+                ]
+            else:
+                item["crops"] = self._engine.crop_text_regions(image, boxes)
 
         crop_counts = tuple(
             len(item["crops"]) for item in detected.prepared.frames
@@ -1157,6 +1588,131 @@ class RapidOCREngine:
             time.perf_counter() - started,
         )
 
+    def split_recognition_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionCrop, ...]:
+        """Expose stable crop work without tying recognition to a detector envelope."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        crop_batch = classified.crop_batch
+        frames = crop_batch.detected.prepared.frames
+        items: list[OCRRecognitionCrop] = []
+        crop_offset = 0
+        for frame, crop_count in zip(frames, crop_batch.crop_counts, strict=True):
+            boxes = _coerce_sequence(getattr(frame.get("det"), "boxes", None))
+            source = frame.get("crop_source") if not self.classification_enabled else None
+            for local_index in range(crop_count):
+                crop = classified.classified_crops[crop_offset + local_index]
+                height, width = (int(crop.shape[0]), int(crop.shape[1]))
+                ratio = width / float(max(height, 1))
+                content_width = min(
+                    _RAPIDOCR_REC_TENSORRT_MAX_WIDTH,
+                    max(1, int(math.ceil(48 * ratio))),
+                )
+                items.append(
+                    OCRRecognitionCrop(
+                        crop=crop,
+                        source=source,
+                        box=(boxes[local_index] if local_index < len(boxes) else None),
+                        width=content_width,
+                        aspect_ratio=ratio,
+                        source_width=(
+                            int(source.tensor.shape[1])
+                            if source is not None
+                            else None
+                        ),
+                        pixel_width=width,
+                    )
+                )
+            crop_offset += crop_count
+        if crop_offset != len(classified.classified_crops):
+            raise ValueError("OCR crop counts differ from classified crop count")
+        return tuple(items)
+
+    def recognize_scheduled_crops(
+        self,
+        crops: Sequence[OCRRecognitionCrop],
+        *,
+        bucket_width: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionResult, ...]:
+        """Preprocess and recognize one equal-width scheduler submission."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if not crops:
+            return ()
+        if bucket_width < max(crop.width for crop in crops):
+            raise ValueError("OCR recognition bucket is narrower than one of its crops")
+        started = time.perf_counter()
+        tensor = _prepare_scheduled_recognition_tensor(
+            crops,
+            bucket_width,
+            mode=self.config.rec_preprocess,
+        )
+        text_rec = self._engine.text_rec
+        if bool(getattr(tensor, "is_cuda", False)):
+            binding = getattr(self, "_ort_bindings", {}).get("rec")
+            if binding is None:
+                raise RuntimeError("CUDA OCR recognition tensor requires a bound ORT session")
+            outputs = binding.run_torch_input(tensor)
+            if not outputs:
+                raise RuntimeError("OCR recognizer ORT session returned no outputs")
+            predictions = np.asarray(outputs[0])
+        else:
+            predictions = np.asarray(text_rec.session(np.asarray(tensor)))
+        line_results, word_results = text_rec.postprocess_op(
+            predictions,
+            self._engine.return_word_box,
+            wh_ratio_list=[crop.aspect_ratio for crop in crops],
+            max_wh_ratio=bucket_width / 48.0,
+        )
+        if len(line_results) != len(crops):
+            raise ValueError("OCR recognizer returned a different crop count")
+        logger.debug(
+            "OCR scheduled recognition bucket_width=%d crops=%d preprocess=%s elapsed_ms=%.3f",
+            bucket_width,
+            len(crops),
+            self.config.rec_preprocess,
+            (time.perf_counter() - started) * 1000.0,
+        )
+        return tuple(
+            OCRRecognitionResult(
+                text=str(line[0]),
+                score=float(line[1]),
+                word_result=(word_results[index] if index < len(word_results) else None),
+            )
+            for index, line in enumerate(line_results)
+        )
+
+    def merge_recognition_batch(
+        self,
+        classified: OCRClassifiedBatch,
+        results: Sequence[OCRRecognitionResult],
+        *,
+        rec_seconds: float,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognizedBatch:
+        """Recreate RapidOCR's recognition envelope after scheduler scatter."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if len(results) != len(classified.classified_crops):
+            raise ValueError("OCR scheduled result count differs from crop count")
+        if not results:
+            return OCRRecognizedBatch(classified, None, rec_seconds)
+        from rapidocr.ch_ppocr_rec import TextRecOutput
+
+        rec_result = TextRecOutput(
+            imgs=list(classified.classified_crops),
+            txts=tuple(result.text for result in results),
+            scores=[result.score for result in results],
+            word_results=tuple(result.word_result for result in results),
+            elapse=rec_seconds,
+        )
+        return OCRRecognizedBatch(classified, rec_result, rec_seconds)
+
     @property
     def classification_enabled(self) -> bool:
         """Expose the live RapidOCR flag that gates every classifier stage.
@@ -1167,6 +1723,10 @@ class RapidOCREngine:
         """
 
         return bool(self._engine.use_cls)
+
+    @property
+    def recognition_batch_size(self) -> int:
+        return self.config.rec_batch_num
 
     def classify_crops(
         self,
@@ -1241,11 +1801,32 @@ class RapidOCREngine:
             strict=True,
         ):
             stop = crop_offset + crop_count
+            frame_crops = classified.classified_crops[crop_offset:stop]
+            if frame_crops and all(
+                isinstance(crop, OCRDeferredCrop) for crop in frame_crops
+            ):
+                if rec_result is None:
+                    raise RuntimeError("Deferred OCR crops require recognition results")
+                dump = _build_deferred_frame_dump(
+                    str(name),
+                    item,
+                    tuple(rec_result.txts[crop_offset:stop]),
+                    tuple(rec_result.scores[crop_offset:stop]),
+                    text_score=float(self._engine.text_score),
+                )
+                results.append(
+                    OCRRun(
+                        dump=dump,
+                        _write_visualization=lambda _output_path: None,
+                    )
+                )
+                crop_offset = stop
+                continue
             if cls_result is None:
                 frame_cls = TextClsOutput()
             else:
                 frame_cls = TextClsOutput(
-                    img_list=list(classified.classified_crops[crop_offset:stop]),
+                    img_list=list(frame_crops),
                     cls_res=list(cls_result.cls_res[crop_offset:stop]),
                     elapse=classified.cls_seconds,
                 )
@@ -1604,8 +2185,7 @@ def _bound_ocr_input_width(
 
 
 def _resize_nchw_width(value: Any, width: int) -> Any:
-    import cv2
-    import numpy as np
+    cv2 = _lazy_cv2()
 
     array = np.asarray(value)
     batch_size, channels, height, _ = array.shape
@@ -1649,6 +2229,7 @@ def _bind_rapidocr_ort_sessions(
                 session,
                 preset=config.det_model_type,
                 det_batch_num=config.det_batch_num,
+                rec_batch_num=config.rec_batch_num,
             )
             if runtime_config.preferred_provider == "tensorrt"
             else None
@@ -1673,6 +2254,7 @@ def _rapidocr_tensorrt_profile(
     *,
     preset: str = "mobile",
     det_batch_num: int = 8,
+    rec_batch_num: int = 16,
 ) -> TensorRTShapeProfile:
     inputs = list(session.get_inputs())
     if len(inputs) != 1 or not getattr(inputs[0], "name", None):
@@ -1684,9 +2266,24 @@ def _rapidocr_tensorrt_profile(
     det_max_batch = det_batch_num if preset == "mobile" else 1
     shapes = {
         "det": (
-            (1, 3, 32, 32),
-            (det_opt_batch, 3, 736, 736),
-            (det_max_batch, 3, 2048, 2048),
+            (
+                1,
+                3,
+                _RAPIDOCR_DET_TENSORRT_HEIGHT,
+                _RAPIDOCR_DET_TENSORRT_WIDTH,
+            ),
+            (
+                det_opt_batch,
+                3,
+                _RAPIDOCR_DET_TENSORRT_HEIGHT,
+                _RAPIDOCR_DET_TENSORRT_WIDTH,
+            ),
+            (
+                det_max_batch,
+                3,
+                _RAPIDOCR_DET_TENSORRT_HEIGHT,
+                _RAPIDOCR_DET_TENSORRT_WIDTH,
+            ),
         ),
         "cls": (
             (1, 3, 80, 160),
@@ -1695,8 +2292,17 @@ def _rapidocr_tensorrt_profile(
         ),
         "rec": (
             (1, 3, 48, 32),
-            (8, 3, 48, 320),
-            (16, 3, 48, _RAPIDOCR_REC_TENSORRT_MAX_WIDTH),
+            (
+                (
+                    8
+                    if preset == "server" or rec_batch_num <= 16
+                    else min(rec_batch_num, 32)
+                ),
+                3,
+                48,
+                320 if preset == "server" else 128,
+            ),
+            (rec_batch_num, 3, 48, _RAPIDOCR_REC_TENSORRT_MAX_WIDTH),
         ),
     }
     try:
@@ -1707,6 +2313,48 @@ def _rapidocr_tensorrt_profile(
         min_shapes={input_name: minimum},
         opt_shapes={input_name: optimum},
         max_shapes={input_name: maximum},
+    )
+
+
+def _build_deferred_frame_dump(
+    image_name: str,
+    item: dict[str, Any],
+    texts: Sequence[Any],
+    scores: Sequence[Any],
+    *,
+    text_score: float,
+) -> OCRDump:
+    """Build the mobile dump without materializing tensor-resident crop pixels."""
+
+    from rapidocr.utils.process_img import map_boxes_to_original
+
+    original = item["original"]
+    detector = item["det"]
+    boxes = np.asarray(detector.boxes, dtype=np.float32).copy()
+    mapped_boxes = map_boxes_to_original(
+        boxes,
+        item["op_record"],
+        int(original.shape[0]),
+        int(original.shape[1]),
+    )
+    lines: list[OCRLine] = []
+    for index, text_value in enumerate(texts):
+        text = str(text_value)
+        score = float(scores[index]) if index < len(scores) else 0.0
+        if not text.strip() or score < text_score:
+            continue
+        lines.append(
+            OCRLine(
+                text=text,
+                score=score,
+                box=_normalize_box(mapped_boxes[index]),
+            )
+        )
+    return OCRDump(
+        image=image_name,
+        line_count=len(lines),
+        combined_text="\n".join(line.text for line in lines),
+        lines=lines,
     )
 
 
@@ -1735,6 +2383,8 @@ def _build_dump(image_name: str, result: Any) -> OCRDump:
 def _normalize_box(box: Any) -> list[list[float]]:
     normalized: list[list[float]] = []
     for point in box:
+        if hasattr(point, "tolist"):
+            point = point.tolist()
         if isinstance(point, (list, tuple)) and len(point) >= 2:
             normalized.append([float(point[0]), float(point[1])])
     return normalized
@@ -1751,7 +2401,7 @@ def _coerce_sequence(value: Any) -> list[Any]:
 
 
 def _ensure_three_channel(image: Any) -> Any:
-    import cv2
+    cv2 = _lazy_cv2()
 
     if len(image.shape) == 2:
         return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)

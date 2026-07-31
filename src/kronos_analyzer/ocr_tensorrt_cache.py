@@ -15,6 +15,7 @@ from .ocr_engine import (
     _ort_runtime_config_from_ocr,
     _resolve_rapidocr_model_path,
     _rapidocr_tensorrt_profile,
+    resolve_ocr_backend_config,
 )
 from .ort_runtime import (
     OrtRuntimeConfig,
@@ -140,7 +141,8 @@ def _resolve_build_request(
     preset: OCRModelPreset,
     component: OCRComponent,
 ) -> OCRTensorRTBuildRequest:
-    model_path = _resolve_rapidocr_model_path(config, preset, component)
+    resolved_config = resolve_ocr_backend_config(config, model_preset=preset)
+    model_path = _resolve_rapidocr_model_path(resolved_config, preset, component)
 
     import onnxruntime as ort
 
@@ -153,7 +155,8 @@ def _resolve_build_request(
             component,
             session,
             preset=preset,
-            det_batch_num=config.det_batch_num,
+            det_batch_num=resolved_config.det_batch_num,
+            rec_batch_num=resolved_config.rec_batch_num,
         )
     finally:
         del session

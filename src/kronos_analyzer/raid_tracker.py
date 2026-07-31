@@ -11,6 +11,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .ocr_engine import OCREngine
+from .pipeline_profiler import PipelineProfiler
 from .battle_cost_recognition import BattleCostModelLayer, CostBadgeROIConfig, CostDecision, resolve_cost_badge_roi
 from .cost_badge_localization import (
     CostBadgeLocalization,
@@ -29,7 +30,6 @@ from .raid import (
     extract_timer_value,
     find_boss_hp_line,
     find_timer_line,
-    parse_cost_value,
     parse_hp_pair,
 )
 from .raid_skills import RaidSkillAnalyzer
@@ -41,17 +41,8 @@ logger = logging.getLogger(__name__)
 _INFERENCE_NOT_SUPPLIED = object()
 
 _EMA_ALPHA = 0.2
-_MIN_SAMPLES_FOR_REOCR = 3
 _TEAM_RESET_THRESHOLD_MS = 3_000
-_CROP_PADDING = 15
-_COST_SEARCH_PADDING = 0
-_COST_RECOGNITION_PADDING = 12
 _COST_MAX_HORIZONTAL_SKEW_DEGREES = 10.0
-_COST_LOCAL_LEFT_WIDTHS = 0.5
-_COST_LOCAL_RIGHT_WIDTHS = 0.5
-_COST_LOCAL_BOTTOM_HEIGHTS = 2.5
-_MIN_COST_FALLBACK_CONFIDENCE = 0.7
-_COST_VALUE_CENTER_HORIZONTAL_MARGIN_WIDTHS = 0.35
 _COST_COLOR_MIN_SUPPORT_RATIO = 0.05
 _COST_COLOR_DOMINANCE_RATIO = 3.0
 _COST_COLOR_MIN_SATURATION = 50
@@ -119,8 +110,6 @@ class CostColorEvidence:
 class RaidTracker:
     hp_tracker: RaidFieldTracker = field(default_factory=RaidFieldTracker)
     timer_tracker: RaidFieldTracker = field(default_factory=RaidFieldTracker)
-    negative_cost_tracker: RaidFieldTracker = field(default_factory=RaidFieldTracker)
-    nonnegative_cost_tracker: RaidFieldTracker = field(default_factory=RaidFieldTracker)
     cost_label_tracker: RaidFieldTracker = field(default_factory=RaidFieldTracker)
     auto_tracker: RaidFieldTracker = field(default_factory=RaidFieldTracker)
     skill_analyzer: RaidSkillAnalyzer | None = None
@@ -150,6 +139,33 @@ class RaidTracker:
     prev_cost: int | None = None
     prev_classifier_cost: int | None = None
     brightness_is_dark: bool = False
+    # Sub-step attribution is opt-in.  When ``profiler`` is None the helpers
+    # below cost one attribute load and a branch, so the production extract
+    # path keeps its untraced shape; the offline analyzer supplies a profiler
+    # only under ``--pipeline-profile``.  ``profile_category`` separates the
+    # prepare and reduce tracker lanes in the summary, which would otherwise
+    # collapse into one bucket because both run the same function.
+    profiler: PipelineProfiler | None = None
+    profile_category: str = "raid_extract"
+
+    def _profile_now(self) -> int:
+        return time.perf_counter_ns() if self.profiler is not None else 0
+
+    def _mark(self, name: str, start_ns: int) -> int:
+        """Close a sub-step span and return the stamp the next one starts at.
+
+        Explicit stamps rather than nested ``with`` blocks keep the extract
+        body flat: the sub-steps are strictly sequential, and re-indenting
+        them into context managers would bury the field-resolution order that
+        the surrounding comments depend on.
+        """
+
+        profiler = self.profiler
+        if profiler is None:
+            return 0
+        now = time.perf_counter_ns()
+        profiler.complete(self.profile_category, name, start_ns, now)
+        return now
 
     def extract(
         self,
@@ -161,6 +177,7 @@ class RaidTracker:
         video_time_ms: int | None = None,
         cost_decision: CostDecision | None | object = _INFERENCE_NOT_SUPPLIED,
         skill_detections: tuple[RaidSkillFrameDetection, ...] | object = _INFERENCE_NOT_SUPPLIED,
+        frame_brightness: float | None = None,
     ) -> RaidResult:
         if self.cost_source == "classifier":
             return self._extract_classifier_cost(
@@ -171,6 +188,7 @@ class RaidTracker:
                 video_time_ms=video_time_ms,
                 cost_decision=cost_decision,
                 skill_detections=skill_detections,
+                frame_brightness=frame_brightness,
             )
         if self.cost_source == "ocr":
             return self._extract_ocr_cost(
@@ -179,6 +197,7 @@ class RaidTracker:
                 engine,
                 frame_index=frame_index,
                 video_time_ms=video_time_ms,
+                frame_brightness=frame_brightness,
             )
         raise ValueError(f"Unsupported cost source: {self.cost_source!r}")
 
@@ -222,6 +241,7 @@ class RaidTracker:
         *,
         frame_index: int | None = None,
         video_time_ms: int | None = None,
+        frame_brightness: float | None = None,
     ) -> RaidResult:
         primary = extract_raid_fields(dump)
 
@@ -262,17 +282,15 @@ class RaidTracker:
         )
         if cost_bbox_skewed:
             cost_problem = "cost_bbox_skewed"
-        verify_cost_sign = (
+        elif (
             cost_problem is None
             and cost_color_evidence.state == "unknown"
             and self.prev_cost is not None
             and self.prev_cost < 0
             and primary.cost is not None
             and primary.cost >= 0
-        )
-        cost_fallback_state, cost_fallback_tracker = self._select_cost_tracker(
-            cost_color_evidence.state
-        )
+        ):
+            cost_problem = "cost_sign_transition_unverified"
         self.last_field_diagnostics = {
             "boss_hp": _field_evidence(
                 [primary.boss_remaining_hp, primary.boss_total_hp], hp_problem, hp_line
@@ -283,7 +301,7 @@ class RaidTracker:
         cost_diagnostic = self.last_field_diagnostics["cost"]
         cost_diagnostic["primary"]["raw_value"] = raw_primary_cost
         cost_diagnostic["color_evidence"] = asdict(cost_color_evidence)
-        cost_diagnostic["fallback_bbox_state"] = cost_fallback_state
+        cost_diagnostic["fallback_bbox_state"] = None
         cost_diagnostic["bbox_skew_degrees"] = cost_bbox_skew_degrees
         cost_diagnostic["fallback_method"] = None
         cost_diagnostic["local_detection_candidates"] = []
@@ -308,148 +326,6 @@ class RaidTracker:
             "timer": "primary" if timer_problem is None else "missing",
             "cost": "primary" if cost_problem is None else "missing",
         }
-
-        # Attempt re-OCR for HP and the timer. Both problems were established
-        # from `primary` above and each fallback reads only its own tracked box,
-        # so the two crops are independent and share one recognition call. The
-        # results are still applied in the original order because the timer
-        # candidate is built from the HP fallback's outcome.
-        hp_reocr_attempted = (
-            hp_problem is not None
-            and self.hp_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
-        )
-        timer_reocr_attempted = (
-            timer_problem is not None
-            and self.timer_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
-        )
-        hp_crop = timer_crop = None
-        if hp_reocr_attempted:
-            logger.debug("HP anomaly detected: %s; attempting re-OCR", hp_problem)
-            hp_crop = self._prepare_field_reocr(
-                "boss_hp", image_array, self.hp_tracker
-            )
-        if timer_reocr_attempted:
-            logger.debug("Timer anomaly detected: %s; attempting re-OCR", timer_problem)
-            timer_crop = self._prepare_field_reocr(
-                "timer", image_array, self.timer_tracker
-            )
-        hp_lines, timer_lines = self._recognize_field_reocr_crops(
-            engine, hp_crop, timer_crop
-        )
-
-        if hp_reocr_attempted:
-            reocr_hp = (
-                self._finish_hp_reocr(hp_lines) if hp_lines is not None else None
-            )
-            if reocr_hp is not None:
-                remaining, total = reocr_hp
-                candidate = RaidResult(
-                    boss_remaining_hp=remaining,
-                    boss_total_hp=total,
-                    timer=primary.timer,
-                    cost=primary.cost,
-                )
-                candidate_problem = self._detect_hp_problem(candidate)
-                self._finish_fallback(
-                    "boss_hp", [remaining, total], candidate_problem
-                )
-                if candidate_problem is None:
-                    result = candidate
-                    hp_problem = None
-                    selected_sources["boss_hp"] = "fallback"
-            else:
-                self._finish_unparsed_fallback("boss_hp", "remaining_hp_parse_failure")
-
-        if timer_reocr_attempted:
-            reocr_timer = (
-                self._finish_timer_reocr(timer_lines)
-                if timer_lines is not None
-                else None
-            )
-            if reocr_timer is not None:
-                candidate = RaidResult(
-                    boss_remaining_hp=result.boss_remaining_hp,
-                    boss_total_hp=result.boss_total_hp,
-                    timer=reocr_timer,
-                    cost=result.cost,
-                )
-                candidate_problem = self._detect_timer_problem(candidate)
-                self._finish_fallback("timer", reocr_timer, candidate_problem)
-                if candidate_problem is None:
-                    result = candidate
-                    timer_problem = None
-                    selected_sources["timer"] = "fallback"
-            else:
-                self._finish_unparsed_fallback("timer", "timer_parse_failure")
-
-        raw_reocr_cost: int | None = None
-        cost_fallback_attempted = False
-        if cost_bbox_skewed and cost_line is not None and cost_line.box:
-            logger.info(
-                "Cost bbox skewed %.1f degrees; attempting axis-aligned re-OCR",
-                cost_bbox_skew_degrees,
-            )
-            cost_fallback_attempted = True
-            raw_reocr_cost = self._reocr_cost_from_box(
-                image_array,
-                engine,
-                box=_box_from_ocr_box(cost_line.box),
-                method="axis_aligned_current_bbox",
-            )
-        elif (
-            (cost_problem is not None or verify_cost_sign)
-            and cost_color_anchor is not None
-        ):
-            if verify_cost_sign:
-                logger.info(
-                    "Cost sign transition detected: %s -> %s; attempting re-OCR",
-                    self.prev_cost,
-                    primary.cost,
-                )
-            else:
-                logger.info("Cost anomaly detected: %s; attempting re-OCR", cost_problem)
-            cost_fallback_attempted = True
-            raw_reocr_cost = self._reocr_cost_from_local_detection(
-                image_array,
-                engine,
-                label_box=cost_color_anchor,
-            )
-        elif (
-            (cost_problem is not None or verify_cost_sign)
-            and cost_fallback_tracker is not None
-            and cost_fallback_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
-        ):
-            cost_fallback_attempted = True
-            raw_reocr_cost = self._reocr_cost(
-                image_array,
-                engine,
-                tracker=cost_fallback_tracker,
-                tracker_state=cost_fallback_state,
-            )
-        if cost_fallback_attempted:
-            if raw_reocr_cost is not None:
-                reocr_cost = normalize_cost_sign(
-                    raw_reocr_cost, cost_color_evidence.state
-                )
-                candidate = RaidResult(
-                    boss_remaining_hp=result.boss_remaining_hp,
-                    boss_total_hp=result.boss_total_hp,
-                    timer=result.timer,
-                    cost=reocr_cost,
-                )
-                candidate_problem = self._detect_cost_problem(candidate)
-                self._finish_fallback("cost", reocr_cost, candidate_problem)
-                self.last_field_diagnostics["cost"]["fallback"][
-                    "raw_value"
-                ] = raw_reocr_cost
-                if candidate_problem is None and (
-                    cost_problem is not None or reocr_cost < 0
-                ):
-                    result = candidate
-                    cost_problem = None
-                    selected_sources["cost"] = "fallback"
-            else:
-                self._finish_unparsed_fallback("cost", "cost_parse_failure")
 
         # A classifier candidate is independent evidence. It can recover a
         # failed OCR read immediately, corroborate OCR, or repair a stable OCR
@@ -547,35 +423,24 @@ class RaidTracker:
         if auto_line is not None and auto_line.box:
             self.auto_tracker.update_box(_box_from_ocr_box(auto_line.box))
 
-        if (
-            selected_sources["cost"] == "primary"
-            and cost_line is not None
-            and cost_line.box
-            and cost_color_evidence.state != "unknown"
-        ):
-            left, top, right, bottom = bounds_from_box(cost_line.box)
-            tracker = (
-                self.negative_cost_tracker
-                if cost_color_evidence.state == "negative"
-                else self.nonnegative_cost_tracker
-            )
-            tracker.update_box(AxisAlignedBox(left=left, top=top, right=right, bottom=bottom))
-
         # Update previous values for next-frame comparison
-        if selected_sources["boss_hp"] in {"primary", "fallback"} and result.boss_remaining_hp is not None:
+        if selected_sources["boss_hp"] == "primary" and result.boss_remaining_hp is not None:
             self.prev_remaining_hp = result.boss_remaining_hp
-        if selected_sources["boss_hp"] in {"primary", "fallback"} and result.boss_total_hp is not None:
+        if selected_sources["boss_hp"] == "primary" and result.boss_total_hp is not None:
             self.prev_total_hp = result.boss_total_hp
         timer_ms = parse_raid_timer_ms(result.timer)
-        if selected_sources["timer"] in {"primary", "fallback"} and timer_ms is not None:
+        if selected_sources["timer"] == "primary" and timer_ms is not None:
             self.prev_timer_ms = timer_ms
             self.prev_timer_text = result.timer
-        if selected_sources["cost"] in {"primary", "fallback", "classifier"} and result.cost is not None:
+        if selected_sources["cost"] in {"primary", "classifier"} and result.cost is not None:
             self.prev_cost = result.cost
         if classifier_decision is not None and classifier_decision.accepted:
             self.prev_classifier_cost = classifier_decision.final_value
 
-        brightness_sample = self._update_brightness_state(image_array)
+        brightness_sample = self._update_brightness_state(
+            image_array,
+            brightness=frame_brightness,
+        )
         skills = []
         self.last_frame_detections = ()
         if self.skill_analyzer is not None:
@@ -635,8 +500,10 @@ class RaidTracker:
         video_time_ms: int | None,
         cost_decision: CostDecision | None | object,
         skill_detections: tuple[RaidSkillFrameDetection, ...] | object,
+        frame_brightness: float | None,
     ) -> RaidResult:
         """Extract raid fields while making the badge classifier the sole cost source."""
+        step_ns = self._profile_now()
         hp_line = find_boss_hp_line(dump.lines)
         timer_line = find_timer_line(dump.lines)
         remaining_hp, total_hp = parse_hp_pair(hp_line.text if hp_line else "")
@@ -651,6 +518,7 @@ class RaidTracker:
             self.reset_scene_epoch()
         hp_problem = self._detect_hp_problem(primary)
         timer_problem = self._detect_timer_problem(primary)
+        step_ns = self._mark("fields.parse", step_ns)
         cost_label_candidates = find_cost_label_lines(dump.lines)
         cost_label_line = _select_classifier_cost_label(
             cost_label_candidates,
@@ -661,6 +529,7 @@ class RaidTracker:
                 self.cost_badge_anchor_tracker.config.max_center_distance_badge_widths
             ),
         )
+        step_ns = self._mark("cost.select_label", step_ns)
         current_label_box = (
             _box_from_ocr_box(cost_label_line.box)
             if cost_label_line is not None and cost_label_line.box
@@ -694,6 +563,7 @@ class RaidTracker:
         cost_diagnostic["localizer"] = None
         cost_diagnostic["anchor"] = None
         cost_diagnostic["selected_source"] = "missing"
+        step_ns = self._mark("diag.field_evidence", step_ns)
         result = primary
         selected_sources = {
             "boss_hp": "primary" if hp_problem is None else "missing",
@@ -733,6 +603,7 @@ class RaidTracker:
                 "usable": usable_current_roi is not None,
                 "frame_size": [image_array.shape[1], image_array.shape[0]],
             }
+            step_ns = self._mark("cost.anchor_update", step_ns)
         else:
             anchor = self.cost_badge_anchor_tracker.anchor
             cost_diagnostic["anchor"] = {
@@ -767,6 +638,9 @@ class RaidTracker:
                     cost_diagnostic["anchor"]["source"] = "sift"
                 else:
                     cost_issue = localization.issue or "cost_label_missing"
+            # Covers the whole OCR-miss branch, so a frame that skips the SIFT
+            # call because no classifier is configured is still attributed.
+            step_ns = self._mark("cost.localize_sift", step_ns)
 
         if cost_issue is not None:
             cost_diagnostic["classifier"] = {"accepted": False, "issue": cost_issue}
@@ -781,9 +655,11 @@ class RaidTracker:
             cost_color_evidence = detect_cost_color(
                 image_array, classifier_label_box, anchor_source=classifier_anchor_source
             )
+            step_ns = self._mark("cost.color_evidence", step_ns)
             roi = resolve_cost_badge_roi(
                 image_array, classifier_label_box, self.cost_classifier_roi
             )
+            step_ns = self._mark("cost.roi_resolve", step_ns)
             if roi is None:
                 cost_issue = "roi_invalid_or_out_of_bounds"
                 cost_diagnostic["classifier"] = {"accepted": False, "issue": cost_issue}
@@ -828,64 +704,7 @@ class RaidTracker:
                         "region_xyxy": [left, top, right, bottom],
                     }
         cost_diagnostic["color_evidence"] = asdict(cost_color_evidence)
-
-        # Both problems come from `primary`, and neither fallback touches the
-        # other's tracked box, so one recognition call covers both crops. The
-        # application order below is unchanged: the timer candidate still reads
-        # the HP fallback's committed `result`.
-        hp_reocr_attempted = (
-            hp_problem is not None
-            and self.hp_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
-        )
-        timer_reocr_attempted = (
-            timer_problem is not None
-            and self.timer_tracker.sample_count >= _MIN_SAMPLES_FOR_REOCR
-        )
-        hp_crop = timer_crop = None
-        if hp_reocr_attempted:
-            hp_crop = self._prepare_field_reocr(
-                "boss_hp", image_array, self.hp_tracker
-            )
-        if timer_reocr_attempted:
-            timer_crop = self._prepare_field_reocr(
-                "timer", image_array, self.timer_tracker
-            )
-        hp_lines, timer_lines = self._recognize_field_reocr_crops(
-            engine, hp_crop, timer_crop
-        )
-
-        if hp_reocr_attempted:
-            reocr_hp = (
-                self._finish_hp_reocr(hp_lines) if hp_lines is not None else None
-            )
-            if reocr_hp is not None:
-                remaining, total = reocr_hp
-                candidate = RaidResult(remaining, total, result.timer, result.cost)
-                candidate_problem = self._detect_hp_problem(candidate)
-                self._finish_fallback("boss_hp", [remaining, total], candidate_problem)
-                if candidate_problem is None:
-                    result = candidate
-                    hp_problem = None
-                    selected_sources["boss_hp"] = "fallback"
-            else:
-                self._finish_unparsed_fallback("boss_hp", "remaining_hp_parse_failure")
-
-        if timer_reocr_attempted:
-            reocr_timer = (
-                self._finish_timer_reocr(timer_lines)
-                if timer_lines is not None
-                else None
-            )
-            if reocr_timer is not None:
-                candidate = RaidResult(result.boss_remaining_hp, result.boss_total_hp, reocr_timer, result.cost)
-                candidate_problem = self._detect_timer_problem(candidate)
-                self._finish_fallback("timer", reocr_timer, candidate_problem)
-                if candidate_problem is None:
-                    result = candidate
-                    timer_problem = None
-                    selected_sources["timer"] = "fallback"
-            else:
-                self._finish_unparsed_fallback("timer", "timer_parse_failure")
+        step_ns = self._mark("cost.decision", step_ns)
 
         if hp_problem is not None:
             result = RaidResult(
@@ -909,6 +728,7 @@ class RaidTracker:
             diagnostic["selected_source"] = selected_sources[name]
             diagnostic["final_value"] = final_values[name]
             diagnostic["final_issue"] = problem
+        step_ns = self._mark("fields.finalize", step_ns)
 
         if selected_sources["boss_hp"] == "primary" and hp_line is not None and hp_line.box:
             self.hp_tracker.update_box(_box_from_ocr_box(hp_line.box))
@@ -921,17 +741,22 @@ class RaidTracker:
         if auto_line is not None and auto_line.box:
             self.auto_tracker.update_box(_box_from_ocr_box(auto_line.box))
 
-        if selected_sources["boss_hp"] in {"primary", "fallback"} and result.boss_remaining_hp is not None:
+        if selected_sources["boss_hp"] == "primary" and result.boss_remaining_hp is not None:
             self.prev_remaining_hp = result.boss_remaining_hp
-        if selected_sources["boss_hp"] in {"primary", "fallback"} and result.boss_total_hp is not None:
+        if selected_sources["boss_hp"] == "primary" and result.boss_total_hp is not None:
             self.prev_total_hp = result.boss_total_hp
         timer_ms = parse_raid_timer_ms(result.timer)
-        if selected_sources["timer"] in {"primary", "fallback"} and timer_ms is not None:
+        if selected_sources["timer"] == "primary" and timer_ms is not None:
             self.prev_timer_ms, self.prev_timer_text = timer_ms, result.timer
         if selected_sources["cost"] == "classifier" and result.cost is not None:
             self.prev_cost = result.cost
+        step_ns = self._mark("boxes.update", step_ns)
 
-        brightness_sample = self._update_brightness_state(image_array)
+        brightness_sample = self._update_brightness_state(
+            image_array,
+            brightness=frame_brightness,
+        )
+        step_ns = self._mark("brightness", step_ns)
         skills: list[Any] = []
         self.last_frame_detections = ()
         if self.skill_analyzer is not None:
@@ -942,6 +767,7 @@ class RaidTracker:
                 auto_box=self.auto_tracker.avg_box, timer_box=self.timer_tracker.avg_box,
                 midpoint_ratio=self.skill_analyzer.config.roi_vertical_midpoint_ratio,
             )
+            step_ns = self._mark("skill.roi", step_ns)
             frame_detections = ()
             if skill_detections is not _INFERENCE_NOT_SUPPLIED:
                 frame_detections = skill_detections
@@ -951,6 +777,7 @@ class RaidTracker:
                 )
             self.last_frame_detections = tuple(frame_detections)
             skills = [item.result for item in frame_detections]
+            self._mark("skill.apply", step_ns)
         return RaidResult(
             result.boss_remaining_hp, result.boss_total_hp, result.timer, result.cost,
             frame_brightness=brightness_sample.value, brightness_state=brightness_sample.state,
@@ -1011,8 +838,14 @@ class RaidTracker:
             return "cost_parse_failure"
         return None
 
-    def _update_brightness_state(self, image_array: Any) -> RaidBrightnessSample:
-        brightness = _mean_frame_brightness(image_array)
+    def _update_brightness_state(
+        self,
+        image_array: Any,
+        *,
+        brightness: float | None = None,
+    ) -> RaidBrightnessSample:
+        if brightness is None:
+            brightness = _mean_frame_brightness(image_array)
         config = self.skill_analyzer.config if self.skill_analyzer is not None else None
         dark_threshold = (
             getattr(config, "brightness_dark_threshold", BRIGHTNESS_DARK_THRESHOLD)
@@ -1043,291 +876,6 @@ class RaidTracker:
             darkened_triggered=darkened_triggered,
             recovery_triggered=recovery_triggered,
         )
-
-    def _prepare_field_reocr(
-        self, name: str, image_array: Any, tracker: RaidFieldTracker
-    ) -> Any | None:
-        """Open the fallback diagnostic and return the crop awaiting recognition.
-
-        Returns ``None`` both when the tracked box is missing (nothing is
-        recorded, so ``_finish_unparsed_fallback`` stays a no-op) and when the
-        crop cannot be cut (``attempted`` is already recorded), matching the
-        two distinct early exits of the original per-field re-OCR helpers.
-        """
-
-        box = tracker.avg_box
-        if box is None:
-            return None
-        self._start_fallback(name, image_array, box)
-        return _crop_from_box(image_array, box)
-
-    def _recognize_field_reocr_crops(
-        self,
-        engine: OCREngine,
-        hp_crop: Any | None,
-        timer_crop: Any | None,
-    ) -> tuple[Any | None, Any | None]:
-        """Recognize the independent HP and timer crops in one engine call.
-
-        The two fallbacks read different tracked boxes and neither mutates the
-        other's, so their recognition can share a single call. Under the offline
-        analyzer that call is one owner-thread acquisition instead of two.
-        ``None`` means "no crop was submitted" and is distinct from an empty
-        line list.
-        """
-
-        if hp_crop is not None and timer_crop is not None:
-            lines = engine.recognize_crops([hp_crop, timer_crop])
-            if len(lines) == 2:
-                return lines[0:1], lines[1:2]
-            # An engine that does not answer one line per crop gives no safe way
-            # to split the batch, and attributing one field's text to the other
-            # would corrupt evidence. Fall back to the original per-crop calls.
-            return (
-                engine.recognize_crops([hp_crop]),
-                engine.recognize_crops([timer_crop]),
-            )
-        return (
-            engine.recognize_crops([hp_crop]) if hp_crop is not None else None,
-            engine.recognize_crops([timer_crop]) if timer_crop is not None else None,
-        )
-
-    def _finish_hp_reocr(self, lines: Any) -> tuple[int | None, int | None] | None:
-        self._record_fallback_lines("boss_hp", lines)
-        if not lines:
-            return None
-        text = lines[0].text
-        remaining, total = parse_hp_pair(text)
-        if remaining is None:
-            return None
-        return remaining, total
-
-    def _finish_timer_reocr(self, lines: Any) -> str | None:
-        self._record_fallback_lines("timer", lines)
-        if not lines:
-            return None
-        timer = extract_timer_value(lines[0].text)
-        return timer if timer else None
-
-    def _reocr_cost(
-        self,
-        image_array: Any,
-        engine: OCREngine,
-        *,
-        tracker: RaidFieldTracker,
-        tracker_state: str | None,
-    ) -> int | None:
-        box = tracker.avg_box
-        if box is None:
-            return None
-        self.last_field_diagnostics["cost"]["fallback_bbox_state"] = tracker_state
-        return self._reocr_cost_from_box(
-            image_array,
-            engine,
-            box=box,
-            method="averaged_bbox",
-        )
-
-    def _reocr_cost_from_local_detection(
-        self,
-        image_array: Any,
-        engine: OCREngine,
-        *,
-        label_box: AxisAlignedBox,
-    ) -> int | None:
-        search_box = _cost_local_detection_box(image_array, label_box)
-        self._start_fallback(
-            "cost", image_array, search_box, padding=_COST_SEARCH_PADDING
-        )
-        diagnostic = self.last_field_diagnostics["cost"]
-        diagnostic["fallback_method"] = "local_detection"
-        search_crop = _crop_from_box(
-            image_array, search_box, padding=_COST_SEARCH_PADDING
-        )
-        if search_crop is None:
-            return None
-        detected_boxes = engine.detect_text(search_crop)
-        candidate_payloads: list[dict[str, Any]] = []
-        recognition_items: list[tuple[dict[str, Any], Any]] = []
-        for local_box in detected_boxes:
-            global_box = _translated_ocr_box(
-                local_box,
-                x_offset=search_box.left,
-                y_offset=search_box.top,
-            )
-            axis_box = _box_from_ocr_box(global_box)
-            accepted = _is_cost_local_candidate(axis_box, label_box)
-            candidate_payloads.append(
-                {
-                    "box": global_box,
-                    "region_xyxy": list(
-                        _padded_box_xyxy(
-                            image_array,
-                            axis_box,
-                            padding=_COST_RECOGNITION_PADDING,
-                        )
-                    ),
-                    "accepted_spatially": accepted,
-                    "text": None,
-                    "confidence": None,
-                    "parsed_value": None,
-                    "issue": (
-                        "recognition_missing"
-                        if accepted
-                        else "outside_cost_value_slot"
-                    ),
-                }
-            )
-            if accepted:
-                crop = _crop_from_box(
-                    image_array,
-                    axis_box,
-                    padding=_COST_RECOGNITION_PADDING,
-                )
-                if crop is not None:
-                    recognition_items.append((candidate_payloads[-1], crop))
-        diagnostic["local_detection_candidates"] = candidate_payloads
-        if not recognition_items:
-            self._record_fallback_lines("cost", [])
-            return None
-        crops = [crop for _, crop in recognition_items]
-        lines = engine.recognize_crops(crops, profile="default")
-        evidence_lines: list[Any] = []
-        parsed_candidates: list[tuple[float, int, dict[str, Any]]] = []
-        for (payload, _), line in zip(recognition_items, lines):
-            parsed = parse_cost_value(line.text)
-            payload["text"] = line.text
-            payload["confidence"] = line.score
-            payload["parsed_value"] = parsed
-            score = float(line.score) if line.score is not None else None
-            confident = (
-                score is not None and score >= _MIN_COST_FALLBACK_CONFIDENCE
-            )
-            payload["issue"] = (
-                "cost_parse_failure"
-                if parsed is None
-                else "cost_low_confidence" if not confident else None
-            )
-            evidence_lines.append(
-                type(line)(
-                    text=line.text,
-                    score=line.score,
-                    box=payload["box"],
-                )
-            )
-            if parsed is not None and confident:
-                parsed_candidates.append(
-                    (
-                        score,
-                        parsed,
-                        payload,
-                    )
-                )
-        self._record_fallback_lines("cost", evidence_lines)
-        if not parsed_candidates:
-            return None
-        selected_score, selected_value, selected_payload = max(
-            parsed_candidates, key=lambda item: item[0]
-        )
-        selected_payload["selected"] = True
-        diagnostic["fallback"]["confidence"] = (
-            selected_score if selected_score >= 0.0 else None
-        )
-        return selected_value
-
-    def _reocr_cost_from_box(
-        self,
-        image_array: Any,
-        engine: OCREngine,
-        *,
-        box: AxisAlignedBox,
-        method: str,
-    ) -> int | None:
-        self._start_fallback(
-            "cost", image_array, box, padding=_COST_RECOGNITION_PADDING
-        )
-        self.last_field_diagnostics["cost"]["fallback_method"] = method
-        crop = _crop_from_box(
-            image_array,
-            box,
-            padding=_COST_RECOGNITION_PADDING,
-        )
-        if crop is None:
-            return None
-        lines = engine.recognize_crops([crop], profile="default")
-        self._record_fallback_lines("cost", lines)
-        for line in lines:
-            if (
-                line.score is None
-                or float(line.score) < _MIN_COST_FALLBACK_CONFIDENCE
-            ):
-                continue
-            cost = parse_cost_value(line.text)
-            if cost is not None:
-                return cost
-        return None
-
-    def _select_cost_tracker(
-        self, color_state: CostColorState
-    ) -> tuple[str | None, RaidFieldTracker | None]:
-        if color_state == "negative":
-            return "negative", self.negative_cost_tracker
-        if color_state == "nonnegative":
-            return "nonnegative", self.nonnegative_cost_tracker
-        if self.prev_cost is not None:
-            if self.prev_cost < 0:
-                return "negative", self.negative_cost_tracker
-            return "nonnegative", self.nonnegative_cost_tracker
-        candidates = (
-            ("negative", self.negative_cost_tracker),
-            ("nonnegative", self.nonnegative_cost_tracker),
-        )
-        state, tracker = max(candidates, key=lambda item: item[1].sample_count)
-        return (state, tracker) if tracker.sample_count else (None, None)
-
-    def _start_fallback(
-        self,
-        name: str,
-        image_array: Any,
-        box: AxisAlignedBox,
-        *,
-        padding: int = _CROP_PADDING,
-    ) -> None:
-        diagnostic = self.last_field_diagnostics.setdefault(name, {})
-        diagnostic["attempted"] = True
-        diagnostic["region_xyxy"] = list(
-            _padded_box_xyxy(image_array, box, padding=padding)
-        )
-        diagnostic["fallback"] = {
-            "value": None,
-            "confidence": None,
-            "issue": None,
-            "lines": [],
-            "region_xyxy": diagnostic["region_xyxy"],
-        }
-
-    def _record_fallback_lines(self, name: str, lines: Any) -> None:
-        diagnostic = self.last_field_diagnostics.setdefault(name, {})
-        payloads = [asdict(line) for line in lines]
-        diagnostic["lines"] = payloads
-        fallback = diagnostic.setdefault("fallback", {})
-        fallback["lines"] = payloads
-        scores = [line.score for line in lines if line.score is not None]
-        fallback["confidence"] = max(scores) if scores else None
-
-    def _finish_fallback(self, name: str, value: Any, issue: str | None) -> None:
-        diagnostic = self.last_field_diagnostics[name]
-        fallback = diagnostic.setdefault("fallback", {})
-        fallback["value"] = value
-        fallback["issue"] = issue
-        diagnostic["accepted"] = issue is None
-
-    def _finish_unparsed_fallback(self, name: str, issue: str) -> None:
-        diagnostic = self.last_field_diagnostics[name]
-        if not diagnostic.get("attempted"):
-            return
-        self._finish_fallback(name, None, issue)
-
 
 def detect_cost_color(
     image_array: Any,
@@ -1512,66 +1060,6 @@ def _box_horizontal_skew_degrees(box: list[list[float]]) -> float | None:
     return abs((angle + 90.0) % 180.0 - 90.0)
 
 
-def _cost_local_detection_box(
-    image_array: Any, label_box: AxisAlignedBox
-) -> AxisAlignedBox:
-    height, width = image_array.shape[:2]
-    label_width = max(1.0, label_box.right - label_box.left)
-    label_height = max(1.0, label_box.bottom - label_box.top)
-    return AxisAlignedBox(
-        left=max(0.0, label_box.left - _COST_LOCAL_LEFT_WIDTHS * label_width),
-        top=max(0.0, label_box.top),
-        right=min(
-            float(width),
-            label_box.right + _COST_LOCAL_RIGHT_WIDTHS * label_width,
-        ),
-        bottom=min(
-            float(height),
-            label_box.bottom + _COST_LOCAL_BOTTOM_HEIGHTS * label_height,
-        ),
-    )
-
-
-def _is_cost_local_candidate(
-    candidate: AxisAlignedBox, label_box: AxisAlignedBox
-) -> bool:
-    label_width = max(1.0, label_box.right - label_box.left)
-    center_x = (candidate.left + candidate.right) / 2.0
-    center_y = (candidate.top + candidate.bottom) / 2.0
-    return (
-        center_y > label_box.bottom
-        and center_x
-        >= label_box.left
-        - _COST_VALUE_CENTER_HORIZONTAL_MARGIN_WIDTHS * label_width
-        and center_x
-        <= label_box.right
-        + _COST_VALUE_CENTER_HORIZONTAL_MARGIN_WIDTHS * label_width
-    )
-
-
-def _translated_ocr_box(
-    box: list[list[float]], *, x_offset: float, y_offset: float
-) -> list[list[float]]:
-    return [
-        [float(point[0]) + x_offset, float(point[1]) + y_offset]
-        for point in box
-    ]
-
-
-def _crop_from_box(
-    image_array: Any,
-    box: AxisAlignedBox,
-    *,
-    padding: int = _CROP_PADDING,
-) -> Any:
-    left, top, right, bottom = _padded_box_xyxy(
-        image_array, box, padding=padding
-    )
-    if right <= left or bottom <= top:
-        return None
-    return image_array[top:bottom, left:right]
-
-
 def _field_evidence(value: Any, issue: str | None, line: Any) -> dict[str, Any]:
     lines = [asdict(line)] if line is not None else []
     return {
@@ -1593,21 +1081,6 @@ def _field_evidence(value: Any, issue: str | None, line: Any) -> dict[str, Any]:
         "selected_source": "primary" if issue is None else "missing",
         "final_value": value,
     }
-
-
-def _padded_box_xyxy(
-    image_array: Any,
-    box: AxisAlignedBox,
-    *,
-    padding: int = _CROP_PADDING,
-) -> tuple[int, int, int, int]:
-    h, w = image_array.shape[:2]
-    return (
-        max(0, int(box.left) - padding),
-        max(0, int(box.top) - padding),
-        min(w, int(box.right) + padding),
-        min(h, int(box.bottom) + padding),
-    )
 
 
 def resolve_raid_skill_roi(
@@ -1693,10 +1166,8 @@ def _select_classifier_cost_label(
 
 def _mean_frame_brightness(image_array: Any) -> float:
     if image_array.ndim == 2:
-        return float(np.mean(image_array))
+        return float(_cv2().mean(image_array)[0])
     if image_array.ndim == 3 and image_array.shape[2] >= 3:
-        b = image_array[..., 0].astype(np.float32)
-        g = image_array[..., 1].astype(np.float32)
-        r = image_array[..., 2].astype(np.float32)
-        return float(np.mean((0.114 * b) + (0.587 * g) + (0.299 * r)))
+        b, g, r, _ = _cv2().mean(image_array)
+        return float((0.114 * b) + (0.587 * g) + (0.299 * r))
     return float(np.mean(image_array))

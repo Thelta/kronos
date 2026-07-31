@@ -358,6 +358,7 @@ class YouTubeBatchTests(unittest.TestCase):
         self.assertEqual(args.command, "youtube-batch")
         self.assertEqual(args.raid_season, SEASON)
         self.assertEqual(args.batch_size, 20)
+        self.assertEqual(args.cuda_schedule, "blocking")
         self.assertEqual(args.max_results_per_query, DEFAULT_MAX_RESULTS_PER_QUERY)
         self.assertEqual(args.query_slice_hours, DEFAULT_QUERY_SLICE_HOURS)
         self.assertTrue(args.loop)

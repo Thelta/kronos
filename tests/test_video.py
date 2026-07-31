@@ -27,6 +27,7 @@ from kronos_analyzer.schemas import OCRDump, OCRLine  # noqa: E402
 from kronos_analyzer.session_aggregator import SceneObservation, SessionSummary, TeamSegmentSummary  # noqa: E402
 from kronos_analyzer.skill_viewer import VideoAnalysisDatabase, _diagnostic_regions  # noqa: E402
 from kronos_analyzer.video import (  # noqa: E402
+    ANALYSIS_FRAME_SIZE,
     ANALYSIS_FRAME_INTERVAL_MS,
     TorchCodecVideoSource,
     VideoAnalysisEvent,
@@ -35,6 +36,7 @@ from kronos_analyzer.video import (  # noqa: E402
     analyze_video,
     build_video_analysis_event,
     build_scene_observation,
+    _resize_video_frame_tensor,
 )
 
 
@@ -52,6 +54,10 @@ class FakeTorchTensor:
 
     def numpy(self):
         return self._array
+
+    @property
+    def shape(self):
+        return self._array.shape
 
 
 class FakeTorchCodecBatch:
@@ -194,7 +200,11 @@ class VideoPipelineTests(unittest.TestCase):
             calls.append((source, kwargs))
             return decoder
 
-        source = TorchCodecVideoSource(decoder_factory, decode_batch_size=1)
+        source = TorchCodecVideoSource(
+            decoder_factory,
+            decode_batch_size=1,
+            target_size=(1, 1),
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             video_path = Path(temp_dir) / "sample.mp4"
@@ -237,11 +247,23 @@ class VideoPipelineTests(unittest.TestCase):
         )
         self.assertEqual(materialized, [])
 
+    def test_video_frame_resize_preserves_hwc_uint8_on_cpu(self) -> None:
+        import torch
+
+        source = torch.arange(2 * 4 * 3, dtype=torch.uint8).reshape(2, 4, 3)
+        resized = _resize_video_frame_tensor(source, (4, 8))
+
+        self.assertEqual(tuple(resized.shape), (4, 8, 3))
+        self.assertEqual(resized.dtype, torch.uint8)
+        self.assertEqual(resized.device.type, "cpu")
+
     def test_torchcodec_iter_frames_rejects_invalid_configuration(self) -> None:
         with self.assertRaisesRegex(ValueError, "decode_batch_size"):
             TorchCodecVideoSource(decode_batch_size=0)
         with self.assertRaisesRegex(ValueError, "num_ffmpeg_threads"):
             TorchCodecVideoSource(num_ffmpeg_threads=-1)
+        with self.assertRaisesRegex(ValueError, "target_size"):
+            TorchCodecVideoSource(target_size=(1080, 0))
 
     def test_torchcodec_cuda_uses_ffmpeg_backend(self) -> None:
         calls: list[tuple[str, object]] = []
@@ -266,12 +288,20 @@ class VideoPipelineTests(unittest.TestCase):
             VideoDecoder=video_decoder,
             set_cuda_backend=set_cuda_backend,
         )
+        resize_calls: list[tuple[int, int]] = []
+
+        class Resize:
+            def __init__(self, size):
+                resize_calls.append(tuple(size))
+
+        fake_transforms = SimpleNamespace(Resize=Resize)
         fake_torchcodec = SimpleNamespace(decoders=fake_decoders)
         with patch.dict(
             sys.modules,
             {
                 "torchcodec": fake_torchcodec,
                 "torchcodec.decoders": fake_decoders,
+                "torchcodec.transforms": fake_transforms,
             },
         ):
             created = TorchCodecVideoSource(device="cuda")._create_decoder(
@@ -299,6 +329,35 @@ class VideoPipelineTests(unittest.TestCase):
                 ("exit", None),
             ],
         )
+        self.assertEqual(resize_calls, [])
+
+    def test_torchcodec_cpu_uses_decoder_resize(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        def video_decoder(_path, **options):
+            calls.append(options)
+            return object()
+
+        class Resize:
+            def __init__(self, size):
+                self.size = tuple(size)
+
+        fake_decoders = SimpleNamespace(
+            VideoDecoder=video_decoder,
+            set_cuda_backend=None,
+        )
+        fake_transforms = SimpleNamespace(Resize=Resize)
+        with patch.dict(
+            sys.modules,
+            {
+                "torchcodec.decoders": fake_decoders,
+                "torchcodec.transforms": fake_transforms,
+            },
+        ):
+            TorchCodecVideoSource(device="cpu")._create_decoder(Path("video.webm"))
+
+        transform = calls[0]["transforms"][0]
+        self.assertEqual(transform.size, ANALYSIS_FRAME_SIZE)
 
     def test_build_scene_observation_for_supported_scenes(self) -> None:
         image = np.zeros((40, 40, 3), dtype=np.uint8)

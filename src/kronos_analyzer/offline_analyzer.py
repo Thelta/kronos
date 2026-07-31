@@ -19,7 +19,11 @@ from .evidence_checkpoint import (
     MobileEvidenceCheckpoint,
     policy_fingerprint,
 )
-from .ocr_engine import OCRCropClassification
+from .ocr_engine import (
+    OCRCropClassification,
+    OCRRecognitionCrop,
+    OCRRecognitionResult,
+)
 from .offline_runtime import (
     BoundedCloseableQueue,
     MessageKey,
@@ -61,6 +65,19 @@ SKILL_ARCFACE_BATCH_SIZE = 32
 SKILL_ENVELOPE_QUEUE_SIZE = 4
 COMPLETE_FRAME_QUEUE_SIZE = 2
 MAX_RESIDENT_FRAMES = 32
+OCR_RECOGNITION_BUCKET_WIDTHS = (
+    96,
+    128,
+    192,
+    256,
+    320,
+    512,
+    768,
+    1152,
+    1664,
+)
+OCR_RECOGNITION_MAX_WAIT_FRAMES = 16
+OCR_RECOGNITION_MAX_SOURCE_WIDTH_RATIO = 0.75
 
 
 @dataclass(slots=True)
@@ -101,11 +118,28 @@ class _MobileOCRStageEnvelope:
     payload: Any
 
 
+@dataclass(frozen=True, slots=True)
+class _ScheduledRecognitionCrop:
+    envelope_id: int
+    crop_index: int
+    arrival_frame: int
+    bucket_width: int
+    payload: OCRRecognitionCrop
+
+
+@dataclass(slots=True)
+class _PendingRecognitionEnvelope:
+    envelope: _MobileOCRStageEnvelope
+    results: list[OCRRecognitionResult | None]
+    rec_seconds: float = 0.0
+
+
 @dataclass(slots=True)
 class _FramePlan:
     metadata: _Frame
     image: Any
     lease: "_FrameResidencyLease | None" = None
+    frame_brightness: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -699,8 +733,19 @@ def _run_or_restore_mobile_pass(
             timer_arena,
             profiler=pipeline_profiler,
         )
-        prepare_tracker = _fresh_tracker(raid_tracker)
-        reduce_tracker = _fresh_tracker(raid_tracker)
+        # The two lanes run the same extract on the same frames, so they are
+        # given distinct profile categories; a shared one would average the
+        # prepare-side inference-free path together with the reduce-side one.
+        prepare_tracker = _fresh_tracker(
+            raid_tracker,
+            profiler=pipeline_profiler,
+            profile_category="raid_extract.prepare",
+        )
+        reduce_tracker = _fresh_tracker(
+            raid_tracker,
+            profiler=pipeline_profiler,
+            profile_category="raid_extract.reduce",
+        )
         arena_frames = {record.frame_index for record in timer_arena.records}
         decoded_queue = BoundedCloseableQueue[_DecodedFrame](
             DECODE_QUEUE_SIZE, name="decoded", profiler=pipeline_profiler
@@ -1071,13 +1116,229 @@ def _run_or_restore_mobile_pass(
 
         async def recognize_ocr_crops() -> None:
             loop = asyncio.get_running_loop()
+            supports_scheduler = all(
+                callable(getattr(staged_engine, name, None))
+                for name in (
+                    "split_recognition_batch",
+                    "recognize_scheduled_crops",
+                    "merge_recognition_batch",
+                )
+            )
+            pending: dict[int, _PendingRecognitionEnvelope] = {}
+            pending_order: deque[int] = deque()
+            buckets: dict[int, deque[_ScheduledRecognitionCrop]] = {
+                width: deque() for width in OCR_RECOGNITION_BUCKET_WIDTHS
+            }
+            next_envelope_id = 0
+            seen_frames = 0
+            limits = _recognition_bucket_limits(
+                int(getattr(staged_engine, "recognition_batch_size", 16))
+            )
+
+            async def publish_completed() -> None:
+                while pending_order:
+                    envelope_id = pending_order[0]
+                    state = pending[envelope_id]
+                    if any(result is None for result in state.results):
+                        return
+                    pending_order.popleft()
+                    del pending[envelope_id]
+                    merged = await checked_ocr_stage(
+                        "recognize_merge",
+                        state.envelope.work,
+                        recognition_owner.call(
+                            lambda owner, state=state: owner.merge_recognition_batch(
+                                state.envelope.payload,
+                                [result for result in state.results if result is not None],
+                                rec_seconds=state.rec_seconds,
+                                model_preset="mobile",
+                            ),
+                        ),
+                    )
+                    await ocr_recognized_queue.put(
+                        _MobileOCRStageEnvelope(state.envelope.work, merged)
+                    )
+
+            def next_dispatch(*, force: bool) -> tuple[int, list[_ScheduledRecognitionCrop], str] | None:
+                candidates: list[tuple[tuple[Any, ...], int, str]] = []
+                for width, queue in buckets.items():
+                    if not queue:
+                        continue
+                    limit = limits[width]
+                    age = seen_frames - queue[0].arrival_frame
+                    overdue = age >= OCR_RECOGNITION_MAX_WAIT_FRAMES
+                    full = len(queue) >= limit
+                    if not (force or overdue or full):
+                        continue
+                    reason = "end_of_stream" if force else ("max_age" if overdue else "full")
+                    # Aged work has priority so a continuously full common bucket
+                    # cannot starve rare widths. Every tie-break is input-derived.
+                    priority = (
+                        0 if overdue else 1,
+                        queue[0].arrival_frame,
+                        0 if full else 1,
+                        -(min(len(queue), limit) / limit),
+                        width,
+                    )
+                    candidates.append((priority, width, reason))
+                if not candidates:
+                    return None
+                _priority, width, reason = min(candidates)
+                queue = buckets[width]
+                count = min(len(queue), limits[width])
+                return width, [queue.popleft() for _ in range(count)], reason
+
+            async def dispatch_ready(*, force: bool) -> None:
+                while True:
+                    dispatch = next_dispatch(force=force)
+                    if dispatch is None:
+                        return
+                    width, items, reason = dispatch
+                    started = loop.time()
+                    anchor = pending[items[0].envelope_id].envelope.work
+                    results = await checked_ocr_stage(
+                        "recognize",
+                        anchor,
+                        recognition_owner.call(
+                            lambda owner, items=items, width=width: (
+                                owner.recognize_scheduled_crops(
+                                    [item.payload for item in items],
+                                    bucket_width=width,
+                                    model_preset="mobile",
+                                )
+                            ),
+                            profile_name="ocr.recognize",
+                            profile_args={
+                                "bucket_width": width,
+                                "crops": len(items),
+                                "flush_reason": reason,
+                                "occupancy": round(len(items) / limits[width], 4),
+                                "useful_width": sum(item.payload.width for item in items),
+                                "padded_width": width * len(items),
+                                "oldest_age_frames": seen_frames - items[0].arrival_frame,
+                            },
+                        ),
+                    )
+                    if len(results) != len(items):
+                        raise ValueError("OCR scheduler returned a different crop count")
+                    elapsed = loop.time() - started
+                    counts: dict[int, int] = {}
+                    for item, result in zip(items, results, strict=True):
+                        state = pending[item.envelope_id]
+                        state.results[item.crop_index] = result
+                        counts[item.envelope_id] = counts.get(item.envelope_id, 0) + 1
+                    for envelope_id, count in counts.items():
+                        pending[envelope_id].rec_seconds += elapsed * count / len(items)
+                    logger.debug(
+                        "OCR recognition dispatch width=%d crops=%d reason=%s age_frames=%d elapsed_ms=%.3f",
+                        width,
+                        len(items),
+                        reason,
+                        seen_frames - items[0].arrival_frame,
+                        elapsed * 1000.0,
+                    )
+                    if pipeline_profiler is not None:
+                        pipeline_profiler.counter(
+                            "ocr.recognition.scheduler",
+                            {
+                                "pending_envelopes": len(pending),
+                                "queued_crops": sum(len(queue) for queue in buckets.values()),
+                                "bucket_width": width,
+                                "batch_size": len(items),
+                                "flush_reason": reason,
+                            },
+                        )
+                    await publish_completed()
+
             try:
                 while True:
                     envelope = await ocr_classified_queue.get()
                     if envelope is None:
+                        if supports_scheduler:
+                            await dispatch_ready(force=True)
+                            await publish_completed()
+                            if pending:
+                                raise RuntimeError(
+                                    f"OCR recognition scheduler ended with {len(pending)} incomplete envelopes"
+                                )
                         return
                     payload = None
                     if envelope.payload is not None:
+                        if supports_scheduler:
+                            envelope_id = next_envelope_id
+                            next_envelope_id += 1
+                            crops = await checked_ocr_stage(
+                                "recognize_split",
+                                envelope.work,
+                                recognition_owner.call(
+                                    lambda owner, classified=envelope.payload: (
+                                        owner.split_recognition_batch(
+                                            classified,
+                                            model_preset="mobile",
+                                        )
+                                    )
+                                ),
+                            )
+                            state = _PendingRecognitionEnvelope(
+                                envelope,
+                                [None] * len(crops),
+                            )
+                            pending[envelope_id] = state
+                            pending_order.append(envelope_id)
+                            width_histogram: dict[str, int] = {}
+                            rejected_count = 0
+                            rejected_pixel_width = 0
+                            rejected_content_width = 0
+                            rejected_crops: list[dict[str, int]] = []
+                            for crop_index, crop in enumerate(crops):
+                                width_key = str(crop.width)
+                                width_histogram[width_key] = (
+                                    width_histogram.get(width_key, 0) + 1
+                                )
+                                if _recognition_crop_is_overwide(crop):
+                                    state.results[crop_index] = OCRRecognitionResult(
+                                        "",
+                                        0.0,
+                                        None,
+                                    )
+                                    rejected_count += 1
+                                    rejected_pixel_width += int(crop.pixel_width or 0)
+                                    rejected_content_width += crop.width
+                                    rejected_crops.append(
+                                        {
+                                            "crop_index": crop_index,
+                                            "source_width": int(crop.source_width or 0),
+                                            "pixel_width": int(crop.pixel_width or 0),
+                                            "content_width": crop.width,
+                                        }
+                                    )
+                                    continue
+                                bucket_width = _recognition_bucket_width(crop.width)
+                                buckets[bucket_width].append(
+                                    _ScheduledRecognitionCrop(
+                                        envelope_id=envelope_id,
+                                        crop_index=crop_index,
+                                        arrival_frame=seen_frames,
+                                        bucket_width=bucket_width,
+                                        payload=crop,
+                                    )
+                                )
+                            if pipeline_profiler is not None and crops:
+                                pipeline_profiler.counter(
+                                    "ocr.recognition.input_widths",
+                                    {
+                                        "width_histogram": width_histogram,
+                                        "crop_count": len(crops),
+                                        "rejected_overwide": rejected_count,
+                                        "rejected_pixel_width": rejected_pixel_width,
+                                        "rejected_content_width": rejected_content_width,
+                                        "rejected_crops": rejected_crops,
+                                    },
+                                )
+                            seen_frames += len(envelope.work.frames)
+                            await publish_completed()
+                            await dispatch_ready(force=False)
+                            continue
                         started = loop.time()
                         payload = await checked_ocr_stage(
                             "recognize",
@@ -1177,10 +1438,16 @@ def _run_or_restore_mobile_pass(
                     cost_payload = None
                     skill_payload = None
                     timer_write = None
+                    frame_brightness = None
                     if scene in {"character_select", "result"}:
                         prepare_tracker.reset_scene_epoch()
                     if scene == "raid":
-                        cost_payload, skill_payload, timer_write = (
+                        (
+                            cost_payload,
+                            skill_payload,
+                            timer_write,
+                            frame_brightness,
+                        ) = (
                             await run_profiled_executor(
                                 executor,
                                 lambda frame=frame, image=primary.image: (
@@ -1207,7 +1474,12 @@ def _run_or_restore_mobile_pass(
                         _SkillFrameWork(frame.key, skill_payload)
                     )
                     await plan_queue.put(
-                        _FramePlan(frame, primary.image, primary.lease)
+                        _FramePlan(
+                            frame,
+                            primary.image,
+                            primary.lease,
+                            frame_brightness,
+                        )
                     )
             finally:
                 await cost_input.close()
@@ -1254,6 +1526,9 @@ def _run_or_restore_mobile_pass(
                             persist=None,
                             materialized_images={
                                 frame.frame_index: complete.plan.image
+                            },
+                            frame_brightness_by_key={
+                                frame.key: complete.plan.frame_brightness
                             },
                             capture=reduced_by_key,
                         )
@@ -1459,6 +1734,42 @@ def _detector_input(decoded: _DecodedFrame) -> Any:
     if not isinstance(value, OCRFrameTensor):
         decoded.image = value
     return value
+
+
+def _recognition_bucket_width(content_width: int) -> int:
+    for bucket_width in OCR_RECOGNITION_BUCKET_WIDTHS:
+        if content_width <= bucket_width:
+            return bucket_width
+    return OCR_RECOGNITION_BUCKET_WIDTHS[-1]
+
+
+def _recognition_crop_is_overwide(crop: OCRRecognitionCrop) -> bool:
+    """Reject boxes wider than three quarters of their normalized source."""
+
+    if crop.source_width is None or crop.pixel_width is None:
+        return False
+    return crop.pixel_width > crop.source_width * OCR_RECOGNITION_MAX_SOURCE_WIDTH_RATIO
+
+
+def _recognition_bucket_limits(maximum_batch: int) -> dict[int, int]:
+    """Scale the measured width/pixel budget to the configured TRT maximum."""
+
+    if maximum_batch <= 0:
+        raise ValueError("OCR recognition batch size must be positive")
+    if maximum_batch >= 64:
+        requested = (64, 64, 64, 64, 64, 48, 32, 24, 16)
+    elif maximum_batch >= 32:
+        requested = (32, 32, 32, 32, 32, 32, 24, 16, 8)
+    else:
+        requested = (16, 16, 16, 16, 16, 16, 12, 8, 4)
+    return {
+        width: min(maximum_batch, limit)
+        for width, limit in zip(
+            OCR_RECOGNITION_BUCKET_WIDTHS,
+            requested,
+            strict=True,
+        )
+    }
 
 
 async def _publish_mobile_ocr_batch(
@@ -1864,19 +2175,67 @@ def _prepare_frame_model_work(
     engine: Any,
     tracker: RaidTracker,
     arena_frames: set[int],
-) -> tuple[Any | None, Any | None, TimerCropWrite | None]:
+) -> tuple[Any | None, Any | None, TimerCropWrite | None, float]:
     assert frame.dump is not None
-    tracker.extract(
-        frame.dump,
-        image,
-        engine,
-        frame_index=frame.frame_index,
-        video_time_ms=frame.video_time_ms,
-        cost_decision=None,
-        skill_detections=(),
-    )
+    # The tracker owns the profiler handle so this lane and the ordered-reduce
+    # lane report under distinct categories without another parameter.
+    profiler = tracker.profiler
+    category = tracker.profile_category
+    with profile_span(profiler, category, "work.extract"):
+        raid = tracker.extract(
+            frame.dump,
+            image,
+            engine,
+            frame_index=frame.frame_index,
+            video_time_ms=frame.video_time_ms,
+            cost_decision=None,
+            skill_detections=(),
+        )
     timer_diagnostic = tracker.last_field_diagnostics.get("timer", {})
     primary_issue = (timer_diagnostic.get("primary") or {}).get("issue")
+    timer_write: TimerCropWrite | None = None
+    with profile_span(profiler, category, "work.timer_crop"):
+        timer_write = _prepare_timer_crop_write(
+            frame,
+            image,
+            tracker,
+            arena_frames,
+            primary_issue=primary_issue,
+        )
+    with profile_span(profiler, category, "work.cost_crop"):
+        prepared_cost = tracker.prepared_cost_classifier_input(image)
+        if prepared_cost is not None:
+            crop, color_state = prepared_cost
+            prepared_cost = (crop.copy(), color_state)
+    with profile_span(profiler, category, "work.skill_roi"):
+        prepared_skill = tracker.prepared_skill_frame_input(image)
+    if prepared_skill is not None:
+        skill_image, roi = prepared_skill
+        if tracker.skill_analyzer is None:
+            raise AssertionError("skill ROI produced without an analyzer")
+        with profile_span(profiler, category, "work.skill_prepare_frame"):
+            prepared_skill = tracker.skill_analyzer.prepare_frame(
+                skill_image,
+                roi,
+                frame_index=frame.frame_index,
+                video_time_ms=frame.video_time_ms,
+            )
+    if raid.frame_brightness is None:
+        raise RuntimeError("Raid preparation did not produce frame brightness")
+    return prepared_cost, prepared_skill, timer_write, raid.frame_brightness
+
+
+def _prepare_timer_crop_write(
+    frame: _Frame,
+    image: Any,
+    tracker: RaidTracker,
+    arena_frames: set[int],
+    *,
+    primary_issue: str | None,
+) -> TimerCropWrite | None:
+    """Cut the timer-anomaly arena crop, extracted only so it can be spanned."""
+
+    assert frame.dump is not None
     timer_write: TimerCropWrite | None = None
     if frame.frame_index not in arena_frames and primary_issue is not None:
         line = find_timer_line(frame.dump.lines)
@@ -1900,22 +2259,7 @@ def _prepare_frame_model_work(
                     candidate_reason=f"local_timer_anomaly:{primary_issue}",
                 )
                 arena_frames.add(frame.frame_index)
-    prepared_cost = tracker.prepared_cost_classifier_input(image)
-    if prepared_cost is not None:
-        crop, color_state = prepared_cost
-        prepared_cost = (crop.copy(), color_state)
-    prepared_skill = tracker.prepared_skill_frame_input(image)
-    if prepared_skill is not None:
-        skill_image, roi = prepared_skill
-        if tracker.skill_analyzer is None:
-            raise AssertionError("skill ROI produced without an analyzer")
-        prepared_skill = tracker.skill_analyzer.prepare_frame(
-            skill_image,
-            roi,
-            frame_index=frame.frame_index,
-            video_time_ms=frame.video_time_ms,
-        )
-    return prepared_cost, prepared_skill, timer_write
+    return timer_write
 
 
 def _ordered_reduce(
@@ -1932,6 +2276,7 @@ def _ordered_reduce(
     server_timer_lines: dict[MessageKey, OCRLine],
     persist: Any | None,
     materialized_images: dict[int, Any] | None = None,
+    frame_brightness_by_key: dict[MessageKey, float | None] | None = None,
     capture: dict[MessageKey, _ReducedEvidence] | None = None,
 ) -> tuple[list[SceneObservation], int]:
     from .video import build_scene_observation, build_video_analysis_event
@@ -2000,6 +2345,11 @@ def _ordered_reduce(
                 diagnostic_sink=diagnostics,
                 cost_decision=cost_by_key.get(frame.key),
                 skill_detections=skills_by_key.get(frame.key, ()),
+                frame_brightness=(
+                    frame_brightness_by_key.get(frame.key)
+                    if frame_brightness_by_key is not None
+                    else None
+                ),
                 precomputed_inference=True,
             )
         if scene == "raid":
@@ -2415,13 +2765,20 @@ def _persist_reduced_evidence(
         )
 
 
-def _fresh_tracker(source: RaidTracker) -> RaidTracker:
+def _fresh_tracker(
+    source: RaidTracker,
+    *,
+    profiler: PipelineProfiler | None = None,
+    profile_category: str = "raid_extract",
+) -> RaidTracker:
     return RaidTracker(
         skill_analyzer=source.skill_analyzer,
         cost_classifier=source.cost_classifier,
         cost_classifier_roi=source.cost_classifier_roi,
         cost_source=source.cost_source,
         timer_max_ms=source.timer_max_ms,
+        profiler=profiler,
+        profile_category=profile_category,
     )
 
 

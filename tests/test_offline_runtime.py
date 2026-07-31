@@ -24,6 +24,9 @@ from kronos_analyzer.offline_analyzer import (
     _FramePlan,
     _ModelResult,
     _OwnerOCREngineProxy,
+    _recognition_bucket_limits,
+    _recognition_bucket_width,
+    _recognition_crop_is_overwide,
     _release_torch_cuda_cache,
     _SingleOwnerModelExecutor,
     _SkillFrameWork,
@@ -45,6 +48,7 @@ from kronos_analyzer.offline_runtime import (
     run_pipeline_tasks,
 )
 from kronos_analyzer.offline_stages import MobileOCREvidence, ordered_frame_join
+from kronos_analyzer.ocr_engine import OCRRecognitionCrop, OCRRecognitionResult
 from kronos_analyzer.raid_timer_normalization import (
     TimerNormalizationResult,
     TimerResolutionRecord,
@@ -67,6 +71,28 @@ def run(coroutine):
 
 
 class OfflineRuntimeTests(unittest.TestCase):
+ def test_recognition_bucket_ladder_and_limits_cover_narrow_crops(self) -> None:
+    self.assertEqual(
+        [_recognition_bucket_width(width) for width in (96, 97, 128, 129, 320, 321)],
+        [96, 128, 128, 192, 320, 512],
+    )
+    self.assertEqual(
+        tuple(_recognition_bucket_limits(32).values()),
+        (32, 32, 32, 32, 32, 32, 24, 16, 8),
+    )
+    self.assertEqual(_recognition_bucket_width(1665), 1664)
+
+ def test_recognition_overwide_threshold_is_strict_and_scale_invariant(self) -> None:
+    accepted = OCRRecognitionCrop(None, None, None, 128, 1.0, 1920, 1440)
+    rejected = OCRRecognitionCrop(None, None, None, 128, 1.0, 1920, 1441)
+    scaled = OCRRecognitionCrop(None, None, None, 128, 1.0, 960, 721)
+    unknown = OCRRecognitionCrop(None, None, None, 128, 1.0)
+
+    self.assertFalse(_recognition_crop_is_overwide(accepted))
+    self.assertTrue(_recognition_crop_is_overwide(rejected))
+    self.assertTrue(_recognition_crop_is_overwide(scaled))
+    self.assertFalse(_recognition_crop_is_overwide(unknown))
+
  def test_release_torch_cuda_cache_synchronizes_collects_and_empties(self) -> None:
     calls: list[str] = []
     allocated = iter((64 * 1024 * 1024, 0))
@@ -695,6 +721,78 @@ class OfflineRuntimeTests(unittest.TestCase):
         assert materialized == [0, 2]
 
 
+ def test_mobile_raid_brightness_is_scanned_once_and_reused_by_reduce(self) -> None:
+    class SourceFrame:
+        frame_index = 0
+        video_time_ms = 0
+        image_name = "video.frame_000000.png"
+
+        @staticmethod
+        def materialize_image():
+            return np.full((32, 32, 3), 100, dtype=np.uint8)
+
+    class Source:
+        @staticmethod
+        def iter_frames(_path):
+            yield SourceFrame()
+
+    class Engine:
+        @staticmethod
+        def run(*_args, **_kwargs):
+            raise AssertionError("committed OCR evidence must not be rerun")
+
+    box = [[2, 2], [24, 2], [24, 6], [2, 6]]
+    record = {
+        "frame_index": 0,
+        "video_time_ms": 0,
+        "image_name": SourceFrame.image_name,
+        "dump": {
+            "image": SourceFrame.image_name,
+            "line_count": 2,
+            "combined_text": "50000/100000 03:00.000",
+            "lines": [
+                {"text": "50000/100000", "score": 0.99, "box": box},
+                {"text": "03:00.000", "score": 0.99, "box": box},
+            ],
+        },
+        "scene_detection": {
+            "scene": "raid",
+            "matched_keywords": {},
+            "matched_scenes": ["raid"],
+            "failure_reason": None,
+        },
+        "ocr_provenance": {"preset": "mobile"},
+    }
+
+    with tempfile.TemporaryDirectory() as directory:
+        checkpoint = MobileEvidenceCheckpoint(
+            directory,
+            CheckpointIdentity("video", "source.mp4", "policy"),
+        )
+        checkpoint.commit([record], mobile_complete=True)
+        from kronos_analyzer import raid_tracker as raid_tracker_module
+
+        with patch(
+            "kronos_analyzer.raid_tracker._mean_frame_brightness",
+            wraps=raid_tracker_module._mean_frame_brightness,
+        ) as brightness:
+            _, _, observations, _, _ = _run_or_restore_mobile_pass(
+                __import__("pathlib").Path("source.mp4"),
+                Source(),
+                stream_id="video",
+                interval_ms=200,
+                engine=Engine(),
+                checkpoint=checkpoint,
+                raid_tracker=RaidTracker(),
+                timer_arena=TimerCropArena(directory),
+            )
+
+    assert brightness.call_count == 1
+    assert len(observations) == 1
+    assert observations[0].raid is not None
+    assert observations[0].raid.frame_brightness == 100.0
+
+
  def test_mobile_restart_batches_only_missing_ocr_after_restored_prefix(self) -> None:
     materialized: list[int] = []
 
@@ -873,6 +971,181 @@ class OfflineRuntimeTests(unittest.TestCase):
     gc.collect()
     assert live == 0
     assert peak <= 2 * 16 + 16 + 2
+
+
+ def test_recognition_scheduler_flushes_by_age_then_end_of_stream(self) -> None:
+    calls: list[tuple[int, int]] = []
+
+    class SourceFrame:
+        def __init__(self, index: int):
+            self.frame_index = index
+            self.video_time_ms = index * 100
+            self.image_name = f"video.frame_{index:06d}.png"
+
+        def materialize_image(self):
+            return np.zeros((2, 2, 3), dtype=np.uint8)
+
+    class Source:
+        def iter_frames(self, _path):
+            yield from (SourceFrame(index) for index in range(20))
+
+    class Engine:
+        recognition_batch_size = 32
+
+        def prepare_detection_batch(self, _images, names, *, model_preset):
+            return tuple(names)
+
+        def infer_detection_batch(self, names, *, model_preset):
+            return names
+
+        def postprocess_detection_batch(self, names, *, model_preset):
+            return names
+
+        def classify_crop_batch(self, names, *, model_preset):
+            return names
+
+        def split_recognition_batch(self, names, *, model_preset):
+            return tuple(
+                OCRRecognitionCrop(
+                    crop=name,
+                    source=None,
+                    box=None,
+                    width=320,
+                    aspect_ratio=1.0,
+                )
+                for name in names
+            )
+
+        def recognize_scheduled_crops(self, crops, *, bucket_width, model_preset):
+            calls.append((bucket_width, len(crops)))
+            return tuple(
+                OCRRecognitionResult(str(crop.crop), 1.0, None)
+                for crop in crops
+            )
+
+        def merge_recognition_batch(self, names, results, *, rec_seconds, model_preset):
+            assert len(names) == len(results)
+            return tuple(result.text for result in results)
+
+        def recognize_crop_batch(self, _classified, *, model_preset):
+            raise AssertionError("envelope-local recognition must be bypassed")
+
+        def assemble_ocr_batch(self, names, *, model_preset):
+            from kronos_analyzer.ocr_engine import OCRRun
+
+            return tuple(
+                OCRRun(
+                    dump=OCRDump(name, 0, "", []),
+                    _write_visualization=lambda _path: None,
+                )
+                for name in names
+            )
+
+    with tempfile.TemporaryDirectory() as directory:
+        frames, decoded, _, _, _ = _run_or_restore_mobile_pass(
+            __import__("pathlib").Path("source.mp4"),
+            Source(),
+            stream_id="video",
+            interval_ms=100,
+            engine=Engine(),
+            checkpoint=MobileEvidenceCheckpoint(
+                directory,
+                CheckpointIdentity("video", "source.mp4", "policy"),
+            ),
+            raid_tracker=RaidTracker(),
+            timer_arena=TimerCropArena(directory),
+            mobile_ocr_batch_size=8,
+        )
+
+    assert decoded == 20
+    assert [frame.frame_index for frame in frames] == list(range(20))
+    assert calls == [(320, 16), (320, 4)]
+
+
+ def test_recognition_scheduler_skips_overwide_crop_without_reordering(self) -> None:
+    calls: list[tuple[int, int]] = []
+    merged_texts: list[str] = []
+
+    class SourceFrame:
+        frame_index = 0
+        video_time_ms = 0
+        image_name = "video.frame_000000.png"
+
+        def materialize_image(self):
+            return np.zeros((2, 2, 3), dtype=np.uint8)
+
+    class Source:
+        def iter_frames(self, _path):
+            yield SourceFrame()
+
+    class Engine:
+        recognition_batch_size = 32
+
+        def prepare_detection_batch(self, _images, names, *, model_preset):
+            return tuple(names)
+
+        def infer_detection_batch(self, names, *, model_preset):
+            return names
+
+        def postprocess_detection_batch(self, names, *, model_preset):
+            return names
+
+        def classify_crop_batch(self, names, *, model_preset):
+            return names
+
+        def split_recognition_batch(self, _names, *, model_preset):
+            return tuple(
+                OCRRecognitionCrop(
+                    crop=f"crop-{index}",
+                    source=None,
+                    box=None,
+                    width=128,
+                    aspect_ratio=1.0,
+                    source_width=1920,
+                    pixel_width=pixel_width,
+                )
+                for index, pixel_width in enumerate((1440, 1441, 100))
+            )
+
+        def recognize_scheduled_crops(self, crops, *, bucket_width, model_preset):
+            calls.append((bucket_width, len(crops)))
+            return tuple(OCRRecognitionResult(crop.crop, 1.0, None) for crop in crops)
+
+        def recognize_crop_batch(self, _classified, *, model_preset):
+            raise AssertionError("envelope-local recognition must be bypassed")
+
+        def merge_recognition_batch(self, _names, results, *, rec_seconds, model_preset):
+            merged_texts.extend(result.text for result in results)
+            return results
+
+        def assemble_ocr_batch(self, _recognized, *, model_preset):
+            from kronos_analyzer.ocr_engine import OCRRun
+
+            return (
+                OCRRun(
+                    dump=OCRDump("video.frame_000000.png", 0, "", []),
+                    _write_visualization=lambda _path: None,
+                ),
+            )
+
+    with tempfile.TemporaryDirectory() as directory:
+        _run_or_restore_mobile_pass(
+            __import__("pathlib").Path("source.mp4"),
+            Source(),
+            stream_id="video",
+            interval_ms=100,
+            engine=Engine(),
+            checkpoint=MobileEvidenceCheckpoint(
+                directory,
+                CheckpointIdentity("video", "source.mp4", "policy"),
+            ),
+            raid_tracker=RaidTracker(),
+            timer_arena=TimerCropArena(directory),
+            mobile_ocr_batch_size=1,
+        )
+
+    self.assertEqual(calls, [(128, 2)])
+    self.assertEqual(merged_texts, ["crop-0", "", "crop-2"])
 
 
  def test_mobile_detector_next_batch_overlaps_previous_recognition(self) -> None:

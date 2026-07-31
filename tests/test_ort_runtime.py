@@ -17,6 +17,7 @@ from kronos_analyzer.ort_runtime import (  # noqa: E402
     OrtRuntimeConfig,
     TensorRTShapeProfile,
     bind_ort_session,
+    configure_cuda_device_schedule,
     create_ort_session,
 )
 
@@ -38,6 +39,70 @@ class FakeSession:
 
 
 class OrtRuntimeTests(unittest.TestCase):
+    def test_cuda_blocking_schedule_configures_unique_devices_and_restores_current(self) -> None:
+        import ctypes
+
+        class FakeCudaRuntime:
+            def __init__(self) -> None:
+                self.current_device = 3
+                self.flags: dict[int, int] = {}
+                self.set_devices: list[int] = []
+
+            def cudaGetDevice(self, destination) -> int:
+                ctypes.cast(destination, ctypes.POINTER(ctypes.c_int))[0] = self.current_device
+                return 0
+
+            def cudaSetDevice(self, device_id) -> int:
+                self.current_device = int(device_id)
+                self.set_devices.append(self.current_device)
+                return 0
+
+            def cudaSetDeviceFlags(self, flags) -> int:
+                self.flags[self.current_device] = int(flags)
+                return 0
+
+            def cudaGetDeviceFlags(self, destination) -> int:
+                value = self.flags.get(self.current_device, 0)
+                ctypes.cast(destination, ctypes.POINTER(ctypes.c_uint))[0] = value
+                return 0
+
+            @staticmethod
+            def cudaGetErrorString(_status):
+                return b"success"
+
+        runtime = FakeCudaRuntime()
+        with patch.object(
+            ort_runtime,
+            "_load_packaged_cuda_runtime",
+            return_value=runtime,
+        ):
+            configure_cuda_device_schedule("blocking", device_ids=(0, 2, 0))
+
+        self.assertEqual(runtime.flags, {0: 0x04, 2: 0x04})
+        self.assertEqual(runtime.set_devices, [0, 2, 3])
+        self.assertEqual(runtime.current_device, 3)
+
+    def test_cuda_auto_schedule_does_not_load_runtime(self) -> None:
+        with patch.object(ort_runtime, "_load_packaged_cuda_runtime") as loader:
+            configure_cuda_device_schedule("auto")
+
+        loader.assert_not_called()
+
+    def test_cuda_schedule_reports_runtime_failure(self) -> None:
+        runtime = SimpleNamespace(
+            cudaGetDevice=lambda _destination: 46,
+            cudaGetErrorString=lambda _status: b"devices unavailable",
+        )
+        with (
+            patch.object(
+                ort_runtime,
+                "_load_packaged_cuda_runtime",
+                return_value=runtime,
+            ),
+            self.assertRaisesRegex(RuntimeError, "devices unavailable"),
+        ):
+            configure_cuda_device_schedule("blocking")
+
     def test_defaults_use_tensorrt_fp32_and_persistent_caches(self) -> None:
         config = OrtRuntimeConfig()
 
@@ -343,7 +408,9 @@ class OrtRuntimeTests(unittest.TestCase):
         with (
             patch.object(ort_runtime, "_import_onnxruntime", return_value=fake_ort),
             patch.object(ort_runtime, "_prepare_windows_pytorch_dlls"),
+            patch.object(ort_runtime, "_GPU_DLL_PRELOAD_COMPLETE", False),
         ):
+            ort_runtime.preload_onnxruntime_gpu_dlls()
             ort_runtime.preload_onnxruntime_gpu_dlls()
 
         self.assertEqual(
@@ -392,6 +459,7 @@ class OrtRuntimeTests(unittest.TestCase):
                 patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORY_HANDLES", []),
                 patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORIES", set()),
                 patch.object(ort_runtime, "_WINDOWS_TENSORRT_DLL_HANDLES", []),
+                patch.object(ort_runtime, "_TENSORRT_RUNTIME_PREPARED", False),
                 patch.dict(sys.modules, {"ctypes": fake_ctypes}),
                 patch.dict(os.environ, {"PATH": "existing"}),
             ):
@@ -430,7 +498,11 @@ class OrtRuntimeTests(unittest.TestCase):
                 ),
                 patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORY_HANDLES", []),
                 patch.object(ort_runtime, "_WINDOWS_DLL_DIRECTORIES", set()),
-                patch.dict(sys.modules, {"torch": fake_torch}),
+                patch.object(
+                    ort_runtime,
+                    "_lazy_tensor_runtime",
+                    return_value=(None, fake_torch),
+                ),
                 patch.dict(os.environ, {"PATH": "unchanged"}),
             ):
                 ort_runtime._prepare_windows_pytorch_dlls()

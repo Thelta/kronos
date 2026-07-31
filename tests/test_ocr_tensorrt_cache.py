@@ -33,7 +33,7 @@ def make_profile() -> TensorRTShapeProfile:
     return TensorRTShapeProfile(
         min_shapes={"x": (1, 3, 48, 32)},
         opt_shapes={"x": (8, 3, 48, 320)},
-        max_shapes={"x": (16, 3, 48, 2048)},
+        max_shapes={"x": (16, 3, 48, 1664)},
     )
 
 

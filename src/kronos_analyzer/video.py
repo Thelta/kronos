@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 PROGRESS_LOG_INTERVAL = 100
 ANALYSIS_FPS = 5
 ANALYSIS_FRAME_INTERVAL_MS = int(round(1000 / ANALYSIS_FPS))
+ANALYSIS_FRAME_SIZE = (1080, 1920)
 
 
 @dataclass(frozen=True)
@@ -89,15 +90,19 @@ class TorchCodecVideoSource:
         device: str = "cpu",
         decode_batch_size: int = 8,
         num_ffmpeg_threads: int = 0,
+        target_size: tuple[int, int] = ANALYSIS_FRAME_SIZE,
     ) -> None:
         if decode_batch_size <= 0:
             raise ValueError("decode_batch_size must be positive")
         if num_ffmpeg_threads < 0:
             raise ValueError("num_ffmpeg_threads must be non-negative")
+        if len(target_size) != 2 or any(dimension <= 0 for dimension in target_size):
+            raise ValueError("target_size must contain positive height and width")
         self._decoder_factory = decoder_factory
         self._device = device
         self._decode_batch_size = decode_batch_size
         self._num_ffmpeg_threads = num_ffmpeg_threads
+        self._target_size = tuple(int(dimension) for dimension in target_size)
 
     def iter_frames(self, video_path: Path) -> Iterator[VideoFrame]:
         if not video_path.is_file():
@@ -125,7 +130,10 @@ class TorchCodecVideoSource:
             for offset in range(len(batch)):
                 frame_index = start + offset
                 video_time_ms = _seconds_to_ms(batch.pts_seconds[offset])
-                frame_tensor = batch.data[offset]
+                frame_tensor = _resize_video_frame_tensor(
+                    batch.data[offset],
+                    self._target_size,
+                )
                 decoded_count += 1
                 yield VideoFrame(
                     frame_index=frame_index,
@@ -147,6 +155,14 @@ class TorchCodecVideoSource:
             return self._decoder_factory(video_path, **decoder_options)
 
         from torchcodec.decoders import VideoDecoder, set_cuda_backend
+
+        # TorchCodec 0.13 only supports decoder transforms on CPU. CUDA decode
+        # remains tensor-resident and is normalized by _resize_video_frame_tensor
+        # after each frame is returned.
+        if not str(self._device).startswith("cuda"):
+            from torchcodec.transforms import Resize
+
+            decoder_options["transforms"] = (Resize(self._target_size),)
 
         if str(self._device).startswith("cuda"):
             # TorchCodec 0.12+ defaults to its faster CUDA backend. On native
@@ -178,6 +194,37 @@ def create_video_source(device: str = "auto") -> TorchCodecVideoSource:
             device = "cpu"
     logger.info("Selected TorchCodec decoder device=%s", device)
     return TorchCodecVideoSource(device=device)
+
+
+def _resize_video_frame_tensor(frame_tensor: Any, size: tuple[int, int]) -> Any:
+    """Enforce the shared HWC uint8 analysis geometry on the source device."""
+
+    if tuple(int(value) for value in frame_tensor.shape[:2]) == size:
+        return frame_tensor
+    import torch
+    from torch.nn import functional
+
+    tensor = (
+        frame_tensor
+        if isinstance(frame_tensor, torch.Tensor)
+        else torch.as_tensor(frame_tensor)
+    )
+    if tensor.ndim != 3 or tensor.shape[-1] != 3:
+        raise ValueError("TorchCodec video frames must be HWC with three channels")
+    resized = functional.interpolate(
+        tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32),
+        size=size,
+        mode="bilinear",
+        align_corners=False,
+        antialias=True,
+    )
+    return (
+        resized.round_()
+        .clamp_(0, 255)
+        .to(dtype=torch.uint8)[0]
+        .permute(1, 2, 0)
+        .contiguous()
+    )
 
 
 def analyze_video(
@@ -463,6 +510,7 @@ def build_scene_observation(
     diagnostic_sink: dict[str, Any] | None = None,
     cost_decision: Any = None,
     skill_detections: Any = None,
+    frame_brightness: float | None = None,
     precomputed_inference: bool = False,
 ) -> SceneObservation | None:
     from .cli import detect_scene
@@ -502,6 +550,7 @@ def build_scene_observation(
                 engine,
                 frame_index=frame_index,
                 video_time_ms=video_time_ms,
+                frame_brightness=frame_brightness,
                 **(
                     {
                         "cost_decision": cost_decision,

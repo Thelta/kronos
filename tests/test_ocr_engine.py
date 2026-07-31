@@ -24,6 +24,7 @@ from kronos_analyzer.ocr_engine import (  # noqa: E402
     OCRBackendConfig,
     OCRPreparedBatch,
     OCRPreparedTensorGroup,
+    OCRRecognitionCrop,
     OCRRun,
     OCRFrameTensor,
     RapidOCREngine,
@@ -31,7 +32,9 @@ from kronos_analyzer.ocr_engine import (  # noqa: E402
     _build_detector_tensor_groups,
     _torch_detector_tensor,
     _ort_runtime_config_from_ocr,
+    _normalize_box,
     _preload_onnxruntime_gpu_dlls,
+    _prepare_scheduled_recognition_tensor,
     _rapidocr_tensorrt_profile,
     _resolve_cuda_enabled,
     _ShapeLoggingOrtSession,
@@ -65,6 +68,118 @@ class FakeEngine:
 
 
 class OCREngineTests(unittest.TestCase):
+    def test_normalize_box_accepts_numpy_detector_points(self) -> None:
+        box = np.asarray(
+            [[10.5, 20.25], [30.0, 20.25], [30.0, 40.0], [10.5, 40.0]],
+            dtype=np.float32,
+        )
+
+        self.assertEqual(
+            _normalize_box(box),
+            [[10.5, 20.25], [30.0, 20.25], [30.0, 40.0], [10.5, 40.0]],
+        )
+
+    def test_scheduled_opencv_preprocessing_uses_stable_bucket_width(self) -> None:
+        import cv2
+
+        crop = np.arange(12 * 40 * 3, dtype=np.uint8).reshape(12, 40, 3)
+        item = OCRRecognitionCrop(
+            crop=crop,
+            source=None,
+            box=None,
+            width=160,
+            aspect_ratio=40 / 12,
+        )
+
+        batch = _prepare_scheduled_recognition_tensor(
+            [item],
+            320,
+            mode="opencv",
+        )
+
+        reference = cv2.resize(crop, (160, 48)).astype(np.float32)
+        reference = (reference.transpose((2, 0, 1)) / 255.0 - 0.5) / 0.5
+        self.assertEqual(batch.shape, (1, 3, 48, 320))
+        np.testing.assert_allclose(batch[0, :, :, :160], reference, rtol=0.0, atol=0.0)
+        np.testing.assert_array_equal(batch[0, :, :, 160:], 0.0)
+
+    def test_scheduled_torch_cpu_preprocessing_matches_shape_and_padding(self) -> None:
+        crop = np.full((24, 80, 3), 255, dtype=np.uint8)
+        item = OCRRecognitionCrop(
+            crop=crop,
+            source=None,
+            box=None,
+            width=160,
+            aspect_ratio=80 / 24,
+        )
+
+        batch = _prepare_scheduled_recognition_tensor(
+            [item],
+            320,
+            mode="torch_two_stage",
+        )
+
+        self.assertEqual(batch.shape, (1, 3, 48, 320))
+        np.testing.assert_allclose(batch[0, :, :, :160], 1.0, rtol=0.0, atol=1e-6)
+        np.testing.assert_array_equal(batch[0, :, :, 160:], 0.0)
+
+    def test_fused_same_frame_batch_matches_individual_sampling(self) -> None:
+        import torch
+
+        frame = torch.arange(96 * 160 * 3, dtype=torch.int64).reshape(96, 160, 3)
+        source = OCRFrameTensor((frame % 256).to(dtype=torch.uint8), "bgr")
+        boxes = (
+            np.asarray([[8, 10], [78, 12], [76, 35], [6, 33]], dtype=np.float32),
+            np.asarray([[42, 48], [142, 46], [144, 76], [44, 78]], dtype=np.float32),
+        )
+        items = [
+            OCRRecognitionCrop(
+                crop=np.empty((24, 72, 3), dtype=np.uint8),
+                source=source,
+                box=box,
+                width=width,
+                aspect_ratio=width / 48.0,
+            )
+            for box, width in zip(boxes, (144, 160), strict=True)
+        ]
+
+        combined = _prepare_scheduled_recognition_tensor(
+            items, 320, mode="torch_fused"
+        )
+        individual = np.concatenate(
+            [
+                _prepare_scheduled_recognition_tensor(
+                    [item], 320, mode="torch_fused"
+                )
+                for item in items
+            ],
+            axis=0,
+        )
+
+        np.testing.assert_allclose(combined, individual, rtol=0.0, atol=1e-6)
+
+    def test_recognition_tensorrt_profile_tracks_configured_scheduler_batch(self) -> None:
+        session = SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="rec_input")]
+        )
+
+        profile = _rapidocr_tensorrt_profile(
+            "rec",
+            session,
+            rec_batch_num=32,
+        )
+
+        self.assertEqual(profile.opt_shapes["rec_input"], (32, 3, 48, 128))
+        self.assertEqual(profile.max_shapes["rec_input"], (32, 3, 48, 1664))
+
+        server_profile = _rapidocr_tensorrt_profile(
+            "rec",
+            session,
+            preset="server",
+            rec_batch_num=16,
+        )
+        self.assertEqual(server_profile.opt_shapes["rec_input"], (8, 3, 48, 320))
+
     def test_shape_logging_session_reports_component_context_and_inputs(self) -> None:
         calls = []
         session = SimpleNamespace(
@@ -131,11 +246,15 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(resolved.rec_model_type, "mobile")
 
     def test_resolve_ocr_backend_config_applies_server_preset(self) -> None:
-        resolved = resolve_ocr_backend_config(OCRBackendConfig(), model_preset="server")
+        resolved = resolve_ocr_backend_config(
+            OCRBackendConfig(rec_batch_num=32, server_rec_batch_num=16),
+            model_preset="server",
+        )
 
         self.assertEqual(resolved.det_model_type, "server")
         self.assertEqual(resolved.cls_model_type, "server")
         self.assertEqual(resolved.rec_model_type, "server")
+        self.assertEqual(resolved.rec_batch_num, 16)
 
     def test_create_ocr_engine_resolves_model_preset_before_building_backend(self) -> None:
         created = create_ocr_engine(model_preset="mobile")
@@ -282,6 +401,8 @@ class OCREngineTests(unittest.TestCase):
             OCRBackendConfig(cls_batch_num=0)
         with self.assertRaisesRegex(ValueError, "recognition batch size"):
             OCRBackendConfig(rec_batch_num=-1)
+        with self.assertRaisesRegex(ValueError, "Server OCR recognition batch size"):
+            OCRBackendConfig(server_rec_batch_num=0)
         with self.assertRaisesRegex(ValueError, "detection batch size"):
             OCRBackendConfig(det_batch_num=0)
         with self.assertRaisesRegex(ValueError, "detection batch size"):
@@ -303,7 +424,10 @@ class OCREngineTests(unittest.TestCase):
         recorded: list[dict[str, object]] = []
         fake_ort.preload_dlls = lambda **kwargs: recorded.append(kwargs)
 
-        with patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+        with (
+            patch.dict(sys.modules, {"onnxruntime": fake_ort}),
+            patch("kronos_analyzer.ort_runtime._GPU_DLL_PRELOAD_COMPLETE", False),
+        ):
             _preload_onnxruntime_gpu_dlls()
 
         self.assertEqual(
@@ -377,9 +501,13 @@ class OCREngineTests(unittest.TestCase):
         )
         self.assertTrue(all(call[2].preferred_provider == "tensorrt" for call in calls))
         expected_shapes = [
-            ((1, 3, 32, 32), (8, 3, 736, 736), (8, 3, 2048, 2048)),
+            (
+                (1, 3, 1088, 1920),
+                (8, 3, 1088, 1920),
+                (8, 3, 1088, 1920),
+            ),
             ((1, 3, 80, 160), (6, 3, 80, 160), (64, 3, 80, 160)),
-            ((1, 3, 48, 32), (8, 3, 48, 320), (16, 3, 48, 2048)),
+            ((1, 3, 48, 32), (8, 3, 48, 128), (16, 3, 48, 1664)),
         ]
         for call, input_name, expected in zip(calls, input_names, expected_shapes, strict=True):
             profile = call[3]

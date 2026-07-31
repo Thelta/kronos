@@ -1,22 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 from importlib import metadata
 import json
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Any, Literal, Mapping, Sequence
 
 
 PreferredProvider = Literal["tensorrt", "cuda", "cpu"]
+CudaDeviceSchedule = Literal["auto", "blocking"]
 ShapeMap = Mapping[str, Sequence[int]]
 logger = logging.getLogger(__name__)
+
+_CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC = 0x04
+_CUDA_DEVICE_SCHEDULE_MASK = 0x07
 
 _WINDOWS_DLL_DIRECTORY_HANDLES: list[Any] = []
 _WINDOWS_DLL_DIRECTORIES: set[str] = set()
 _WINDOWS_TENSORRT_DLL_HANDLES: list[Any] = []
+_GPU_DLL_PRELOAD_LOCK = threading.Lock()
+_GPU_DLL_PRELOAD_COMPLETE = False
+_TENSORRT_RUNTIME_LOCK = threading.Lock()
+_TENSORRT_RUNTIME_PREPARED = False
 _TENSORRT_LIBRARY_DISTRIBUTIONS: tuple[str, ...] = (
     "tensorrt-cu13-libs",
     "tensorrt-cu12-libs",
@@ -40,6 +50,111 @@ class OrtRuntimeConfig:
         if self.cuda_device_id < 0:
             raise ValueError("cuda_device_id must be non-negative")
         object.__setattr__(self, "cache_root", Path(self.cache_root))
+
+
+def configure_cuda_device_schedule(
+    schedule: CudaDeviceSchedule,
+    *,
+    device_ids: Sequence[int] = (0,),
+) -> None:
+    """Select how host threads wait at CUDA synchronization points.
+
+    This must run before TorchCodec, PyTorch, ORT, or TensorRT creates CUDA
+    work. ``auto`` deliberately leaves the CUDA runtime default untouched.
+    """
+
+    if schedule not in ("auto", "blocking"):
+        raise ValueError(f"Unsupported CUDA device schedule: {schedule}")
+    if schedule == "auto":
+        logger.info("Using CUDA automatic device scheduling")
+        return
+
+    normalized_device_ids = tuple(dict.fromkeys(int(value) for value in device_ids))
+    if not normalized_device_ids or any(value < 0 for value in normalized_device_ids):
+        raise ValueError("CUDA schedule device IDs must be non-negative")
+
+    import ctypes
+
+    cudart = _load_packaged_cuda_runtime()
+    previous_device = ctypes.c_int()
+    _check_cuda_runtime_call(
+        cudart,
+        "cudaGetDevice",
+        ctypes.byref(previous_device),
+    )
+    try:
+        for device_id in normalized_device_ids:
+            _check_cuda_runtime_call(cudart, "cudaSetDevice", device_id)
+            _check_cuda_runtime_call(
+                cudart,
+                "cudaSetDeviceFlags",
+                _CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
+            )
+            active_flags = ctypes.c_uint()
+            _check_cuda_runtime_call(
+                cudart,
+                "cudaGetDeviceFlags",
+                ctypes.byref(active_flags),
+            )
+            if active_flags.value & _CUDA_DEVICE_SCHEDULE_MASK != (
+                _CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC
+            ):
+                raise RuntimeError(
+                    "CUDA rejected blocking synchronization for "
+                    f"device {device_id}: flags=0x{active_flags.value:x}"
+                )
+    finally:
+        _check_cuda_runtime_call(
+            cudart,
+            "cudaSetDevice",
+            previous_device.value,
+        )
+
+    logger.info(
+        "Enabled CUDA blocking synchronization devices=%s",
+        normalized_device_ids,
+    )
+
+
+def _load_packaged_cuda_runtime() -> Any:
+    """Load the CUDA runtime shipped beside the installed PyTorch wheel."""
+
+    import ctypes
+
+    _, torch = _lazy_tensor_runtime()
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    candidates = (
+        sorted(torch_lib.glob("cudart64_*.dll"))
+        if os.name == "nt"
+        else sorted(torch_lib.glob("libcudart.so*"))
+    )
+    if not candidates:
+        raise RuntimeError(f"Packaged CUDA runtime is missing from {torch_lib}")
+    cudart = ctypes.CDLL(str(candidates[-1]))
+    cudart.cudaGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    cudart.cudaGetDevice.restype = ctypes.c_int
+    cudart.cudaSetDevice.argtypes = [ctypes.c_int]
+    cudart.cudaSetDevice.restype = ctypes.c_int
+    cudart.cudaSetDeviceFlags.argtypes = [ctypes.c_uint]
+    cudart.cudaSetDeviceFlags.restype = ctypes.c_int
+    cudart.cudaGetDeviceFlags.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+    cudart.cudaGetDeviceFlags.restype = ctypes.c_int
+    cudart.cudaGetErrorString.argtypes = [ctypes.c_int]
+    cudart.cudaGetErrorString.restype = ctypes.c_char_p
+    return cudart
+
+
+def _check_cuda_runtime_call(cudart: Any, name: str, *args: Any) -> None:
+    status = int(getattr(cudart, name)(*args))
+    if status == 0:
+        return
+    raw_message = cudart.cudaGetErrorString(status)
+    message = (
+        raw_message.decode("utf-8", errors="replace")
+        if isinstance(raw_message, bytes)
+        else str(raw_message or "unknown CUDA error")
+    )
+    raise RuntimeError(f"{name} failed with CUDA status {status}: {message}")
 
 
 @dataclass(frozen=True)
@@ -126,8 +241,7 @@ class OrtSessionBinding:
         output_names: Sequence[str] | None = None,
     ) -> list[Any]:
         """Run one contiguous CUDA torch tensor without staging it through NumPy."""
-        import numpy as np
-        import torch
+        np, torch = _lazy_tensor_runtime()
 
         if not isinstance(input_tensor, torch.Tensor) or not input_tensor.is_cuda:
             raise TypeError("run_torch_input requires a CUDA torch.Tensor")
@@ -341,28 +455,37 @@ def preload_onnxruntime_gpu_dlls() -> None:
     for the process rather than mutating ``PATH``; spawned workers run this
     function independently before constructing an ORT session.
     """
-    if os.name == "nt":
+    global _GPU_DLL_PRELOAD_COMPLETE
+    if _GPU_DLL_PRELOAD_COMPLETE:
+        return
+    with _GPU_DLL_PRELOAD_LOCK:
+        if _GPU_DLL_PRELOAD_COMPLETE:
+            return
+        if os.name == "nt":
+            try:
+                _prepare_windows_pytorch_dlls()
+            except RuntimeError as exc:
+                # Keep the CPU path usable in deliberately CPU-only installs. A
+                # GPU request will subsequently resolve to ORT's available
+                # providers and report its normal CUDA/CPU fallback.
+                logger.warning("Unable to prepare PyTorch GPU DLLs: %s", exc)
         try:
-            _prepare_windows_pytorch_dlls()
-        except RuntimeError as exc:
-            # Keep the CPU path usable in deliberately CPU-only installs. A
-            # GPU request will subsequently resolve to ORT's available
-            # providers and report its normal CUDA/CPU fallback.
-            logger.warning("Unable to prepare PyTorch GPU DLLs: %s", exc)
-    try:
-        ort = _import_onnxruntime()
-    except ImportError:
-        return
+            ort = _import_onnxruntime()
+        except ImportError:
+            _GPU_DLL_PRELOAD_COMPLETE = True
+            return
 
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is None:
-        logger.info("onnxruntime.preload_dlls is unavailable; skipping packaged GPU DLL preload")
-        return
-    try:
-        preload(cuda=True, cudnn=True, msvc=True, directory="")
-        logger.info("Preloaded ONNX Runtime GPU DLLs from packaged dependencies")
-    except Exception as exc:
-        logger.warning("Failed to preload ONNX Runtime GPU DLLs: %s", exc)
+        preload = getattr(ort, "preload_dlls", None)
+        if preload is None:
+            logger.info("onnxruntime.preload_dlls is unavailable; skipping packaged GPU DLL preload")
+            _GPU_DLL_PRELOAD_COMPLETE = True
+            return
+        try:
+            preload(cuda=True, cudnn=True, msvc=True, directory="")
+            logger.info("Preloaded ONNX Runtime GPU DLLs from packaged dependencies")
+        except Exception as exc:
+            logger.warning("Failed to preload ONNX Runtime GPU DLLs: %s", exc)
+        _GPU_DLL_PRELOAD_COMPLETE = True
 
 
 def _resolve_provider_configuration(
@@ -521,6 +644,17 @@ def _build_tensorrt_provider_options(
 
 
 def _prepare_tensorrt_runtime() -> None:
+    global _TENSORRT_RUNTIME_PREPARED
+    if _TENSORRT_RUNTIME_PREPARED:
+        return
+    with _TENSORRT_RUNTIME_LOCK:
+        if _TENSORRT_RUNTIME_PREPARED:
+            return
+        _prepare_tensorrt_runtime_once()
+        _TENSORRT_RUNTIME_PREPARED = True
+
+
+def _prepare_tensorrt_runtime_once() -> None:
     preload_onnxruntime_gpu_dlls()
     if os.name != "nt":
         return
@@ -575,7 +709,7 @@ def _prepare_tensorrt_runtime() -> None:
 def _prepare_windows_pytorch_dlls() -> None:
     """Load PyTorch first and register its bundled CUDA 13 DLL directory."""
     try:
-        import torch
+        _, torch = _lazy_tensor_runtime()
     except Exception as exc:
         raise RuntimeError(
             "PyTorch must be importable before ONNX Runtime GPU initialization on Windows"
@@ -687,6 +821,16 @@ def _import_onnxruntime() -> Any:
     import onnxruntime as ort
 
     return ort
+
+
+@lru_cache(maxsize=1)
+def _lazy_tensor_runtime() -> tuple[Any, Any]:
+    """Import NumPy and Torch once for process-local tensor interoperability."""
+
+    import numpy as np
+    import torch
+
+    return np, torch
 
 
 __all__ = [
