@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import gc
 import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tempfile
+import threading
 import unittest
+import weakref
 from unittest.mock import patch
 
 
@@ -38,7 +41,260 @@ class FakeSession:
         return ["output"]
 
 
+class FakeOrtValue:
+    def __init__(self, shape, data_type="tensor(float)"):
+        self._shape = shape
+        self._data_type = data_type
+
+    def shape(self):
+        return self._shape
+
+    def data_type(self):
+        return self._data_type
+
+
+class FakeIOBinding:
+    def __init__(self, outputs):
+        self.outputs = outputs
+        self.input_bindings = []
+        self.output_bindings = []
+        self.events = []
+
+    def bind_input(self, **kwargs):
+        self.input_bindings.append(kwargs)
+
+    def bind_output(self, *args):
+        self.output_bindings.append(args)
+
+    def synchronize_inputs(self):
+        self.events.append("synchronize_inputs")
+
+    def synchronize_outputs(self):
+        self.events.append("synchronize_outputs")
+
+    def get_outputs(self):
+        return self.outputs
+
+    def copy_outputs_to_cpu(self):
+        self.events.append("copy_outputs_to_cpu")
+        return ["cpu-output"]
+
+
+class FakeIOBindingSession(FakeSession):
+    def __init__(self, outputs):
+        super().__init__(["CUDAExecutionProvider", "CPUExecutionProvider"])
+        self.outputs = outputs
+        self.last_binding = None
+
+    def get_inputs(self):
+        return [SimpleNamespace(name="images")]
+
+    def get_outputs(self):
+        return [SimpleNamespace(name=f"output_{index}") for index in range(len(self.outputs))]
+
+    def io_binding(self):
+        self.last_binding = FakeIOBinding(self.outputs)
+        return self.last_binding
+
+    def run_with_iobinding(self, binding):
+        binding.events.append("run")
+
+
+class FakeTensor:
+    is_cuda = True
+    dtype = "float32"
+    shape = (1, 3, 4, 4)
+    device = SimpleNamespace(index=2)
+
+    @staticmethod
+    def is_contiguous():
+        return True
+
+    @staticmethod
+    def data_ptr():
+        return 12345
+
+
+def fake_tensor_runtime():
+    stream = SimpleNamespace(synchronize=lambda: None)
+    torch = SimpleNamespace(
+        Tensor=FakeTensor,
+        float32=FakeTensor.dtype,
+        cuda=SimpleNamespace(current_stream=lambda _device: stream),
+    )
+    np = SimpleNamespace(float32="numpy.float32")
+    return np, torch
+
+
 class OrtRuntimeTests(unittest.TestCase):
+    @staticmethod
+    def _io_binding(outputs):
+        session = FakeIOBindingSession(outputs)
+        binding = ort_runtime.OrtSessionBinding(
+            session=session,
+            model_path=Path("fake.onnx"),
+            model_sha256="fake",
+            active_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+            engine_cache_path=None,
+            timing_cache_path=None,
+        )
+        return binding, session
+
+    def test_cuda_output_path_binds_outputs_on_input_device(self) -> None:
+        binding, session = self._io_binding([FakeOrtValue((1, 10))])
+        tensor = FakeTensor()
+
+        with patch.object(ort_runtime, "_lazy_tensor_runtime", side_effect=fake_tensor_runtime):
+            lease = binding.run_torch_input_cuda_outputs(tensor)
+
+        assert session.last_binding is not None
+        self.assertEqual(
+            session.last_binding.output_bindings,
+            [("output_0", "cuda", 2)],
+        )
+        self.assertEqual(
+            session.last_binding.events,
+            ["synchronize_inputs", "run", "synchronize_outputs"],
+        )
+        self.assertEqual(lease.outputs, tuple(session.outputs))
+        self.assertEqual(lease.output_names, ("output_0",))
+        self.assertEqual(lease.device_id, 2)
+
+    def test_cuda_output_lease_retains_owners_until_release(self) -> None:
+        output = FakeOrtValue((2, 3), "tensor(float16)")
+        binding, session = self._io_binding([output])
+        tensor = FakeTensor()
+        tensor_ref = weakref.ref(tensor)
+        output_ref = weakref.ref(output)
+
+        with patch.object(ort_runtime, "_lazy_tensor_runtime", side_effect=fake_tensor_runtime):
+            lease = binding.run_torch_input_cuda_outputs(tensor)
+        session.outputs = []
+        assert session.last_binding is not None
+        session.last_binding.outputs = []
+        session.last_binding = None
+        del tensor, output
+        gc.collect()
+
+        self.assertIsNotNone(tensor_ref())
+        self.assertIsNotNone(output_ref())
+        lease.release()
+        gc.collect()
+        self.assertIsNone(tensor_ref())
+        self.assertIsNone(output_ref())
+
+    def test_cuda_output_lease_rejects_double_release_and_use_after_release(self) -> None:
+        lease = ort_runtime.OrtCudaOutputLease(
+            outputs=[FakeOrtValue((1,))],
+            output_names=["output"],
+            device_id=0,
+            input_tensor=FakeTensor(),
+            binding=object(),
+        )
+
+        lease.release()
+
+        self.assertTrue(lease.released)
+        with self.assertRaisesRegex(RuntimeError, "has been released"):
+            _ = lease.outputs
+        with self.assertRaisesRegex(RuntimeError, "already been released"):
+            lease.release()
+        with self.assertRaisesRegex(RuntimeError, "has been released"):
+            lease.__enter__()
+
+    def test_cuda_output_lease_estimates_dense_tensor_bytes(self) -> None:
+        lease = ort_runtime.OrtCudaOutputLease(
+            outputs=[
+                FakeOrtValue((2, 3, 4), "tensor(float)"),
+                FakeOrtValue((5,), "tensor(int64)"),
+                FakeOrtValue((1,), "tensor(string)"),
+            ],
+            output_names=["first", "second", "unknown"],
+            device_id=1,
+            input_tensor=FakeTensor(),
+            binding=object(),
+        )
+
+        self.assertEqual(lease.estimated_bytes, 2 * 3 * 4 * 4 + 5 * 8)
+
+    def test_cuda_output_lease_bounds_full_logits_until_release(self) -> None:
+        binding, _session = self._io_binding([FakeOrtValue((1, 4, 8))])
+        with patch.object(ort_runtime, "_lazy_tensor_runtime", side_effect=fake_tensor_runtime):
+            first = binding.run_torch_input_cuda_outputs(FakeTensor())
+            with self.assertRaisesRegex(RuntimeError, "only one in-flight"):
+                binding.run_torch_input_cuda_outputs(FakeTensor())
+            first.release()
+            second = binding.run_torch_input_cuda_outputs(FakeTensor())
+        second.release()
+
+    def test_cuda_output_lease_waits_without_exceeding_bound(self) -> None:
+        binding, _session = self._io_binding([FakeOrtValue((1, 4, 8))])
+        started = threading.Event()
+        acquired = threading.Event()
+        leases = []
+
+        with patch.object(ort_runtime, "_lazy_tensor_runtime", side_effect=fake_tensor_runtime):
+            first = binding.run_torch_input_cuda_outputs(FakeTensor())
+
+            def acquire_second() -> None:
+                started.set()
+                leases.append(
+                    binding.run_torch_input_cuda_outputs(
+                        FakeTensor(), wait_for_output_lease=True
+                    )
+                )
+                acquired.set()
+
+            worker = threading.Thread(target=acquire_second)
+            worker.start()
+            self.assertTrue(started.wait(timeout=1.0))
+            self.assertFalse(acquired.wait(timeout=0.05))
+            first.release()
+            self.assertTrue(acquired.wait(timeout=1.0))
+            worker.join(timeout=1.0)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(leases), 1)
+        leases[0].release()
+
+    def test_cuda_output_compaction_releases_on_success_and_failure(self) -> None:
+        events: list[str] = []
+        lease = ort_runtime.OrtCudaOutputLease(
+            outputs=[FakeOrtValue((1, 2, 3))],
+            output_names=["output"],
+            device_id=0,
+            input_tensor=FakeTensor(),
+            binding=object(),
+            on_release=lambda: events.append("released"),
+        )
+        self.assertEqual(lease.compact(lambda outputs, _device: len(outputs)), 1)
+        self.assertEqual(events, ["released"])
+        self.assertTrue(lease.released)
+
+        failing = ort_runtime.OrtCudaOutputLease(
+            outputs=[FakeOrtValue((1, 2, 3))],
+            output_names=["output"],
+            device_id=0,
+            input_tensor=FakeTensor(),
+            binding=object(),
+        )
+        with self.assertRaisesRegex(ValueError, "compact failed"):
+            failing.compact(
+                lambda _outputs, _device: (_ for _ in ()).throw(ValueError("compact failed"))
+            )
+        self.assertTrue(failing.released)
+
+    def test_legacy_torch_input_path_still_copies_outputs_to_cpu(self) -> None:
+        binding, session = self._io_binding([FakeOrtValue((1, 10))])
+
+        with patch.object(ort_runtime, "_lazy_tensor_runtime", side_effect=fake_tensor_runtime):
+            outputs = binding.run_torch_input(FakeTensor())
+
+        assert session.last_binding is not None
+        self.assertEqual(outputs, ["cpu-output"])
+        self.assertEqual(session.last_binding.output_bindings, [("output_0", "cpu")])
+        self.assertIn("copy_outputs_to_cpu", session.last_binding.events)
+
     def test_cuda_blocking_schedule_configures_unique_devices_and_restores_current(self) -> None:
         import ctypes
 

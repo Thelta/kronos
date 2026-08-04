@@ -234,6 +234,7 @@ def analyze_video(
     raid_skill_analyzer: RaidSkillAnalyzer,
     battle_cost_classifier: BattleCostModelLayer | None = None,
     mobile_ocr_batch_size: int = 8,
+    timer_ctc_policy: str = "shadow",
     analysis_path: Path,
     raid_boss: str = "Decagrammaton: Binah",
     video_source: TorchCodecVideoSource | None = None,
@@ -295,6 +296,7 @@ def analyze_video(
             video_source=video_source or create_video_source(),
             analysis_frame_interval_ms=ANALYSIS_FRAME_INTERVAL_MS,
             mobile_ocr_batch_size=mobile_ocr_batch_size,
+            timer_ctc_policy=timer_ctc_policy,
             pipeline_profiler=pipeline_profiler,
         )
         with profile_span(

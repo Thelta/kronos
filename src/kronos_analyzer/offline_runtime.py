@@ -9,6 +9,7 @@ the reducer.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Executor
 from dataclasses import dataclass
 import time
 from typing import Any, Awaitable, Callable, Generic, Iterable, TypeVar
@@ -241,6 +242,35 @@ async def run_pipeline_tasks(*coroutines: Awaitable[object]) -> tuple[object, ..
         raise
 
 
+async def shutdown_executor(
+    executor: Executor,
+    *,
+    cancel_futures: bool = False,
+) -> None:
+    """Drain a private executor without joining worker threads on the event loop.
+
+    Cancelling an ``asyncio`` wrapper cannot stop work already running in a
+    thread.  The join therefore remains necessary for deterministic ownership,
+    but it must happen on another thread so sibling cancellation and signal
+    handling can continue.
+    """
+
+    shutdown_task = asyncio.create_task(
+        asyncio.to_thread(
+            executor.shutdown,
+            wait=True,
+            cancel_futures=cancel_futures,
+        )
+    )
+    try:
+        await asyncio.shield(shutdown_task)
+    except asyncio.CancelledError:
+        # Preserve executor ownership even if cleanup itself is cancelled. The
+        # join stays off-loop; await it before propagating the cancellation.
+        await asyncio.shield(shutdown_task)
+        raise
+
+
 async def execute_batched(
     items: Iterable[WorkItem[T]],
     *,
@@ -301,4 +331,5 @@ __all__ = [
     "collect_ordered",
     "execute_batched",
     "run_pipeline_tasks",
+    "shutdown_executor",
 ]

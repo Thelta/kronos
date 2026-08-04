@@ -127,10 +127,10 @@ class OCRTensorRTCacheTests(unittest.TestCase):
 
     def test_preparation_skips_complete_caches(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            model_path = Path(temp_dir) / "server-rec.onnx"
+            model_path = Path(temp_dir) / "mobile-rec.onnx"
             model_path.write_bytes(b"model")
             request = OCRTensorRTBuildRequest(
-                preset="server",
+                preset="mobile",
                 component="rec",
                 model_path=model_path,
                 runtime=OrtRuntimeConfig(cache_root=Path(temp_dir) / "cache"),
@@ -139,7 +139,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             with (
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache._BUILD_ORDER",
-                    (("server", "rec"),),
+                    (("mobile", "rec"),),
                 ),
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache.get_available_providers",
@@ -163,10 +163,10 @@ class OCRTensorRTCacheTests(unittest.TestCase):
 
     def test_preparation_aborts_when_worker_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            model_path = Path(temp_dir) / "server-rec.onnx"
+            model_path = Path(temp_dir) / "mobile-rec.onnx"
             model_path.write_bytes(b"model")
             request = OCRTensorRTBuildRequest(
-                preset="server",
+                preset="mobile",
                 component="rec",
                 model_path=model_path,
                 runtime=OrtRuntimeConfig(cache_root=Path(temp_dir) / "cache"),
@@ -175,7 +175,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             with (
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache._BUILD_ORDER",
-                    (("server", "rec"),),
+                    (("mobile", "rec"),),
                 ),
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache.get_available_providers",
@@ -196,7 +196,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(
                     OCRTensorRTPreparationError,
-                    r"(?s)preset=server component=rec.*GPU out of memory",
+                    r"(?s)preset=mobile component=rec.*GPU out of memory",
                 ):
                     prepare_ocr_tensorrt_caches(OCRBackendConfig())
 
@@ -205,7 +205,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             model_path = Path(temp_dir) / "rec.onnx"
             model_path.write_bytes(b"model")
             request = OCRTensorRTBuildRequest(
-                preset="server",
+                preset="mobile",
                 component="rec",
                 model_path=model_path,
                 runtime=OrtRuntimeConfig(cache_root=Path(temp_dir) / "cache"),

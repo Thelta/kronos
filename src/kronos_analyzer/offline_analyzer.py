@@ -28,6 +28,7 @@ from .offline_runtime import (
     BoundedCloseableQueue,
     MessageKey,
     run_pipeline_tasks,
+    shutdown_executor,
 )
 from .pipeline_profiler import (
     PipelineProfiler,
@@ -39,9 +40,10 @@ from .raid_skill_postprocessing import select_stable_raid_skill_x_slots
 from .raid_timer_normalization import resolve_raid_timers
 from .raid_tracker import RaidTracker
 from .schemas import OCRDump, OCRLine
-from .selective_server_pass import (
-    ServerPassResult,
-    apply_server_timer_evidence,
+from .timer_ctc_policy import (
+    accepted_mobile_timer_ctc_candidate,
+    apply_mobile_timer_ctc_evidence,
+    mobile_timer_ctc_decision,
     select_tier1_timer_records,
 )
 from .session_aggregator import SceneObservation
@@ -78,6 +80,18 @@ OCR_RECOGNITION_BUCKET_WIDTHS = (
 )
 OCR_RECOGNITION_MAX_WAIT_FRAMES = 16
 OCR_RECOGNITION_MAX_SOURCE_WIDTH_RATIO = 0.75
+
+
+async def _wait_for_recognition_input_or_decode(
+    input_task: asyncio.Task[Any],
+    decode_task: asyncio.Task[Any],
+) -> None:
+    """Wake recognition on either new GPU work or completed CPU progress."""
+
+    await asyncio.wait(
+        (input_task, decode_task),
+        return_when=asyncio.FIRST_COMPLETED,
+    )
 
 
 @dataclass(slots=True)
@@ -219,19 +233,6 @@ class _FrameResidencyTracker:
             )
 
 
-@dataclass(slots=True)
-class _ServerReplayFrame:
-    key: MessageKey
-    image: Any
-
-
-@dataclass(frozen=True, slots=True)
-class _CompactOCRRun:
-    """OCR evidence without RapidOCR's visualization/full-image closure."""
-
-    dump: OCRDump
-
-
 class _SingleOwnerModelExecutor:
     """Create, invoke, and destroy one model entirely on one worker thread."""
 
@@ -278,7 +279,7 @@ class _SingleOwnerModelExecutor:
                 self._executor,
                 self._release,
             )
-        self._executor.shutdown(wait=True, cancel_futures=False)
+        await shutdown_executor(self._executor, cancel_futures=False)
 
     def _release(self) -> None:
         model = self._local.model
@@ -324,7 +325,7 @@ class _ConcurrentSharedModelExecutor:
         )
 
     async def close(self) -> None:
-        self._executor.shutdown(wait=True, cancel_futures=False)
+        await shutdown_executor(self._executor, cancel_futures=False)
 
 
 @dataclass(slots=True)
@@ -561,9 +562,10 @@ def analyze_offline_core(
     video_source: Any,
     analysis_frame_interval_ms: int,
     mobile_ocr_batch_size: int = 8,
+    timer_ctc_policy: str = "shadow",
     pipeline_profiler: PipelineProfiler | None = None,
 ) -> Any:
-    """Run mobile evidence, batched models, selective server OCR, final reduce."""
+    """Run mobile evidence, batched models, and final ordered reduction."""
 
     from .video import VideoAnalysisResult
 
@@ -572,6 +574,8 @@ def analyze_offline_core(
         analysis_store.output_path.parent
         / f".{analysis_store.output_path.name}.evidence"
     )
+    if timer_ctc_policy not in {"off", "shadow", "active"}:
+        raise ValueError("timer_ctc_policy must be off, shadow, or active")
     checkpoint = MobileEvidenceCheckpoint(
         checkpoint_dir,
         CheckpointIdentity(
@@ -579,20 +583,17 @@ def analyze_offline_core(
             source_video_path=str(video_path.expanduser().resolve()),
             policy_fingerprint=policy_fingerprint(
                 {
-                    "ocr_primary": "mobile",
-                    "character_select_server": "mobile_positive_only",
-                    "timer_server_tiers": [
-                        "held_previous",
-                        "pre_start_unresolved",
-                    ],
+                    "ocr_primary": "mobile_only",
+                    "timer_ctc_policy": timer_ctc_policy,
                     "analysis_frame_interval_ms": analysis_frame_interval_ms,
                     "mobile_ocr_batch_size": mobile_ocr_batch_size,
-                    "mobile_ocr_pipeline_version": 4,
+                    "mobile_ocr_pipeline_version": 6,
                 }
             ),
         ),
     )
     timer_arena = TimerCropArena(checkpoint_dir)
+    mobile_timer_candidates: dict[MessageKey, Any] = {}
     with profile_span(pipeline_profiler, "phase", "mobile"):
         (
             frames,
@@ -610,68 +611,66 @@ def analyze_offline_core(
             raid_tracker=raid_tracker,
             timer_arena=timer_arena,
             mobile_ocr_batch_size=mobile_ocr_batch_size,
+            timer_ctc_policy=timer_ctc_policy,
+            timer_ctc_evidence=mobile_timer_candidates,
             pipeline_profiler=pipeline_profiler,
         )
     _release_torch_cuda_cache("after_mobile")
 
-    with profile_span(pipeline_profiler, "service", "timer.provisional_normalize"):
-        provisional = resolve_raid_timers(
-            provisional_observations,
-            timer_max_ms=raid_tracker.timer_max_ms,
-        )
-    timer_requests = select_tier1_timer_records(provisional, timer_arena)
-    character_keys = [
-        frame.key for frame in frames if getattr(frame.detection, "scene", None) == "character_select"
-    ]
-    if timer_requests or character_keys:
-        try:
-            with profile_span(pipeline_profiler, "phase", "server"):
-                server = asyncio.run(
-                    _run_async_selective_server_pass(
-                        engine=engine,
-                        timer_requests=timer_requests,
-                        timer_arena=timer_arena,
-                        character_select_keys=character_keys,
-                        frames=frames,
-                        video_path=video_path,
-                        video_source=video_source,
-                        process_character_select=_server_character_select_processor(
-                            engine
-                        ),
-                        pipeline_profiler=pipeline_profiler,
-                    )
+    accepted_timer_ctc = {
+        key: accepted
+        for key, candidates in mobile_timer_candidates.items()
+        if (accepted := accepted_mobile_timer_ctc_candidate(candidates)) is not None
+    }
+    logger.info(
+        "Mobile timer CTC policy=%s requested=%d accepted=%d",
+        timer_ctc_policy,
+        len(mobile_timer_candidates),
+        len(accepted_timer_ctc),
+    )
+    for key, candidates in sorted(mobile_timer_candidates.items()):
+        accepted, decision = mobile_timer_ctc_decision(candidates)
+        logger.info(
+            "Mobile timer CTC frame=%d policy=%s decision=%s candidate=%s "
+            "mean_emission=%s log_margin=%s",
+            key.frame_index,
+            timer_ctc_policy,
+            decision,
+            accepted.text if accepted is not None else (
+                candidates[0].text if candidates else None
+            ),
+            (
+                round(candidates[0].mean_emission_probability, 6)
+                if candidates
+                else None
+            ),
+            (
+                round(
+                    candidates[0].log_probability
+                    - candidates[1].log_probability,
+                    6,
                 )
-        finally:
-            unload = getattr(engine, "unload", None)
-            if callable(unload):
-                logger.info("Unloading server OCR preset on orchestration thread")
-                unload()
-                logger.info("Unloaded server OCR preset")
-            _release_torch_cuda_cache("after_server")
-    else:
-        server = ServerPassResult({}, {}, {}, {}, {})
-
-    observations = _apply_server_character_evidence(
-        provisional_observations,
-        reduced_by_key,
-        server.character_select_runs,
-        server.character_select_results,
-    )
-    # The server candidate overlay is explicit evidence for final whole-timeline
-    # normalization.  VideoAnalysisStore performs the canonical atomic
-    # normalization after its writer closes.
-    observations = list(
-        apply_server_timer_evidence(
-            observations, server.timer_lines, stream_id=stream_id
+                if len(candidates) > 1
+                else None
+            ),
         )
-    )
+    if timer_ctc_policy == "active":
+        provisional_observations = list(
+            apply_mobile_timer_ctc_evidence(
+                provisional_observations,
+                mobile_timer_candidates,
+                stream_id=stream_id,
+            )
+        )
+
+    observations = provisional_observations
+    # Timer evidence is mobile-only. VideoAnalysisStore performs the canonical
+    # atomic normalization after its writer closes.
     with profile_span(pipeline_profiler, "phase", "final_persist"):
         _persist_reduced_evidence(
             frames,
             observations=observations,
             reduced_by_key=reduced_by_key,
-            server_character_runs=server.character_select_runs,
-            server_timer_lines=server.timer_lines,
             persist=analysis_store,
         )
     selection = select_stable_raid_skill_x_slots(
@@ -701,6 +700,8 @@ def _run_or_restore_mobile_pass(
     raid_tracker: RaidTracker,
     timer_arena: TimerCropArena,
     mobile_ocr_batch_size: int = 8,
+    timer_ctc_policy: str = "off",
+    timer_ctc_evidence: dict[MessageKey, Any] | None = None,
     pipeline_profiler: PipelineProfiler | None = None,
 ) -> tuple[
     list[_Frame],
@@ -814,6 +815,10 @@ def _run_or_restore_mobile_pass(
         ocr_assemble_executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="kronos-ocr-assemble",
+        )
+        ocr_recognition_decode_executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="kronos-ocr-ctc-decode",
         )
         detector_owner = _ConcurrentSharedModelExecutor(
             name="kronos-mobile-ocr-detector",
@@ -1124,6 +1129,13 @@ def _run_or_restore_mobile_pass(
                     "merge_recognition_batch",
                 )
             )
+            supports_split_decode = supports_scheduler and all(
+                callable(getattr(staged_engine, name, None))
+                for name in (
+                    "infer_scheduled_crops",
+                    "decode_scheduled_recognition",
+                )
+            )
             pending: dict[int, _PendingRecognitionEnvelope] = {}
             pending_order: deque[int] = deque()
             buckets: dict[int, deque[_ScheduledRecognitionCrop]] = {
@@ -1134,6 +1146,33 @@ def _run_or_restore_mobile_pass(
             limits = _recognition_bucket_limits(
                 int(getattr(staged_engine, "recognition_batch_size", 16))
             )
+            decode_tasks: deque[
+                tuple[asyncio.Task[Any], list[_ScheduledRecognitionCrop], float]
+            ] = deque()
+            classified_get_task: asyncio.Task[Any] | None = None
+
+            async def collect_decoded(*, force: bool, one: bool = False) -> None:
+                """Apply completed CPU decodes in GPU-submission order."""
+
+                while decode_tasks:
+                    task, items, started = decode_tasks[0]
+                    if not force and not task.done():
+                        return
+                    decode_tasks.popleft()
+                    results = await task
+                    if len(results) != len(items):
+                        raise ValueError("OCR scheduler returned a different crop count")
+                    elapsed = loop.time() - started
+                    counts: dict[int, int] = {}
+                    for item, result in zip(items, results, strict=True):
+                        state = pending[item.envelope_id]
+                        state.results[item.crop_index] = result
+                        counts[item.envelope_id] = counts.get(item.envelope_id, 0) + 1
+                    for envelope_id, count in counts.items():
+                        pending[envelope_id].rec_seconds += elapsed * count / len(items)
+                    await publish_completed()
+                    if one:
+                        return
 
             async def publish_completed() -> None:
                 while pending_order:
@@ -1192,31 +1231,70 @@ def _run_or_restore_mobile_pass(
                 while True:
                     dispatch = next_dispatch(force=force)
                     if dispatch is None:
-                        return
+                        break
                     width, items, reason = dispatch
                     started = loop.time()
                     anchor = pending[items[0].envelope_id].envelope.work
+                    profile_args = {
+                        "bucket_width": width,
+                        "crops": len(items),
+                        "flush_reason": reason,
+                        "occupancy": round(len(items) / limits[width], 4),
+                        "useful_width": sum(item.payload.width for item in items),
+                        "padded_width": width * len(items),
+                        "oldest_age_frames": seen_frames - items[0].arrival_frame,
+                    }
+                    if supports_split_decode:
+                        # Two compact CPU decode submissions may be outstanding.
+                        # Full CUDA logits have already been compacted and released
+                        # before infer_scheduled_crops returns, so this limit bounds
+                        # CPU work without retaining additional device outputs.
+                        if len(decode_tasks) >= 2:
+                            await collect_decoded(force=True, one=True)
+                        inference = await checked_ocr_stage(
+                            "recognize",
+                            anchor,
+                            recognition_owner.call(
+                                lambda owner, items=items, width=width: (
+                                    owner.infer_scheduled_crops(
+                                        [item.payload for item in items],
+                                        bucket_width=width,
+                                        model_preset="mobile",
+                                    )
+                                ),
+                                profile_name="ocr.recognize",
+                                profile_args=profile_args,
+                            ),
+                        )
+                        task = asyncio.create_task(
+                            checked_ocr_stage(
+                                "recognize_decode",
+                                anchor,
+                                run_profiled_executor(
+                                    ocr_recognition_decode_executor,
+                                    lambda inference=inference: staged_engine.decode_scheduled_recognition(
+                                        inference,
+                                        model_preset="mobile",
+                                    ),
+                                    profiler=pipeline_profiler,
+                                    name="ocr.recognize_decode",
+                                    args=profile_args,
+                                ),
+                            )
+                        )
+                        decode_tasks.append((task, items, started))
+                        continue
                     results = await checked_ocr_stage(
                         "recognize",
                         anchor,
                         recognition_owner.call(
-                            lambda owner, items=items, width=width: (
-                                owner.recognize_scheduled_crops(
-                                    [item.payload for item in items],
-                                    bucket_width=width,
-                                    model_preset="mobile",
-                                )
+                            lambda owner, items=items, width=width: owner.recognize_scheduled_crops(
+                                [item.payload for item in items],
+                                bucket_width=width,
+                                model_preset="mobile",
                             ),
                             profile_name="ocr.recognize",
-                            profile_args={
-                                "bucket_width": width,
-                                "crops": len(items),
-                                "flush_reason": reason,
-                                "occupancy": round(len(items) / limits[width], 4),
-                                "useful_width": sum(item.payload.width for item in items),
-                                "padded_width": width * len(items),
-                                "oldest_age_frames": seen_frames - items[0].arrival_frame,
-                            },
+                            profile_args=profile_args,
                         ),
                     )
                     if len(results) != len(items):
@@ -1249,13 +1327,32 @@ def _run_or_restore_mobile_pass(
                             },
                         )
                     await publish_completed()
+                await collect_decoded(force=False)
 
             try:
                 while True:
-                    envelope = await ocr_classified_queue.get()
+                    if classified_get_task is None:
+                        classified_get_task = asyncio.create_task(
+                            ocr_classified_queue.get()
+                        )
+                    if decode_tasks:
+                        # A completed compact decode is itself a source of
+                        # downstream progress. Waiting only for another
+                        # classified envelope can deadlock when frame residency
+                        # is full and publishing this decode is what releases it.
+                        await _wait_for_recognition_input_or_decode(
+                            classified_get_task,
+                            decode_tasks[0][0],
+                        )
+                        await collect_decoded(force=False)
+                        if not classified_get_task.done():
+                            continue
+                    envelope = await classified_get_task
+                    classified_get_task = None
                     if envelope is None:
                         if supports_scheduler:
                             await dispatch_ready(force=True)
+                            await collect_decoded(force=True)
                             await publish_completed()
                             if pending:
                                 raise RuntimeError(
@@ -1366,6 +1463,19 @@ def _run_or_restore_mobile_pass(
                         _MobileOCRStageEnvelope(envelope.work, payload)
                     )
             finally:
+                if classified_get_task is not None:
+                    classified_get_task.cancel()
+                    await asyncio.gather(
+                        classified_get_task,
+                        return_exceptions=True,
+                    )
+                for task, _items, _started in decode_tasks:
+                    task.cancel()
+                if decode_tasks:
+                    await asyncio.gather(
+                        *(task for task, _items, _started in decode_tasks),
+                        return_exceptions=True,
+                    )
                 await ocr_recognized_queue.close()
 
         async def assemble_and_publish_mobile_ocr() -> None:
@@ -1486,7 +1596,7 @@ def _run_or_restore_mobile_pass(
                 await skill_input.close()
                 await plan_queue.close()
                 await timer_writer.queue.close()
-                executor.shutdown(wait=True, cancel_futures=False)
+                await shutdown_executor(executor, cancel_futures=False)
 
         async def reduce_complete_frames() -> None:
             nonlocal skill_count
@@ -1521,8 +1631,6 @@ def _run_or_restore_mobile_pass(
                             tracker=reduce_tracker,
                             cost_by_key=cost_by_key,
                             skills_by_key=skills_by_key,
-                            server_character_runs={},
-                            server_timer_lines={},
                             persist=None,
                             materialized_images={
                                 frame.frame_index: complete.plan.image
@@ -1583,12 +1691,50 @@ def _run_or_restore_mobile_pass(
             await detector_owner.close()
             await classification_owner.close()
             await recognition_owner.close()
-            ocr_prepare_executor.shutdown(wait=True, cancel_futures=False)
-            ocr_postprocess_executor.shutdown(wait=True, cancel_futures=False)
-            ocr_assemble_executor.shutdown(wait=True, cancel_futures=False)
+            await shutdown_executor(ocr_prepare_executor, cancel_futures=False)
+            await shutdown_executor(ocr_postprocess_executor, cancel_futures=False)
+            await shutdown_executor(ocr_assemble_executor, cancel_futures=False)
+            await shutdown_executor(
+                ocr_recognition_decode_executor,
+                cancel_futures=False,
+            )
 
     try:
         asyncio.run(run_pass())
+        if timer_ctc_policy != "off" and timer_ctc_evidence is not None:
+            with profile_span(
+                pipeline_profiler,
+                "service",
+                "timer.mobile_ctc_refine",
+            ):
+                provisional = resolve_raid_timers(
+                    observations,
+                    timer_max_ms=raid_tracker.timer_max_ms,
+                )
+                requests = select_tier1_timer_records(provisional, timer_arena)
+                recognize_timer = getattr(engine, "recognize_timer_crops", None)
+                if requests and callable(recognize_timer):
+                    crops = [
+                        timer_arena.read(record_id)
+                        for _, record_id, _ in requests
+                    ]
+                    candidates = recognize_timer(
+                        crops,
+                        timer_max_ms=raid_tracker.timer_max_ms,
+                        model_preset="mobile",
+                    )
+                    if len(candidates) != len(requests):
+                        raise ValueError(
+                            "mobile timer CTC recognizer returned a different result count"
+                        )
+                    timer_ctc_evidence.update(
+                        {
+                            key: evidence
+                            for (key, _record_id, _reason), evidence in zip(
+                                requests, candidates, strict=True
+                            )
+                        }
+                    )
     finally:
         unload = getattr(engine, "unload", None)
         if callable(unload):
@@ -2271,9 +2417,6 @@ def _ordered_reduce(
     tracker: RaidTracker,
     cost_by_key: dict[MessageKey, Any],
     skills_by_key: dict[MessageKey, Any],
-    server_character_runs: dict[MessageKey, Any],
-    server_character_results: dict[MessageKey, Any] | None = None,
-    server_timer_lines: dict[MessageKey, OCRLine],
     persist: Any | None,
     materialized_images: dict[int, Any] | None = None,
     frame_brightness_by_key: dict[MessageKey, float | None] | None = None,
@@ -2282,7 +2425,6 @@ def _ordered_reduce(
     from .video import build_scene_observation, build_video_analysis_event
 
     observations: list[SceneObservation] = []
-    server_character_results = server_character_results or {}
     skill_count = 0
     if materialized_images is None:
         raise ValueError("ordered reduction requires bounded in-flight frame pixels")
@@ -2294,39 +2436,9 @@ def _ordered_reduce(
         assert frame.dump is not None
         scene = getattr(frame.detection, "scene", None)
         dump = frame.dump
-        model_preset = None
-        server_character = server_character_runs.get(frame.key)
-        if scene == "character_select" and server_character is not None:
-            dump = server_character.dump
-            model_preset = "server"
-        server_timer = server_timer_lines.get(frame.key)
-        if scene == "raid" and server_timer is not None:
-            dump = _replace_timer_line(dump, server_timer)
         diagnostics: dict[str, Any] = {}
         if scene is None:
             observation = None
-        elif scene == "character_select" and server_character is None:
-            observation = SceneObservation(
-                frame_index=frame.frame_index,
-                video_time_ms=frame.video_time_ms,
-                scene="character_select",
-                students=[],
-            )
-        elif scene == "character_select":
-            students, star_results = server_character_results[frame.key]
-            observation = SceneObservation(
-                frame_index=frame.frame_index,
-                video_time_ms=frame.video_time_ms,
-                scene="character_select",
-                students=students,
-            )
-            from .analysis_diagnostics import build_character_select_diagnostics
-
-            diagnostics.update(
-                build_character_select_diagnostics(
-                    dump, star_results=star_results
-                )
-            )
         else:
             if image is None:
                 raise RuntimeError(
@@ -2341,7 +2453,7 @@ def _ordered_reduce(
                 image_stem=Path(frame.image_name).stem,
                 detected_scene=scene,
                 raid_tracker=tracker,
-                model_preset=model_preset,
+                model_preset="mobile",
                 diagnostic_sink=diagnostics,
                 cost_decision=cost_by_key.get(frame.key),
                 skill_detections=skills_by_key.get(frame.key, ()),
@@ -2370,14 +2482,6 @@ def _ordered_reduce(
                         "offline_cross_frame_microbatch"
                         if frame.key in skills_by_key
                         else "named_anchor_roi_unresolved"
-                    ),
-                },
-                "server_timer": {
-                    "candidate": server_timer is not None,
-                    "candidate_reason": (
-                        "tier1_provisional_timer_resolution"
-                        if server_timer is not None
-                        else "not_tier1_or_no_preserved_crop"
                     ),
                 },
             }
@@ -2412,14 +2516,8 @@ def _ordered_reduce(
             detection_payload["ocr_provenance"] = {
                 **(frame.ocr_provenance or {}),
                 "primary_preset": "mobile",
-                "server_selected": bool(server_character or server_timer),
-                "server_selection_reason": (
-                    "mobile_positive_character_select"
-                    if server_character
-                    else "tier1_provisional_timer_resolution"
-                    if server_timer
-                    else None
-                ),
+                "server_selected": False,
+                "server_selection_reason": None,
             }
             persist.append_event(
                 frame_index=frame.frame_index,
@@ -2456,227 +2554,11 @@ def _ordered_reduce(
     return observations, skill_count
 
 
-async def _run_async_selective_server_pass(
-    *,
-    engine: Any,
-    timer_requests: tuple[tuple[MessageKey, int, str], ...],
-    timer_arena: TimerCropArena,
-    character_select_keys: list[MessageKey],
-    frames: list[_Frame],
-    video_path: Path,
-    video_source: Any,
-    process_character_select: Any,
-    pipeline_profiler: PipelineProfiler | None = None,
-) -> ServerPassResult:
-    """Bounded server timer/character pass with one server-preset owner."""
-
-    replay_queue = BoundedCloseableQueue[_ServerReplayFrame](
-        2, name="server_replay", profiler=pipeline_profiler
-    )
-    character_keys = tuple(sorted(set(character_select_keys)))
-    metadata_by_index = {frame.frame_index: frame for frame in frames}
-    timer_lines: dict[MessageKey, OCRLine] = {}
-    character_runs: dict[MessageKey, Any] = {}
-    character_results: dict[MessageKey, Any] = {}
-
-    async def replay_selected_frames() -> None:
-        wanted_keys = iter(character_keys)
-        wanted = next(wanted_keys, None)
-        if wanted is None:
-            await replay_queue.close()
-            return
-        reader = _AsyncVideoReader(
-            video_source,
-            video_path,
-            profiler=pipeline_profiler,
-        )
-        try:
-            while wanted is not None:
-                source = await reader.next()
-                if source is None:
-                    raise RuntimeError(
-                        f"video replay ended before server frame {wanted}"
-                    )
-                if source.frame_index < wanted.frame_index:
-                    continue
-                if source.frame_index > wanted.frame_index:
-                    raise RuntimeError(
-                        f"video replay is missing sampled frame {wanted.frame_index}"
-                    )
-                metadata = metadata_by_index.get(wanted.frame_index)
-                if metadata is None or metadata.key != wanted:
-                    raise KeyError(f"server replay requested unknown frame {wanted}")
-                if (
-                    source.video_time_ms != metadata.video_time_ms
-                    or source.image_name != metadata.image_name
-                ):
-                    raise ValueError(
-                        f"video replay metadata mismatch at frame {wanted.frame_index}"
-                    )
-                image = await reader.materialize(source)
-                await replay_queue.put(_ServerReplayFrame(wanted, image))
-                wanted = next(wanted_keys, None)
-        finally:
-            await reader.close()
-            await replay_queue.close()
-
-    async def server_owner() -> None:
-        executor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="kronos-server-ocr",
-        )
-        try:
-            for start in range(0, len(timer_requests), 16):
-                request_batch = timer_requests[start : start + 16]
-
-                def recognize_timer_batch() -> list[OCRLine]:
-                    crops = [
-                        timer_arena.read(record_id)
-                        for _, record_id, _ in request_batch
-                    ]
-                    return list(
-                        engine.recognize_crops(
-                            crops,
-                            profile="digits",
-                            model_preset="server",
-                        )
-                    )
-
-                lines = await run_profiled_executor(
-                    executor,
-                    recognize_timer_batch,
-                    profiler=pipeline_profiler,
-                    name="server.timer_recognition",
-                    args={"crops": len(request_batch)},
-                )
-                if len(lines) != len(request_batch):
-                    raise ValueError(
-                        "server timer recognizer returned a different result count"
-                    )
-                timer_lines.update(
-                    {
-                        key: line
-                        for (key, _, _), line in zip(
-                            request_batch,
-                            lines,
-                            strict=True,
-                        )
-                    }
-                )
-
-            while True:
-                replayed = await replay_queue.get()
-                if replayed is None:
-                    return
-
-                def process_character() -> tuple[Any, Any]:
-                    run = engine.run(
-                        replayed.image,
-                        (
-                            f"{replayed.key.stream_id}.frame_"
-                            f"{replayed.key.frame_index:06d}.png"
-                        ),
-                        model_preset="server",
-                    )
-                    result = process_character_select(
-                        replayed.key,
-                        replayed.image,
-                        run,
-                    )
-                    # OCRRun's visualization callback closes over RapidOCR's
-                    # full result, which includes the source frame and large
-                    # intermediate arrays. Only the dump is staged.
-                    compact_run = _CompactOCRRun(run.dump)
-                    del run
-                    return compact_run, result
-
-                run, result = await run_profiled_executor(
-                    executor,
-                    process_character,
-                    profiler=pipeline_profiler,
-                    name="server.character_frame",
-                    args={"frame_index": replayed.key.frame_index},
-                )
-                character_runs[replayed.key] = run
-                character_results[replayed.key] = result
-                del replayed
-        finally:
-            executor.shutdown(wait=True, cancel_futures=False)
-
-    await run_pipeline_tasks(replay_selected_frames(), server_owner())
-    return ServerPassResult(
-        timer_lines=timer_lines,
-        character_select_runs=character_runs,
-        character_select_results=character_results,
-        timer_selection_reasons={
-            key: reason for key, _, reason in timer_requests
-        },
-        character_select_selection_reasons={
-            key: "mobile_positive_character_select"
-            for key in character_keys
-        },
-    )
-
-
-def _server_character_select_processor(engine: Any):
-    from .character_select import extract_students
-    from .config import CHARACTER_SELECT_CONFIG
-
-    def process(key: MessageKey, image: Any, run: Any):
-        return extract_students(
-            dump=run.dump,
-            image_array=image,
-            image_stem=f"{key.stream_id}.frame_{key.frame_index:06d}",
-            output_dir=None,
-            engine=engine,
-            config=CHARACTER_SELECT_CONFIG,
-            model_preset="server",
-        )
-
-    return process
-
-
-def _apply_server_character_evidence(
-    observations: list[SceneObservation],
-    reduced_by_key: dict[MessageKey, _ReducedEvidence],
-    server_runs: dict[MessageKey, Any],
-    server_results: dict[MessageKey, Any],
-) -> list[SceneObservation]:
-    from .analysis_diagnostics import build_character_select_diagnostics
-
-    by_frame = {observation.frame_index: observation for observation in observations}
-    for key, run in server_runs.items():
-        students, star_results = server_results[key]
-        observation = SceneObservation(
-            frame_index=key.frame_index,
-            video_time_ms=reduced_by_key[key].observation.video_time_ms
-            if reduced_by_key[key].observation is not None
-            else 0,
-            scene="character_select",
-            students=students,
-        )
-        diagnostics = build_character_select_diagnostics(
-            run.dump,
-            star_results=star_results,
-        )
-        current = reduced_by_key[key]
-        reduced_by_key[key] = _ReducedEvidence(
-            observation=observation,
-            dump=run.dump,
-            diagnostics=diagnostics,
-            detections=current.detections,
-        )
-        by_frame[key.frame_index] = observation
-    return [by_frame[index] for index in sorted(by_frame)]
-
-
 def _persist_reduced_evidence(
     frames: list[_Frame],
     *,
     observations: list[SceneObservation],
     reduced_by_key: dict[MessageKey, _ReducedEvidence],
-    server_character_runs: dict[MessageKey, Any],
-    server_timer_lines: dict[MessageKey, OCRLine],
     persist: Any,
 ) -> None:
     from .video import build_video_analysis_event
@@ -2688,23 +2570,7 @@ def _persist_reduced_evidence(
         reduced = reduced_by_key[frame.key]
         observation = observation_by_frame.get(frame.frame_index)
         dump = reduced.dump
-        if frame.key in server_character_runs:
-            dump = server_character_runs[frame.key].dump
-        server_timer = server_timer_lines.get(frame.key)
-        if server_timer is not None:
-            dump = _replace_timer_line(dump, server_timer)
         diagnostics = dict(reduced.diagnostics)
-        if getattr(frame.detection, "scene", None) == "raid":
-            provenance = dict(diagnostics.get("inference_provenance") or {})
-            provenance["server_timer"] = {
-                "candidate": server_timer is not None,
-                "candidate_reason": (
-                    "tier1_provisional_timer_resolution"
-                    if server_timer is not None
-                    else "not_tier1_or_no_preserved_crop"
-                ),
-            }
-            diagnostics["inference_provenance"] = provenance
         payload = (
             build_video_analysis_event(
                 observation=observation,
@@ -2720,16 +2586,8 @@ def _persist_reduced_evidence(
         detection_payload["ocr_provenance"] = {
             **(frame.ocr_provenance or {}),
             "primary_preset": "mobile",
-            "server_selected": bool(
-                frame.key in server_character_runs or server_timer is not None
-            ),
-            "server_selection_reason": (
-                "mobile_positive_character_select"
-                if frame.key in server_character_runs
-                else "tier1_provisional_timer_resolution"
-                if server_timer is not None
-                else None
-            ),
+            "server_selected": False,
+            "server_selection_reason": None,
         }
         persist.append_event(
             frame_index=frame.frame_index,
@@ -2780,73 +2638,6 @@ def _fresh_tracker(
         profiler=profiler,
         profile_category=profile_category,
     )
-
-
-def _replace_timer_line(dump: OCRDump, server: OCRLine) -> OCRDump:
-    current = find_timer_line(dump.lines)
-    if current is None:
-        return dump
-    lines = [
-        OCRLine(server.text, server.score, line.box)
-        if line is current
-        else line
-        for line in dump.lines
-    ]
-    return OCRDump(
-        image=dump.image,
-        line_count=len(lines),
-        combined_text="\n".join(line.text for line in lines),
-        lines=lines,
-    )
-
-
-def _iter_replayed_frames(
-    frames: list[_Frame],
-    *,
-    video_path: Path,
-    video_source: Any,
-    materialize_indices: set[int],
-    selected_indices: set[int] | None = None,
-) -> Iterator[tuple[_Frame, Any | None]]:
-    """Replay compact metadata in order while materializing selected pixels only."""
-
-    by_index = {frame.frame_index: frame for frame in frames}
-    if len(by_index) != len(frames):
-        raise ValueError("sampled frame metadata contains duplicate frame indices")
-    selected = set(by_index) if selected_indices is None else set(selected_indices)
-    unknown = selected - set(by_index)
-    if unknown:
-        raise KeyError(f"replay requested unknown sampled frames: {sorted(unknown)[:5]}")
-    expected = iter(sorted(selected))
-    wanted = next(expected, None)
-    yielded = 0
-    for source_frame in video_source.iter_frames(video_path):
-        if wanted is None:
-            break
-        if source_frame.frame_index < wanted:
-            continue
-        if source_frame.frame_index > wanted:
-            raise RuntimeError(f"video replay is missing sampled frame {wanted}")
-        metadata = by_index[wanted]
-        if (
-            source_frame.video_time_ms != metadata.video_time_ms
-            or source_frame.image_name != metadata.image_name
-        ):
-            raise ValueError(f"video replay metadata mismatch at frame {wanted}")
-        image = (
-            source_frame.materialize_image()
-            if wanted in materialize_indices
-            else None
-        )
-        yield metadata, image
-        yielded += 1
-        wanted = next(expected, None)
-    if wanted is not None:
-        raise RuntimeError(f"video replay ended before sampled frame {wanted}")
-    if yielded != len(selected):
-        raise RuntimeError(
-            f"video replay yielded {yielded} frames; expected {len(selected)}"
-        )
 
 
 class _AsyncVideoReader:
@@ -2910,7 +2701,7 @@ class _AsyncVideoReader:
         if self._profiler is not None and self._decode_profile_events:
             self._profiler.complete_batch(self._decode_profile_events)
             self._decode_profile_events = []
-        self._executor.shutdown(wait=True, cancel_futures=False)
+        await shutdown_executor(self._executor, cancel_futures=False)
 
     def _next_sync(self) -> Any | None:
         if self._iterator is None:
@@ -2939,33 +2730,6 @@ class _AsyncVideoReader:
         close = getattr(self._iterator, "close", None)
         if callable(close):
             close()
-
-
-class _ReplayCursor:
-    """One-frame-at-a-time adapter for the server OCR callback boundary."""
-
-    def __init__(self, frames: Iterator[tuple[_Frame, Any | None]]):
-        self._frames = frames
-
-    def get(self, key: MessageKey) -> Any:
-        try:
-            frame, image = next(self._frames)
-        except StopIteration as exc:
-            raise RuntimeError(f"video replay ended before server frame {key}") from exc
-        if frame.key != key:
-            raise RuntimeError(
-                f"server replay order mismatch: expected {key}, received {frame.key}"
-            )
-        if image is None:
-            raise RuntimeError(f"server replay did not materialize frame {key}")
-        return image
-
-    def require_exhausted(self) -> None:
-        try:
-            frame, _ = next(self._frames)
-        except StopIteration:
-            return
-        raise RuntimeError(f"server replay contains unexpected frame {frame.key}")
 
 
 def _dump_payload(dump: OCRDump) -> dict[str, Any]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import sys
 import tempfile
@@ -8,7 +9,6 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-import weakref
 
 import numpy as np
 
@@ -30,13 +30,12 @@ from kronos_analyzer.offline_analyzer import (
     _release_torch_cuda_cache,
     _SingleOwnerModelExecutor,
     _SkillFrameWork,
-    _iter_replayed_frames,
     _run_cost_node,
     _run_frame_join_node,
     _run_or_restore_mobile_pass,
-    _run_async_selective_server_pass,
     _run_skill_arcface_node,
     _run_skill_yolo_node,
+    _wait_for_recognition_input_or_decode,
 )
 from kronos_analyzer.offline_runtime import (
     AsyncBatchWorker,
@@ -46,19 +45,13 @@ from kronos_analyzer.offline_runtime import (
     WorkItem,
     collect_ordered,
     run_pipeline_tasks,
+    shutdown_executor,
 )
 from kronos_analyzer.offline_stages import MobileOCREvidence, ordered_frame_join
 from kronos_analyzer.ocr_engine import OCRRecognitionCrop, OCRRecognitionResult
-from kronos_analyzer.raid_timer_normalization import (
-    TimerNormalizationResult,
-    TimerResolutionRecord,
-)
 from kronos_analyzer.raid_tracker import RaidTracker
 from kronos_analyzer.schemas import OCRDump, OCRLine
-from kronos_analyzer.selective_server_pass import (
-    run_selective_server_pass,
-    select_tier1_timer_records,
-)
+from kronos_analyzer.timer_ctc_policy import select_tier1_timer_records
 from kronos_analyzer.timer_crop_arena import (
     AsyncTimerCropWriter,
     TimerCropArena,
@@ -614,7 +607,77 @@ class OfflineRuntimeTests(unittest.TestCase):
         run(scenario(directory))
 
 
- def test_replay_materializes_only_selected_sampled_frames(self) -> None:
+ def test_timer_writer_cancellation_does_not_join_worker_on_event_loop(self) -> None:
+    async def scenario() -> None:
+        append_started = threading.Event()
+        release_append = threading.Event()
+
+        class BlockingArena:
+            def append(self, **_kwargs):
+                append_started.set()
+                release_append.wait()
+
+        writer = AsyncTimerCropWriter(BlockingArena())
+        task = asyncio.create_task(writer.run())
+        await writer.queue.put(
+            TimerCropWrite("video", 1, np.zeros((1, 1, 3), dtype=np.uint8), "test")
+        )
+        await asyncio.to_thread(append_started.wait)
+        task.cancel()
+        # Cleanup is waiting for the private worker, but the event loop must
+        # remain available for cancellation propagation and sibling cleanup.
+        await asyncio.sleep(0.01)
+        self.assertFalse(task.done())
+        release_append.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    run(scenario())
+
+
+ def test_split_decode_cancellation_drains_worker_off_event_loop(self) -> None:
+    async def scenario() -> None:
+        decode_started = threading.Event()
+        release_decode = threading.Event()
+        loop_remained_live = False
+
+        def blocked_decode() -> None:
+            decode_started.set()
+            release_decode.wait()
+
+        async def recognition_stage() -> None:
+            executor = ThreadPoolExecutor(max_workers=1)
+            decode = asyncio.ensure_future(
+                asyncio.get_running_loop().run_in_executor(executor, blocked_decode)
+            )
+            try:
+                await asyncio.to_thread(decode_started.wait)
+                await decode
+            finally:
+                decode.cancel()
+                await asyncio.gather(decode, return_exceptions=True)
+                await shutdown_executor(executor)
+
+        async def fail_pipeline() -> None:
+            await asyncio.to_thread(decode_started.wait)
+            raise RuntimeError("cancel split decode")
+
+        pipeline = asyncio.create_task(
+            run_pipeline_tasks(recognition_stage(), fail_pipeline())
+        )
+        await asyncio.to_thread(decode_started.wait)
+        await asyncio.sleep(0.01)
+        loop_remained_live = True
+        self.assertFalse(pipeline.done())
+        release_decode.set()
+        with self.assertRaisesRegex(RuntimeError, "cancel split decode"):
+            await pipeline
+        self.assertTrue(loop_remained_live)
+
+    run(scenario())
+
+
+ def _legacy_replay_materializes_only_selected_sampled_frames(self) -> None:
     calls: list[int] = []
 
     class SourceFrame:
@@ -975,6 +1038,9 @@ class OfflineRuntimeTests(unittest.TestCase):
 
  def test_recognition_scheduler_flushes_by_age_then_end_of_stream(self) -> None:
     calls: list[tuple[int, int]] = []
+    first_decode_started = threading.Event()
+    second_inference_started = threading.Event()
+    second_decode_finished = threading.Event()
 
     class SourceFrame:
         def __init__(self, index: int):
@@ -1016,19 +1082,34 @@ class OfflineRuntimeTests(unittest.TestCase):
                 for name in names
             )
 
-        def recognize_scheduled_crops(self, crops, *, bucket_width, model_preset):
+        def infer_scheduled_crops(self, crops, *, bucket_width, model_preset):
             calls.append((bucket_width, len(crops)))
-            return tuple(
+            if len(calls) == 2:
+                second_inference_started.set()
+            return tuple(crops)
+
+        def decode_scheduled_recognition(self, crops, *, model_preset):
+            if len(crops) == 16:
+                first_decode_started.set()
+                assert second_inference_started.wait(timeout=5)
+                assert second_decode_finished.wait(timeout=5)
+            results = tuple(
                 OCRRecognitionResult(str(crop.crop), 1.0, None)
                 for crop in crops
             )
+            if len(crops) == 4:
+                second_decode_finished.set()
+            return results
+
+        def recognize_scheduled_crops(self, _crops, *, bucket_width, model_preset):
+            raise AssertionError("split inference/decode path must be used")
+
+        def recognize_crop_batch(self, _classified, *, model_preset):
+            raise AssertionError("envelope-local recognition must be bypassed")
 
         def merge_recognition_batch(self, names, results, *, rec_seconds, model_preset):
             assert len(names) == len(results)
             return tuple(result.text for result in results)
-
-        def recognize_crop_batch(self, _classified, *, model_preset):
-            raise AssertionError("envelope-local recognition must be bypassed")
 
         def assemble_ocr_batch(self, names, *, model_preset):
             from kronos_analyzer.ocr_engine import OCRRun
@@ -1060,6 +1141,29 @@ class OfflineRuntimeTests(unittest.TestCase):
     assert decoded == 20
     assert [frame.frame_index for frame in frames] == list(range(20))
     assert calls == [(320, 16), (320, 4)]
+    assert first_decode_started.is_set()
+    assert second_inference_started.is_set()
+    assert second_decode_finished.is_set()
+
+
+ def test_completed_split_decode_wakes_scheduler_when_residency_is_full(self) -> None:
+    async def scenario() -> None:
+        input_never_arrives = asyncio.create_task(asyncio.Event().wait())
+
+        async def finish_decode() -> str:
+            await asyncio.sleep(0.01)
+            return "decoded"
+
+        decode = asyncio.create_task(finish_decode())
+        await asyncio.wait_for(
+            _wait_for_recognition_input_or_decode(input_never_arrives, decode),
+            timeout=0.2,
+        )
+        assert decode.result() == "decoded"
+        input_never_arrives.cancel()
+        await asyncio.gather(input_never_arrives, return_exceptions=True)
+
+    run(scenario())
 
 
  def test_recognition_scheduler_skips_overwide_crop_without_reordering(self) -> None:
@@ -1237,162 +1341,3 @@ class OfflineRuntimeTests(unittest.TestCase):
 
     joined = ordered_frame_join([mobile(2), mobile(0), mobile(1)])
     assert [item.mobile.key.frame_index for item in joined] == [0, 1, 2]
-
-
- def test_selective_server_pass_uses_only_tier1_timer_methods(self) -> None:
-    with tempfile.TemporaryDirectory() as directory:
-        arena = TimerCropArena(directory)
-        crop = np.zeros((3, 4, 3), dtype=np.uint8)
-        first = arena.append(
-            stream_id="video",
-            frame_index=1,
-            crop=crop,
-            candidate_reason="anomaly",
-        )
-        arena.append(
-            stream_id="video",
-            frame_index=2,
-            crop=crop,
-            candidate_reason="anomaly",
-        )
-
-        def record(frame: int, method: str) -> TimerResolutionRecord:
-            return TimerResolutionRecord(
-                frame_index=frame,
-                video_time_ms=frame * 200,
-                raw_ocr_text=None,
-                raw_ocr_confidence=None,
-                raw_token_text=None,
-                raw_timer_ms=None,
-                candidate_source="missing",
-                validation_status="missing",
-                resolved_timer_text=None,
-                resolved_timer_ms=None,
-                resolution_method=method,
-                anchor_before_frame_index=None,
-                anchor_after_frame_index=None,
-                reset_status="none",
-            )
-
-        provisional = TimerNormalizationResult(
-            observations=(),
-            records=(record(1, "held_previous"), record(2, "interpolated")),
-            confirmed_reset_frames=frozenset(),
-        )
-        requests = select_tier1_timer_records(provisional, arena)
-        assert requests == (
-            (MessageKey("video", 1), first.record_id, "tier1:held_previous"),
-        )
-
-        class Engine:
-            def __init__(self):
-                self.calls = []
-
-            def recognize_crops(self, crops, profile, *, model_preset):
-                self.calls.append(("timer", len(crops), profile, model_preset))
-                return [OCRLine("00:01.000", 0.9, [])]
-
-            def run(self, image, name, *, model_preset):
-                self.calls.append(("character", name, model_preset))
-                return object()
-
-            def unload(self):
-                self.calls.append(("unload",))
-
-        engine = Engine()
-        result = run_selective_server_pass(
-            engine=engine,
-            timer_requests=requests,
-            timer_arena=arena,
-            character_select_keys=[MessageKey("video", 9)],
-            replay_frame=lambda key: crop,
-        )
-        assert list(result.timer_lines) == [MessageKey("video", 1)]
-        assert engine.calls == [
-            ("timer", 1, "digits", "server"),
-            ("character", "video.frame_000009.png", "server"),
-            ("unload",),
-        ]
-
-
- def test_async_server_replay_materializes_only_selected_character_frames(self) -> None:
-    async def scenario(directory: str):
-        materialized = []
-        image_refs = []
-
-        class SourceFrame:
-            def __init__(self, index: int):
-                self.frame_index = index
-                self.video_time_ms = index * 200
-                self.image_name = f"video.frame_{index:06d}.png"
-
-            def materialize_image(self):
-                materialized.append(self.frame_index)
-                image = np.full(
-                    (2, 2, 3),
-                    self.frame_index,
-                    dtype=np.uint8,
-                )
-                image_refs.append(weakref.ref(image))
-                return image
-
-        class Source:
-            def iter_frames(self, _path):
-                yield from (SourceFrame(index) for index in range(5))
-
-        class Engine:
-            def __init__(self):
-                self.calls = []
-
-            def run(self, image, name, *, model_preset):
-                from types import SimpleNamespace
-
-                self.calls.append(("run", name, model_preset))
-                return SimpleNamespace(
-                    dump=OCRDump(name, 0, "", []),
-                    retained_image=image,
-                )
-
-            def unload(self):
-                self.calls.append(("unload",))
-
-        frames = [
-            _Frame(
-                MessageKey("video", index),
-                index,
-                index * 200,
-                f"video.frame_{index:06d}.png",
-            )
-            for index in range(5)
-        ]
-        engine = Engine()
-        result = await _run_async_selective_server_pass(
-            engine=engine,
-            timer_requests=(),
-            timer_arena=TimerCropArena(directory),
-            character_select_keys=[
-                MessageKey("video", 1),
-                MessageKey("video", 4),
-            ],
-            frames=frames,
-            video_path=__import__("pathlib").Path("source.mp4"),
-            video_source=Source(),
-            process_character_select=lambda key, image, run: (
-                key.frame_index,
-                int(image[0, 0, 0]),
-            ),
-        )
-        assert materialized == [1, 4]
-        assert sorted(result.character_select_runs) == [
-            MessageKey("video", 1),
-            MessageKey("video", 4),
-        ]
-        assert engine.calls == [
-            ("run", "video.frame_000001.png", "server"),
-            ("run", "video.frame_000004.png", "server"),
-        ]
-        gc.collect()
-        assert all(reference() is None for reference in image_refs)
-
-    with tempfile.TemporaryDirectory() as directory:
-        run(scenario(directory))

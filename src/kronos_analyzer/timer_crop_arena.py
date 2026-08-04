@@ -14,7 +14,7 @@ import sqlite3
 import zlib
 from typing import Any, Iterator
 
-from .offline_runtime import BoundedCloseableQueue
+from .offline_runtime import BoundedCloseableQueue, shutdown_executor
 from .pipeline_profiler import PipelineProfiler, run_profiled_executor
 
 
@@ -248,7 +248,7 @@ class AsyncTimerCropWriter:
                     args={"frame_index": request.frame_index},
                 )
         finally:
-            self._executor.shutdown(wait=True, cancel_futures=False)
+            await shutdown_executor(self._executor, cancel_futures=False)
 
 
 __all__ = [

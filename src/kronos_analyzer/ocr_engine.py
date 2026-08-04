@@ -21,9 +21,10 @@ from .ort_runtime import (
     preload_onnxruntime_gpu_dlls,
 )
 from .schemas import OCRDump, OCRLine
+from .timer_ctc import TimerCTCCandidate, decode_timer_ctc_candidates
 
 RecognitionProfile = Literal["default", "digits"]
-OCRModelPreset = Literal["mobile", "server"]
+OCRModelPreset = Literal["mobile"]
 OCRRecognitionPreprocess = Literal["opencv", "torch_two_stage", "torch_fused"]
 logger = logging.getLogger(__name__)
 _RAPIDOCR_DET_TENSORRT_HEIGHT = 1088
@@ -73,7 +74,6 @@ class OCRBackendConfig:
     det_batch_num: int = 8
     cls_batch_num: int = 64
     rec_batch_num: int = 16
-    server_rec_batch_num: int = 16
     rec_preprocess: OCRRecognitionPreprocess = "torch_fused"
     # RapidOCR's "classifier" is a binary 0/180 upside-down-text detector, not a
     # script or language classifier. Kronos only ever sees upright text in a fixed
@@ -81,14 +81,23 @@ class OCRBackendConfig:
     use_cls: bool = False
 
     def __post_init__(self) -> None:
+        model_types = {
+            "det": self.det_model_type,
+            "cls": self.cls_model_type,
+            "rec": self.rec_model_type,
+        }
+        removed = [name for name, value in model_types.items() if value != "mobile"]
+        if removed:
+            raise ValueError(
+                "The server OCR model type has been removed; "
+                f"use mobile OCR for {', '.join(removed)}"
+            )
         if not 1 <= self.det_batch_num <= 8:
             raise ValueError("OCR detection batch size must be between 1 and 8")
         if self.cls_batch_num <= 0:
             raise ValueError("OCR classification batch size must be positive")
         if self.rec_batch_num <= 0:
             raise ValueError("OCR recognition batch size must be positive")
-        if self.server_rec_batch_num <= 0:
-            raise ValueError("Server OCR recognition batch size must be positive")
         if self.rec_preprocess not in ("opencv", "torch_two_stage", "torch_fused"):
             raise ValueError(f"Unsupported OCR recognition preprocessing: {self.rec_preprocess}")
 
@@ -107,11 +116,7 @@ class OCRBackendConfig:
             det_model_type=self.det_model_type if det_model_type is None else det_model_type,
             cls_model_type=self.cls_model_type if cls_model_type is None else cls_model_type,
             rec_model_type=resolved_rec_model_type,
-            rec_batch_num=(
-                self.server_rec_batch_num
-                if resolved_rec_model_type == "server"
-                else self.rec_batch_num
-            ),
+            rec_batch_num=self.rec_batch_num,
         )
 
 
@@ -155,6 +160,15 @@ class OCRDetectedBatch:
 
     prepared: OCRPreparedBatch
     det_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class OCRCompactDetectionResult:
+    """RapidOCR-compatible boxes produced without copying a full map to CPU."""
+
+    boxes: np.ndarray
+    scores: tuple[float, ...]
+    mask_shape: tuple[int, int]
 
 
 @dataclass(slots=True)
@@ -205,6 +219,251 @@ class OCRRecognitionResult:
     text: str
     score: float
     word_result: Any
+
+
+@dataclass(frozen=True, slots=True)
+class OCRCompactRecognition:
+    """CPU-owned CTC token ids and winning scores after GPU compaction."""
+
+    token_indices: np.ndarray
+    token_scores: np.ndarray
+    timer_token_indices: np.ndarray | None = None
+    timer_token_scores: np.ndarray | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OCRRecognitionInference:
+    """Recognizer output awaiting CPU-only CTC decoding."""
+
+    predictions: Any
+    aspect_ratios: tuple[float, ...]
+    max_wh_ratio: float
+
+
+class _CudaOutputAdaptationUnsupported(RuntimeError):
+    pass
+
+
+def _adapt_ort_cuda_tensor(outputs: Sequence[Any], device_id: int) -> Any:
+    """Validate and alias one ORT CUDA output for lease-scoped processing."""
+
+    if len(outputs) != 1:
+        raise _CudaOutputAdaptationUnsupported("model must expose exactly one output")
+    value = outputs[0]
+    if not callable(getattr(value, "__dlpack__", None)):
+        raise _CudaOutputAdaptationUnsupported("ORT output does not expose DLPack")
+    torch, _functional = _lazy_torch_runtime()
+    try:
+        tensor = torch.utils.dlpack.from_dlpack(value)
+    except (TypeError, RuntimeError) as exc:
+        raise _CudaOutputAdaptationUnsupported(
+            "ORT output cannot be adapted through DLPack"
+        ) from exc
+    if not bool(getattr(tensor, "is_cuda", False)):
+        raise _CudaOutputAdaptationUnsupported("adapted ORT output is not CUDA-resident")
+    tensor_device = getattr(getattr(tensor, "device", None), "index", None)
+    if tensor_device not in (None, device_id):
+        raise _CudaOutputAdaptationUnsupported(
+            "adapted ORT output uses the wrong CUDA device"
+        )
+    return tensor
+
+
+def _detector_masks_to_cpu(probabilities: Any, threshold: float) -> np.ndarray:
+    """Apply RapidOCR's strict threshold and transfer only uint8 masks."""
+
+    thresholded = probabilities > threshold
+    if isinstance(thresholded, np.ndarray):
+        return thresholded.astype(np.uint8)
+    torch, _functional = _lazy_torch_runtime()
+    return thresholded.to(dtype=torch.uint8).cpu().numpy()
+
+
+def _detector_probability_roi_to_cpu(
+    probability_map: Any,
+    xmin: int,
+    xmax: int,
+    ymin: int,
+    ymax: int,
+) -> np.ndarray:
+    """Copy one inclusive scoring bound from a lease-scoped probability map."""
+
+    roi = probability_map[ymin : ymax + 1, xmin : xmax + 1]
+    if isinstance(roi, np.ndarray):
+        return roi
+    return roi.cpu().numpy()
+
+
+def _rapidocr_compact_box_score(
+    postprocess: Any,
+    probability_map: Any,
+    contour: np.ndarray,
+    points: np.ndarray,
+) -> float:
+    """Run RapidOCR's exact CPU polygon mean on only the required map bounds."""
+
+    h, w = (int(probability_map.shape[0]), int(probability_map.shape[1]))
+    polygon = points.reshape(-1, 2).copy() if postprocess.score_mode == "fast" else (
+        contour.reshape(-1, 2).copy()
+    )
+    xmin = int(np.clip(np.floor(polygon[:, 0].min()), 0, w - 1))
+    xmax = int(np.clip(np.ceil(polygon[:, 0].max()), 0, w - 1))
+    ymin = int(np.clip(np.floor(polygon[:, 1].min()), 0, h - 1))
+    ymax = int(np.clip(np.ceil(polygon[:, 1].max()), 0, h - 1))
+    roi = _detector_probability_roi_to_cpu(
+        probability_map, xmin, xmax, ymin, ymax
+    )
+    polygon[:, 0] -= xmin
+    polygon[:, 1] -= ymin
+    if postprocess.score_mode == "fast":
+        return float(postprocess.box_score_fast(roi, polygon))
+    return float(postprocess.box_score_slow(roi, polygon.reshape(-1, 1, 2)))
+
+
+def _rapidocr_boxes_from_compact_bitmap(
+    postprocess: Any,
+    probability_map: Any,
+    bitmap: np.ndarray,
+    dest_width: int,
+    dest_height: int,
+) -> tuple[np.ndarray, list[float]]:
+    """Mirror DBPostProcess.boxes_from_bitmap with bounded score ROI copies."""
+
+    cv2 = _lazy_cv2()
+    height, width = bitmap.shape
+    outs = cv2.findContours(
+        (bitmap * 255).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE
+    )
+    contours = outs[1] if len(outs) == 3 else outs[0]
+    boxes: list[np.ndarray] = []
+    scores: list[float] = []
+    for contour in contours[: postprocess.max_candidates]:
+        points, short_side = postprocess.get_mini_boxes(contour)
+        if short_side < postprocess.min_size:
+            continue
+        score = _rapidocr_compact_box_score(
+            postprocess, probability_map, contour, points
+        )
+        if postprocess.box_thresh > score:
+            continue
+        box = postprocess.unclip(points)
+        box, short_side = postprocess.get_mini_boxes(box)
+        if short_side < postprocess.min_size + 2:
+            continue
+        box[:, 0] = np.clip(
+            np.round(box[:, 0] / width * dest_width), 0, dest_width
+        )
+        box[:, 1] = np.clip(
+            np.round(box[:, 1] / height * dest_height), 0, dest_height
+        )
+        boxes.append(box.astype(np.int32))
+        scores.append(score)
+    return np.array(boxes, dtype=np.int32), scores
+
+
+def _compact_ort_detector_predictions(
+    outputs: Sequence[Any],
+    device_id: int,
+    detector: Any,
+    original_shapes: Sequence[tuple[int, int]],
+) -> tuple[OCRCompactDetectionResult, ...]:
+    """Threshold on CUDA, then perform exact RapidOCR geometry/score processing."""
+
+    probabilities = _adapt_ort_cuda_tensor(outputs, device_id)
+    if probabilities.ndim != 4 or int(probabilities.shape[1]) != 1:
+        raise _CudaOutputAdaptationUnsupported(
+            "detector output must have shape [batch, 1, height, width]"
+        )
+    if int(probabilities.shape[0]) != len(original_shapes):
+        raise ValueError("OCR detector returned a different batch size")
+    postprocess = detector.postprocess_op
+    masks = _detector_masks_to_cpu(probabilities[:, 0, :, :], postprocess.thresh)
+    results: list[OCRCompactDetectionResult] = []
+    for batch_index, (src_h, src_w) in enumerate(original_shapes):
+        mask = masks[batch_index]
+        if postprocess.dilation_kernel is not None:
+            mask = _lazy_cv2().dilate(mask, postprocess.dilation_kernel)
+        boxes, scores = _rapidocr_boxes_from_compact_bitmap(
+            postprocess,
+            probabilities[batch_index, 0],
+            mask,
+            src_w,
+            src_h,
+        )
+        boxes, scores = postprocess.filter_det_res(boxes, scores, src_h, src_w)
+        results.append(
+            OCRCompactDetectionResult(
+                boxes=boxes,
+                scores=tuple(float(score) for score in scores),
+                mask_shape=(int(mask.shape[0]), int(mask.shape[1])),
+            )
+        )
+    return tuple(results)
+
+
+def _compact_ort_recognizer_logits(
+    outputs: Sequence[Any],
+    device_id: int,
+    timer_alphabet_indices: Sequence[int] = (),
+    timer_top_k: int = 3,
+) -> OCRCompactRecognition:
+    """Alias one real ORT CUDA output through DLPack and copy only maxima."""
+
+    logits = _adapt_ort_cuda_tensor(outputs, device_id)
+    scores, indices = logits.max(dim=2)
+    # These blocking host transfers complete before the lease releases the
+    # logits storage. Only [batch, time] compact arrays cross the PCIe boundary.
+    timer_indices = timer_scores = None
+    if timer_alphabet_indices:
+        torch, _functional = _lazy_torch_runtime()
+        alphabet = torch.as_tensor(
+            timer_alphabet_indices, dtype=torch.int64, device=logits.device
+        )
+        restricted = logits.index_select(2, alphabet)
+        local_scores, local_indices = restricted.topk(
+            min(timer_top_k, len(timer_alphabet_indices)), dim=2
+        )
+        timer_indices = alphabet[local_indices].cpu().numpy()
+        timer_scores = local_scores.cpu().numpy()
+    return OCRCompactRecognition(
+        token_indices=indices.cpu().numpy(),
+        token_scores=scores.cpu().numpy(),
+        timer_token_indices=timer_indices,
+        timer_token_scores=timer_scores,
+    )
+
+
+def _compact_numpy_recognizer_logits(
+    predictions: Any,
+    timer_alphabet_indices: Sequence[int],
+    *,
+    timer_top_k: int = 3,
+) -> OCRCompactRecognition:
+    logits = np.asarray(predictions)
+    token_indices = logits.argmax(axis=2)
+    token_scores = logits.max(axis=2)
+    timer_indices = timer_scores = None
+    if timer_alphabet_indices:
+        alphabet = np.asarray(timer_alphabet_indices, dtype=np.int64)
+        restricted = logits[:, :, alphabet]
+        count = min(timer_top_k, len(timer_alphabet_indices))
+        local = np.argsort(restricted, axis=2)[:, :, -count:][:, :, ::-1]
+        timer_indices = alphabet[local]
+        timer_scores = np.take_along_axis(restricted, local, axis=2)
+    return OCRCompactRecognition(
+        token_indices=token_indices,
+        token_scores=token_scores,
+        timer_token_indices=timer_indices,
+        timer_token_scores=timer_scores,
+    )
+
+
+def _timer_alphabet_indices(decoder: Any) -> tuple[int, ...]:
+    return tuple(
+        index
+        for index, character in enumerate(decoder.character)
+        if index == 0 or str(character) in "0123456789:."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -800,6 +1059,23 @@ class OCREngine(Protocol):
     ) -> tuple[OCRRecognitionResult, ...]:
         ...
 
+    def infer_scheduled_crops(
+        self,
+        crops: Sequence[OCRRecognitionCrop],
+        *,
+        bucket_width: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognitionInference:
+        ...
+
+    def decode_scheduled_recognition(
+        self,
+        inference: OCRRecognitionInference,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionResult, ...]:
+        ...
+
     def merge_recognition_batch(
         self,
         classified: OCRClassifiedBatch,
@@ -859,6 +1135,15 @@ class OCREngine(Protocol):
     ) -> list[OCRLine]:
         ...
 
+    def recognize_timer_crops(
+        self,
+        crops: Sequence[Any],
+        *,
+        timer_max_ms: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[tuple[TimerCTCCandidate, ...], ...]:
+        ...
+
 
 def resolve_ocr_backend_config(
     config: OCRBackendConfig | None = None,
@@ -866,13 +1151,9 @@ def resolve_ocr_backend_config(
     model_preset: OCRModelPreset | None = None,
 ) -> OCRBackendConfig:
     resolved = config or OCRBackendConfig()
-    if model_preset is None:
-        return resolved
-    return resolved.with_model_types(
-        det_model_type=model_preset,
-        cls_model_type=model_preset,
-        rec_model_type=model_preset,
-    )
+    if model_preset not in (None, "mobile"):
+        raise ValueError("The server OCR preset has been removed; use mobile OCR")
+    return resolved
 
 
 def _resolve_rapidocr_model_path(
@@ -1058,6 +1339,27 @@ class OnDemandOCREngine:
             model_preset=model_preset
         ).recognize_scheduled_crops(crops, bucket_width=bucket_width)
 
+    def infer_scheduled_crops(
+        self,
+        crops: Sequence[OCRRecognitionCrop],
+        *,
+        bucket_width: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognitionInference:
+        return self._get_engine(
+            model_preset=model_preset
+        ).infer_scheduled_crops(crops, bucket_width=bucket_width)
+
+    def decode_scheduled_recognition(
+        self,
+        inference: OCRRecognitionInference,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionResult, ...]:
+        return self._get_engine(
+            model_preset=model_preset
+        ).decode_scheduled_recognition(inference)
+
     def merge_recognition_batch(
         self,
         classified: OCRClassifiedBatch,
@@ -1135,6 +1437,18 @@ class OnDemandOCREngine:
         model_preset: OCRModelPreset | None = None,
     ) -> list[OCRLine]:
         return self._get_engine(model_preset=model_preset).recognize_crops(crops, profile=profile)
+
+    def recognize_timer_crops(
+        self,
+        crops: Sequence[Any],
+        *,
+        timer_max_ms: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[tuple[TimerCTCCandidate, ...], ...]:
+        return self._get_engine(model_preset=model_preset).recognize_timer_crops(
+            crops,
+            timer_max_ms=timer_max_ms,
+        )
 
     def unload(self) -> None:
         active_engine = self._active_engine
@@ -1448,10 +1762,42 @@ class RapidOCREngine:
                         raise RuntimeError(
                             "CUDA OCR detector tensor requires a bound ORT detector session"
                         )
-                    outputs = det_binding.run_torch_input(tensor)
-                    if not outputs:
-                        raise RuntimeError("OCR detector ORT session returned no outputs")
-                    predictions = np.asarray(outputs[0])
+                    original_shapes = tuple(
+                        (
+                            tuple(prepared.frames[frame_index]["image"].shape[:2])
+                            if prepared.frames[frame_index]["image"] is not None
+                            else tuple(
+                                prepared.frames[frame_index]["expected_image_shape"][:2]
+                            )
+                        )
+                        for frame_index in group.frame_indices
+                    )
+                    try:
+                        # The offline detector intentionally submits two ordered
+                        # calls. Wait for the preceding batch's bounded lease
+                        # instead of failing or retaining a second full map.
+                        lease = det_binding.run_torch_input_cuda_outputs(
+                            tensor,
+                            wait_for_output_lease=True,
+                        )
+                        predictions = lease.compact(
+                            lambda outputs, device_id: _compact_ort_detector_predictions(
+                                outputs,
+                                device_id,
+                                detector,
+                                original_shapes,
+                            )
+                        )
+                    except _CudaOutputAdaptationUnsupported:
+                        # Unsupported ORT/DLPack adapters rerun through the
+                        # established full-map CPU output path. The failed lease
+                        # has already released its exclusive device buffers.
+                        outputs = det_binding.run_torch_input(tensor)
+                        if not outputs:
+                            raise RuntimeError(
+                                "OCR detector ORT session returned no outputs"
+                            )
+                        predictions = np.asarray(outputs[0])
                     if logger.isEnabledFor(logging.DEBUG):
                         logger.debug(
                             "OCR detector used CUDA pointer binding shape=%s device=%s",
@@ -1460,15 +1806,18 @@ class RapidOCREngine:
                         )
                 else:
                     predictions = np.asarray(detector.session(tensor))
-                if predictions.shape[0] != len(group.frame_indices):
+                if len(predictions) != len(group.frame_indices):
                     raise ValueError(
                         "OCR detector returned a different batch size: "
-                        f"expected {len(group.frame_indices)}, got {predictions.shape}"
+                        f"expected {len(group.frame_indices)}, got "
+                        f"{getattr(predictions, 'shape', len(predictions))}"
                     )
                 for batch_index, frame_index in enumerate(group.frame_indices):
-                    prepared.frames[frame_index]["prediction"] = predictions[
-                        batch_index : batch_index + 1
-                    ]
+                    prepared.frames[frame_index]["prediction"] = (
+                        predictions[batch_index]
+                        if isinstance(predictions, tuple)
+                        else predictions[batch_index : batch_index + 1]
+                    )
         finally:
             self._pop_shape_log_context(previous_context)
         return OCRDetectedBatch(prepared, time.perf_counter() - started)
@@ -1490,10 +1839,13 @@ class RapidOCREngine:
             if prediction is None:
                 continue
             image = item["image"]
-            boxes, scores = detector.postprocess_op(
-                prediction,
-                image.shape[:2],
-            )
+            if isinstance(prediction, OCRCompactDetectionResult):
+                boxes, scores = prediction.boxes, list(prediction.scores)
+            else:
+                boxes, scores = detector.postprocess_op(
+                    prediction,
+                    image.shape[:2],
+                )
             if len(boxes) < 1:
                 continue
             boxes = detector.sorted_boxes(boxes)
@@ -1639,14 +1991,32 @@ class RapidOCREngine:
         bucket_width: int,
         model_preset: OCRModelPreset | None = None,
     ) -> tuple[OCRRecognitionResult, ...]:
-        """Preprocess and recognize one equal-width scheduler submission."""
+        """Synchronously compose inference/compaction and CPU CTC decoding."""
+
+        inference = self.infer_scheduled_crops(
+            crops,
+            bucket_width=bucket_width,
+            model_preset=model_preset,
+        )
+        return self.decode_scheduled_recognition(
+            inference,
+            model_preset=model_preset,
+        )
+
+    def infer_scheduled_crops(
+        self,
+        crops: Sequence[OCRRecognitionCrop],
+        *,
+        bucket_width: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> OCRRecognitionInference:
+        """Run recognition and return CPU-owned data suitable for later decoding."""
 
         _validate_fixed_engine_model_preset(self.config, model_preset)
         if not crops:
-            return ()
+            return OCRRecognitionInference(None, (), bucket_width / 48.0)
         if bucket_width < max(crop.width for crop in crops):
             raise ValueError("OCR recognition bucket is narrower than one of its crops")
-        started = time.perf_counter()
         tensor = _prepare_scheduled_recognition_tensor(
             crops,
             bucket_width,
@@ -1657,27 +2027,55 @@ class RapidOCREngine:
             binding = getattr(self, "_ort_bindings", {}).get("rec")
             if binding is None:
                 raise RuntimeError("CUDA OCR recognition tensor requires a bound ORT session")
-            outputs = binding.run_torch_input(tensor)
-            if not outputs:
-                raise RuntimeError("OCR recognizer ORT session returned no outputs")
-            predictions = np.asarray(outputs[0])
+            try:
+                lease = binding.run_torch_input_cuda_outputs(tensor)
+                predictions = lease.compact(_compact_ort_recognizer_logits)
+            except _CudaOutputAdaptationUnsupported:
+                # Pinned/older ORT builds without a verified DLPack bridge retain
+                # the established synchronous CPU-output inference path.
+                outputs = binding.run_torch_input(tensor)
+                if not outputs:
+                    raise RuntimeError("OCR recognizer ORT session returned no outputs")
+                predictions = np.asarray(outputs[0])
         else:
             predictions = np.asarray(text_rec.session(np.asarray(tensor)))
-        line_results, word_results = text_rec.postprocess_op(
-            predictions,
-            self._engine.return_word_box,
-            wh_ratio_list=[crop.aspect_ratio for crop in crops],
+        return OCRRecognitionInference(
+            predictions=predictions,
+            aspect_ratios=tuple(crop.aspect_ratio for crop in crops),
             max_wh_ratio=bucket_width / 48.0,
         )
-        if len(line_results) != len(crops):
+
+    def decode_scheduled_recognition(
+        self,
+        inference: OCRRecognitionInference,
+        *,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[OCRRecognitionResult, ...]:
+        """Perform CPU-only CTC decoding of a completed inference."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if not inference.aspect_ratios:
+            return ()
+        text_rec = self._engine.text_rec
+        if isinstance(inference.predictions, OCRCompactRecognition):
+            line_results, word_results = text_rec.postprocess_op.decode(
+                inference.predictions.token_indices,
+                inference.predictions.token_scores,
+                self._engine.return_word_box,
+                inference.aspect_ratios,
+                inference.max_wh_ratio,
+                remove_duplicate=True,
+            )
+        else:
+            line_results, word_results = text_rec.postprocess_op(
+                inference.predictions,
+                self._engine.return_word_box,
+                wh_ratio_list=inference.aspect_ratios,
+                max_wh_ratio=inference.max_wh_ratio,
+            )
+        crop_count = len(inference.aspect_ratios)
+        if len(line_results) != crop_count:
             raise ValueError("OCR recognizer returned a different crop count")
-        logger.debug(
-            "OCR scheduled recognition bucket_width=%d crops=%d preprocess=%s elapsed_ms=%.3f",
-            bucket_width,
-            len(crops),
-            self.config.rec_preprocess,
-            (time.perf_counter() - started) * 1000.0,
-        )
         return tuple(
             OCRRecognitionResult(
                 text=str(line[0]),
@@ -1917,6 +2315,96 @@ class RapidOCREngine:
                 (time.perf_counter() - started) * 1000.0,
             )
         return lines
+
+    def recognize_timer_crops(
+        self,
+        crops: Sequence[Any],
+        *,
+        timer_max_ms: int,
+        model_preset: OCRModelPreset | None = None,
+    ) -> tuple[tuple[TimerCTCCandidate, ...], ...]:
+        """Return compact, grammar-valid mobile CTC evidence for timer crops."""
+
+        _validate_fixed_engine_model_preset(self.config, model_preset)
+        if not crops:
+            return ()
+        text_rec = self._engine.text_rec
+        alphabet = _timer_alphabet_indices(text_rec.postprocess_op)
+        results: list[tuple[TimerCTCCandidate, ...]] = []
+        for start in range(0, len(crops), self.config.rec_batch_num):
+            batch_crops = crops[start : start + self.config.rec_batch_num]
+            scheduled: list[OCRRecognitionCrop] = []
+            for crop in batch_crops:
+                image = _ensure_three_channel(crop)
+                height, width = int(image.shape[0]), int(image.shape[1])
+                aspect_ratio = width / float(max(height, 1))
+                content_width = min(
+                    _RAPIDOCR_REC_TENSORRT_MAX_WIDTH,
+                    max(1, int(math.ceil(48 * aspect_ratio))),
+                )
+                scheduled.append(
+                    OCRRecognitionCrop(
+                        crop=image,
+                        source=None,
+                        box=None,
+                        width=content_width,
+                        aspect_ratio=aspect_ratio,
+                        pixel_width=width,
+                    )
+                )
+            bucket_width = min(
+                _RAPIDOCR_REC_TENSORRT_MAX_WIDTH,
+                max(32, int(math.ceil(max(item.width for item in scheduled) / 32)) * 32),
+            )
+            tensor = _prepare_scheduled_recognition_tensor(
+                scheduled,
+                bucket_width,
+                mode=self.config.rec_preprocess,
+            )
+            binding = getattr(self, "_ort_bindings", {}).get("rec")
+            compact: OCRCompactRecognition
+            if binding is not None:
+                torch, _functional = _lazy_torch_runtime()
+                if not bool(getattr(tensor, "is_cuda", False)):
+                    tensor = torch.as_tensor(
+                        np.asarray(tensor),
+                        device=torch.device("cuda", self.config.cuda_device_id),
+                    )
+                lease = binding.run_torch_input_cuda_outputs(tensor)
+                compact = lease.compact(
+                    lambda outputs, device_id: _compact_ort_recognizer_logits(
+                        outputs,
+                        device_id,
+                        alphabet,
+                    )
+                )
+            else:
+                predictions = text_rec.session(np.asarray(tensor))
+                if isinstance(predictions, (list, tuple)):
+                    predictions = predictions[0]
+                compact = _compact_numpy_recognizer_logits(
+                    predictions,
+                    alphabet,
+                )
+            if (
+                compact.timer_token_indices is None
+                or compact.timer_token_scores is None
+            ):
+                raise RuntimeError("Timer recognizer did not produce compact CTC evidence")
+            for indices, scores in zip(
+                compact.timer_token_indices,
+                compact.timer_token_scores,
+                strict=True,
+            ):
+                results.append(
+                    decode_timer_ctc_candidates(
+                        indices,
+                        scores,
+                        text_rec.postprocess_op.character,
+                        timer_max_ms=timer_max_ms,
+                    )
+                )
+        return tuple(results)
 
     def _recognize_default_crops(self, crops: list[Any]) -> list[OCRLine]:
         crop_images = [_ensure_three_channel(crop) for crop in crops]
@@ -2227,7 +2715,6 @@ def _bind_rapidocr_ort_sessions(
             _rapidocr_tensorrt_profile(
                 component_name,
                 session,
-                preset=config.det_model_type,
                 det_batch_num=config.det_batch_num,
                 rec_batch_num=config.rec_batch_num,
             )
@@ -2252,7 +2739,6 @@ def _rapidocr_tensorrt_profile(
     component_name: str,
     session: Any,
     *,
-    preset: str = "mobile",
     det_batch_num: int = 8,
     rec_batch_num: int = 16,
 ) -> TensorRTShapeProfile:
@@ -2262,8 +2748,8 @@ def _rapidocr_tensorrt_profile(
             f"RapidOCR {component_name} must expose exactly one named ONNX input"
         )
     input_name = str(inputs[0].name)
-    det_opt_batch = det_batch_num if preset == "mobile" else 1
-    det_max_batch = det_batch_num if preset == "mobile" else 1
+    det_opt_batch = det_batch_num
+    det_max_batch = det_batch_num
     shapes = {
         "det": (
             (
@@ -2294,13 +2780,11 @@ def _rapidocr_tensorrt_profile(
             (1, 3, 48, 32),
             (
                 (
-                    8
-                    if preset == "server" or rec_batch_num <= 16
-                    else min(rec_batch_num, 32)
+                    8 if rec_batch_num <= 16 else min(rec_batch_num, 32)
                 ),
                 3,
                 48,
-                320 if preset == "server" else 128,
+                128,
             ),
             (rec_batch_num, 3, 48, _RAPIDOCR_REC_TENSORRT_MAX_WIDTH),
         ),

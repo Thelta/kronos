@@ -746,7 +746,7 @@ class VideoPipelineTests(unittest.TestCase):
         )
         self.assertEqual(result.sampled_frame_count, 2)
         # Mobile OCR, model preparation, and ordered reduction share one
-        # bounded in-flight frame; only server-selected frames are replayed.
+        # bounded in-flight frame; skipped sampled frames are never materialized.
         self.assertEqual(materialized_frames, [0, 2])
         self.assertNotIn(1, materialized_frames)
 

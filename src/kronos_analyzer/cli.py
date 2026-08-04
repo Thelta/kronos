@@ -115,17 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum OCR recognition bucket batch size.",
     )
     video_parser.add_argument(
-        "--server-ocr-rec-batch-size",
-        type=int,
-        choices=(8, 16, 32),
-        default=16,
-        help="RapidOCR recognition batch size for the selective server pass.",
-    )
-    video_parser.add_argument(
         "--ocr-rec-preprocess",
         choices=("opencv", "torch_two_stage", "torch_fused"),
         default="torch_fused",
         help="Recognition crop preprocessing implementation.",
+    )
+    video_parser.add_argument(
+        "--timer-ctc-policy",
+        choices=("off", "shadow", "active"),
+        default="shadow",
+        help="Mobile grammar-constrained timer refinement policy.",
     )
     video_parser.add_argument(
         "--video-decoder-device",
@@ -219,15 +218,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=32,
     )
     batch_parser.add_argument(
-        "--server-ocr-rec-batch-size",
-        type=int,
-        choices=(8, 16, 32),
-        default=16,
-    )
-    batch_parser.add_argument(
         "--ocr-rec-preprocess",
         choices=("opencv", "torch_two_stage", "torch_fused"),
         default="torch_fused",
+    )
+    batch_parser.add_argument(
+        "--timer-ctc-policy",
+        choices=("off", "shadow", "active"),
+        default="shadow",
     )
     batch_parser.add_argument(
         "--video-decoder-device",
@@ -420,7 +418,6 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     ocr_config = OCRBackendConfig(
         det_batch_num=mobile_ocr_batch_size,
         rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
-        server_rec_batch_num=getattr(args, "server_ocr_rec_batch_size", 16),
         rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
     )
     prepare_ocr_tensorrt_caches(ocr_config)
@@ -455,6 +452,7 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         raid_skill_analyzer=raid_skill_analyzer,
         battle_cost_classifier=battle_cost_classifier,
         mobile_ocr_batch_size=mobile_ocr_batch_size,
+        timer_ctc_policy=getattr(args, "timer_ctc_policy", "shadow"),
         video_source=create_video_source(
             getattr(args, "video_decoder_device", "auto")
         ),
@@ -547,6 +545,7 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
             raid_skill_analyzer=raid_skill_analyzer,
             battle_cost_classifier=battle_cost_classifier,
             mobile_ocr_batch_size=getattr(args, "mobile_ocr_batch_size", 8),
+            timer_ctc_policy=getattr(args, "timer_ctc_policy", "shadow"),
             video_source=create_video_source(
                 getattr(args, "video_decoder_device", "auto")
             ),
@@ -581,7 +580,6 @@ def _create_video_analysis_runtime(args: argparse.Namespace) -> tuple[Any, Any, 
     ocr_config = OCRBackendConfig(
         det_batch_num=getattr(args, "mobile_ocr_batch_size", 8),
         rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
-        server_rec_batch_num=getattr(args, "server_ocr_rec_batch_size", 16),
         rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
     )
     prepare_ocr_tensorrt_caches(ocr_config)

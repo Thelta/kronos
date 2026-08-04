@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 from importlib import metadata
@@ -214,6 +214,133 @@ class TensorRTShapeProfile:
         return _hash_json(payload)[:16]
 
 
+class OrtCudaOutputLease:
+    """Exclusive lifetime owner for CUDA-resident ORT outputs.
+
+    The returned output objects are deliberately opaque ``OrtValue`` instances.
+    Consumers may inspect or adapt them while this lease is alive, but must not
+    retain aliases after :meth:`release`.  A future Torch/DLPack adapter belongs
+    at this boundary once its ownership contract is verified against the pinned
+    ONNX Runtime and PyTorch versions.
+
+    The input tensor and I/O binding are retained because ORT's device buffers
+    and any aliases derived from them are only valid for the lease lifetime.
+    ``release`` is explicit and strict: double release and output access after
+    release raise ``RuntimeError``.  The lease can also be used as a context
+    manager.
+    """
+
+    def __init__(
+        self,
+        *,
+        outputs: Sequence[Any],
+        output_names: Sequence[str],
+        device_id: int,
+        input_tensor: Any,
+        binding: Any,
+        on_release: Any | None = None,
+    ) -> None:
+        self._outputs: tuple[Any, ...] | None = tuple(outputs)
+        self._input_tensor: Any | None = input_tensor
+        self._binding: Any | None = binding
+        self._on_release: Any | None = on_release
+        self.output_names = tuple(output_names)
+        self.device_id = int(device_id)
+        self.estimated_bytes = sum(_estimate_ort_value_bytes(value) for value in outputs)
+
+    @property
+    def released(self) -> bool:
+        return self._outputs is None
+
+    @property
+    def outputs(self) -> tuple[Any, ...]:
+        """Opaque CUDA ``OrtValue`` outputs, valid only until release."""
+        if self._outputs is None:
+            raise RuntimeError("CUDA output lease has been released")
+        return self._outputs
+
+    def release(self) -> None:
+        """Invalidate outputs and drop all objects that own their storage."""
+        if self._outputs is None:
+            raise RuntimeError("CUDA output lease has already been released")
+        self._outputs = None
+        self._binding = None
+        self._input_tensor = None
+        callback, self._on_release = self._on_release, None
+        if callback is not None:
+            callback()
+
+    def compact(self, compactor: Any) -> Any:
+        """Compact leased outputs and always release their full device buffers.
+
+        ``compactor`` is the deliberately narrow adaptation boundary.  It must
+        finish any device work and return storage independent of the leased ORT
+        outputs.  This keeps fake runtimes testable without claiming that their
+        opaque values can be zero-copy aliased by Torch.
+        """
+        if self._outputs is None:
+            raise RuntimeError("CUDA output lease has been released")
+        try:
+            return compactor(self.outputs, self.device_id)
+        finally:
+            self.release()
+
+    def __enter__(self) -> OrtCudaOutputLease:
+        if self.released:
+            raise RuntimeError("CUDA output lease has been released")
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
+        self.release()
+
+
+_ORT_ELEMENT_BYTES: dict[str, int] = {
+    "bool": 1,
+    "int8": 1,
+    "uint8": 1,
+    "float16": 2,
+    "bfloat16": 2,
+    "int16": 2,
+    "uint16": 2,
+    "float": 4,
+    "float32": 4,
+    "int32": 4,
+    "uint32": 4,
+    "double": 8,
+    "float64": 8,
+    "int64": 8,
+    "uint64": 8,
+    "complex64": 8,
+    "complex128": 16,
+}
+
+
+def _estimate_ort_value_bytes(value: Any) -> int:
+    """Estimate dense tensor storage without copying an OrtValue to the host."""
+    shape_member = getattr(value, "shape", None)
+    shape = shape_member() if callable(shape_member) else shape_member
+    type_member = getattr(value, "data_type", None)
+    data_type = type_member() if callable(type_member) else type_member
+    if shape is None or data_type is None:
+        return 0
+    normalized_type = str(data_type).strip().lower()
+    if normalized_type.startswith("tensor(") and normalized_type.endswith(")"):
+        normalized_type = normalized_type[7:-1]
+    element_bytes = _ORT_ELEMENT_BYTES.get(normalized_type)
+    if element_bytes is None:
+        return 0
+    elements = 1
+    try:
+        for dimension in shape:
+            dimension = int(dimension)
+            if dimension < 0:
+                return 0
+            elements *= dimension
+    except (TypeError, ValueError):
+        return 0
+    return elements * element_bytes
+
+
 @dataclass(frozen=True)
 class OrtSessionBinding:
     """An owned ORT session plus the resolved provider and cache diagnostics."""
@@ -224,6 +351,17 @@ class OrtSessionBinding:
     active_providers: tuple[str, ...]
     engine_cache_path: Path | None
     timing_cache_path: Path | None
+    _cuda_lease_state: list[bool] = field(
+        default_factory=lambda: [False], compare=False, repr=False
+    )
+    _cuda_lease_lock: Any = field(
+        default_factory=threading.Lock, compare=False, repr=False
+    )
+    _cuda_lease_semaphore: Any = field(
+        default_factory=lambda: threading.BoundedSemaphore(1),
+        compare=False,
+        repr=False,
+    )
 
     def warmup(
         self,
@@ -289,6 +427,89 @@ class OrtSessionBinding:
         # Detector postprocessing is NumPy/OpenCV based, so only outputs cross
         # to host. `input_tensor` is still alive until the call completes.
         return list(binding.copy_outputs_to_cpu())
+
+    def run_torch_input_cuda_outputs(
+        self,
+        input_tensor: Any,
+        *,
+        input_name: str | None = None,
+        output_names: Sequence[str] | None = None,
+        wait_for_output_lease: bool = False,
+    ) -> OrtCudaOutputLease:
+        """Run a CUDA tensor and lease CUDA-resident opaque ORT outputs.
+
+        This is additive to :meth:`run_torch_input`, whose host-copy behavior is
+        intentionally unchanged.  Callers must release the result (or use it as
+        a context manager) before discarding it.
+        """
+        np, torch = _lazy_tensor_runtime()
+
+        if not self._cuda_lease_semaphore.acquire(blocking=wait_for_output_lease):
+            raise RuntimeError(
+                "only one in-flight CUDA output lease is allowed per ORT session"
+            )
+        with self._cuda_lease_lock:
+            self._cuda_lease_state[0] = True
+
+        def release_slot() -> None:
+            with self._cuda_lease_lock:
+                self._cuda_lease_state[0] = False
+            self._cuda_lease_semaphore.release()
+
+        try:
+            if not isinstance(input_tensor, torch.Tensor) or not input_tensor.is_cuda:
+                raise TypeError("run_torch_input_cuda_outputs requires a CUDA torch.Tensor")
+            if input_tensor.dtype is not torch.float32:
+                raise TypeError("ORT CUDA-bound input must have dtype torch.float32")
+            if not input_tensor.is_contiguous():
+                raise ValueError("ORT CUDA-bound input must be contiguous")
+            if not any(
+                provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+                for provider in self.active_providers
+            ):
+                raise RuntimeError("CUDA-resident outputs require an active CUDA or TensorRT provider")
+
+            native_session = getattr(self.session, "_session", self.session)
+            inputs = list(native_session.get_inputs())
+            resolved_input_name = input_name or (
+                str(inputs[0].name) if len(inputs) == 1 else None
+            )
+            if not resolved_input_name:
+                raise ValueError("input_name is required for a multi-input ORT session")
+            resolved_outputs = list(output_names) if output_names is not None else [
+                str(output.name) for output in native_session.get_outputs()
+            ]
+
+            device_index = input_tensor.device.index
+            if device_index is None:
+                device_index = 0
+            torch.cuda.current_stream(input_tensor.device).synchronize()
+            binding = native_session.io_binding()
+            binding.bind_input(
+                name=resolved_input_name,
+                device_type="cuda",
+                device_id=device_index,
+                element_type=np.float32,
+                shape=tuple(input_tensor.shape),
+                buffer_ptr=input_tensor.data_ptr(),
+            )
+            for output_name in resolved_outputs:
+                binding.bind_output(output_name, "cuda", device_index)
+            binding.synchronize_inputs()
+            native_session.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            outputs = list(binding.get_outputs())
+            return OrtCudaOutputLease(
+                outputs=outputs,
+                output_names=resolved_outputs,
+                device_id=device_index,
+                input_tensor=input_tensor,
+                binding=binding,
+                on_release=release_slot,
+            )
+        except BaseException:
+            release_slot()
+            raise
 
 
 @dataclass(frozen=True)
@@ -834,6 +1055,7 @@ def _lazy_tensor_runtime() -> tuple[Any, Any]:
 
 
 __all__ = [
+    "OrtCudaOutputLease",
     "OrtRuntimeConfig",
     "OrtSessionBinding",
     "TensorRTEngineCacheStatus",

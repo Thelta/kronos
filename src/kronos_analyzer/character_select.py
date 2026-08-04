@@ -33,6 +33,19 @@ class StarValueResult:
     chosen_source: str
     star_color: str
     crop_file: str | None = None
+    threshold_value: str = ""
+    threshold_score: float | None = None
+    threshold_file: str | None = None
+
+
+@dataclass
+class _PendingStar:
+    level_line: OCRLine
+    region: tuple[int, int, int, int]
+    color_crop: Any
+    star_color: str
+    normal_candidate: OCRLine | None
+    image_stem: str
 
 
 @dataclass
@@ -71,6 +84,28 @@ def extract_star_value(
     config: CharacterSelectConfig,
     model_preset: OCRModelPreset | None = None,
 ) -> StarValueResult | None:
+    """Resolve one star through the same batched policy as roster extraction."""
+    results = _extract_star_values(
+        lines=lines,
+        level_lines=[level_line],
+        image_array=image_array,
+        image_stem=image_stem,
+        output_dir=output_dir,
+        engine=engine,
+        config=config,
+        model_preset=model_preset,
+    )
+    return results[0] if results else None
+
+
+def _prepare_star(
+    *,
+    lines: list[OCRLine],
+    level_line: OCRLine,
+    image_array: Any,
+    image_stem: str,
+    config: CharacterSelectConfig,
+) -> _PendingStar | None:
     region = box_to_region(
         level_line.box,
         above_height_multiplier=config.star_above_height_multiplier,
@@ -102,48 +137,154 @@ def extract_star_value(
     )
     star_color = detect_star_color(color_crop)
 
-    crop_path_name: str | None = None
-    crop_line: OCRLine | None = None
-    if normal_candidate is None:
-        crop = color_crop
-        crop_lines = engine.recognize_crops([crop], profile="digits", model_preset=model_preset)
-        crop_dump = OCRDump(
-            image=f"{image_stem}.slot_lv.png",
-            line_count=len(crop_lines),
-            combined_text="\n".join(line.text for line in crop_lines if line.text),
-            lines=crop_lines,
-        )
-        if output_dir is not None:
-            crop_path = output_dir / f"{image_stem}.slot_lv.png"
-            cv2.imwrite(str(crop_path), crop)
-            crop_path_name = crop_path.name
-            crop_json_path = output_dir / f"{image_stem}.slot_lv.json"
-            crop_txt_path = output_dir / f"{image_stem}.slot_lv.txt"
-            crop_json_path.write_text(
-                json.dumps(asdict(crop_dump), indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            crop_txt_path.write_text(render_text_dump(crop_dump), encoding="utf-8")
-        crop_line = crop_dump.lines[0] if crop_dump.lines else None
-
-    raw_value = normal_candidate.text if normal_candidate is not None else (crop_line.text if crop_line is not None else "")
-    chosen_source = "normal" if normal_candidate is not None else "specialized"
-    chosen_value = _validate_star_value(normalize_to_digits(raw_value), star_color)
-    if not chosen_value:
-        return None
-    return StarValueResult(
-        lv_text=level_line.text,
-        lv_box=level_line.box,
-        region=[float(region[0]), float(region[1]), float(region[2]), float(region[3])],
-        normal_value=normal_candidate.text if normal_candidate is not None else "",
-        normal_score=normal_candidate.score if normal_candidate is not None else None,
-        crop_value=crop_line.text if crop_line is not None else "",
-        crop_score=crop_line.score if crop_line is not None else None,
-        chosen_value=chosen_value,
-        chosen_source=chosen_source,
+    return _PendingStar(
+        level_line=level_line,
+        region=region,
+        color_crop=color_crop,
         star_color=star_color,
-        crop_file=crop_path_name,
+        normal_candidate=normal_candidate,
+        image_stem=image_stem,
     )
+
+
+def _extract_star_values(
+    *,
+    lines: list[OCRLine],
+    level_lines: list[OCRLine],
+    image_array: Any,
+    image_stem: str,
+    output_dir: Path | None,
+    engine: OCREngine,
+    config: CharacterSelectConfig,
+    model_preset: OCRModelPreset | None,
+) -> list[StarValueResult]:
+    """Resolve stars in stable slot order with at most two mobile batches.
+
+    Full-frame mobile evidence wins when it is valid for the detected badge
+    colour.  The remaining crops share one normal digits batch; only its
+    abstentions share a second fixed-threshold batch.
+    """
+    pending = [
+        candidate
+        for index, level_line in enumerate(level_lines, start=1)
+        if (
+            candidate := _prepare_star(
+                lines=lines,
+                level_line=level_line,
+                image_array=image_array,
+                image_stem=f"{image_stem}.slot_{index}",
+                config=config,
+            )
+        ) is not None
+    ]
+    original_lines: dict[int, OCRLine | None] = {}
+    unresolved: list[int] = []
+    for index, candidate in enumerate(pending):
+        normal = candidate.normal_candidate
+        if normal is not None and _validate_star_value(
+            normalize_to_digits(normal.text), candidate.star_color
+        ):
+            continue
+        unresolved.append(index)
+    if unresolved:
+        recognized = engine.recognize_crops(
+            [pending[index].color_crop for index in unresolved],
+            profile="digits",
+            model_preset=model_preset,
+        )
+        if len(recognized) != len(unresolved):
+            raise ValueError("star recognizer returned a different result count")
+        original_lines = dict(zip(unresolved, recognized, strict=True))
+
+    threshold_lines: dict[int, OCRLine | None] = {}
+    threshold_crops: dict[int, Any] = {}
+    threshold_needed = [
+        index
+        for index in unresolved
+        if not _validate_star_value(
+            normalize_to_digits((original_lines.get(index).text if original_lines.get(index) else "")),
+            pending[index].star_color,
+        )
+    ]
+    if threshold_needed:
+        for index in threshold_needed:
+            gray = cv2.cvtColor(pending[index].color_crop, cv2.COLOR_BGR2GRAY)
+            _, threshold_crops[index] = cv2.threshold(
+                gray, 120, 255, cv2.THRESH_BINARY
+            )
+        recognized = engine.recognize_crops(
+            [threshold_crops[index] for index in threshold_needed],
+            profile="digits",
+            model_preset=model_preset,
+        )
+        if len(recognized) != len(threshold_needed):
+            raise ValueError("threshold star recognizer returned a different result count")
+        threshold_lines = dict(zip(threshold_needed, recognized, strict=True))
+
+    results: list[StarValueResult] = []
+    for index, candidate in enumerate(pending):
+        normal = candidate.normal_candidate
+        original = original_lines.get(index)
+        threshold = threshold_lines.get(index)
+        normal_value = normal.text if normal is not None else ""
+        original_value = original.text if original is not None else ""
+        threshold_value = threshold.text if threshold is not None else ""
+        chosen_value = _validate_star_value(normalize_to_digits(normal_value), candidate.star_color)
+        chosen_source = "normal"
+        if not chosen_value:
+            chosen_value = _validate_star_value(normalize_to_digits(original_value), candidate.star_color)
+            chosen_source = "specialized"
+        if not chosen_value:
+            chosen_value = _validate_star_value(normalize_to_digits(threshold_value), candidate.star_color)
+            chosen_source = "thresholded"
+        if not chosen_value:
+            continue
+        crop_file = None
+        threshold_file = None
+        if output_dir is not None and original is not None:
+            crop_file = _write_star_crop_dump(
+                output_dir, candidate.image_stem, candidate.color_crop, [original], "slot_lv"
+            )
+        if output_dir is not None and threshold is not None:
+            threshold_file = _write_star_crop_dump(
+                output_dir, candidate.image_stem, threshold_crops[index], [threshold], "slot_lv_threshold"
+            )
+        results.append(StarValueResult(
+            lv_text=candidate.level_line.text,
+            lv_box=candidate.level_line.box,
+            region=[float(value) for value in candidate.region],
+            normal_value=normal_value,
+            normal_score=normal.score if normal is not None else None,
+            crop_value=original_value,
+            crop_score=original.score if original is not None else None,
+            chosen_value=chosen_value,
+            chosen_source=chosen_source,
+            star_color=candidate.star_color,
+            crop_file=crop_file,
+            threshold_value=threshold_value,
+            threshold_score=threshold.score if threshold is not None else None,
+            threshold_file=threshold_file,
+        ))
+    return results
+
+
+def _write_star_crop_dump(
+    output_dir: Path,
+    image_stem: str,
+    crop: Any,
+    lines: list[OCRLine],
+    suffix: str,
+) -> str:
+    path = output_dir / f"{image_stem}.{suffix}.png"
+    cv2.imwrite(str(path), crop)
+    dump = OCRDump(path.name, len(lines), "\n".join(line.text for line in lines if line.text), lines)
+    (output_dir / f"{image_stem}.{suffix}.json").write_text(
+        json.dumps(asdict(dump), indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    (output_dir / f"{image_stem}.{suffix}.txt").write_text(
+        render_text_dump(dump), encoding="utf-8"
+    )
+    return path.name
 
 
 def extract_students(
@@ -187,24 +328,23 @@ def extract_students(
     known_names = load_student_names()
 
     students: list[StudentResult] = []
-    star_results: list[StarValueResult] = []
+    star_results = _extract_star_values(
+        lines=lines,
+        level_lines=[slot.level_line for slot in slots],
+        image_array=image_array,
+        image_stem=image_stem,
+        output_dir=output_dir,
+        engine=engine,
+        config=config,
+        model_preset=model_preset,
+    )
+    star_by_level = {id(result.lv_box): result for result in star_results}
     for slot in slots:
         name_match = find_name_candidate_in_region(lines, slot.name_region, config.lv_pattern)
         raw_name = name_match.text if name_match is not None else ""
         resolved = resolve_name(raw_name, known_names) if raw_name else ""
 
-        star_result = extract_star_value(
-            lines=lines,
-            level_line=slot.level_line,
-            image_array=image_array,
-            image_stem=f"{image_stem}.slot_{slot.slot_index}",
-            output_dir=output_dir,
-            engine=engine,
-            config=config,
-            model_preset=model_preset,
-        )
-        if star_result is not None:
-            star_results.append(star_result)
+        star_result = star_by_level.get(id(slot.level_line.box))
         star_value = star_result.chosen_value if star_result is not None else ""
         star_color = star_result.star_color if star_result is not None else ""
         students.append(

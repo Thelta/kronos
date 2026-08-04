@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Iterable, Iterator, Mapping
 
-from .offline_runtime import BoundedCloseableQueue
+from .offline_runtime import BoundedCloseableQueue, shutdown_executor
 from .pipeline_profiler import PipelineProfiler, run_profiled_executor
 
 
@@ -248,7 +248,7 @@ class AsyncCheckpointWriter:
                     await self._commit(batch)
                     batch = []
         finally:
-            self._executor.shutdown(wait=True, cancel_futures=False)
+            await shutdown_executor(self._executor, cancel_futures=False)
 
     async def _commit(
         self,

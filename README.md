@@ -36,7 +36,7 @@ for a new namespace compiles TensorRT engines and can take several minutes; late
 processes deserialize the cached engines. Do not copy engine files between different
 GPU architectures.
 
-`analyze-video` prepares any missing mobile and server OCR engines before it creates
+`analyze-video` prepares any missing mobile OCR engines before it creates
 the persistent raid-model sessions. Each missing OCR component is built and warmed in
 its own short-lived process so TensorRT receives the available build memory, then the
 normal RapidOCR sessions deserialize the completed caches. A failed isolated build
@@ -52,7 +52,7 @@ one broad profile: detection spans `32x32` through `2048x2048`, classification s
 batches 1-64 at `48x192`, and recognition spans batches 1-16 and widths 32-2048.
 Classification optimizes for batch 6. Recognition processes at most 16 crops per
 batch and optimizes for batch 8 at width 320, keeping long-text support while its
-server-model engine builds within a 6 GB GPU.
+mobile-model engine runs within a 6 GB GPU.
 Recognition inputs wider than 2048 are resized to the profile maximum before the
 existing TensorRT session runs.
 The existing ORT engine cache is reused after its initial build.

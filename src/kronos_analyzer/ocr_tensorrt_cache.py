@@ -32,9 +32,6 @@ OCRComponent = Literal["det", "cls", "rec"]
 logger = logging.getLogger(__name__)
 
 _BUILD_ORDER: tuple[tuple[OCRModelPreset, OCRComponent], ...] = (
-    ("server", "rec"),
-    ("server", "det"),
-    ("server", "cls"),
     ("mobile", "rec"),
     ("mobile", "det"),
     ("mobile", "cls"),
@@ -154,7 +151,6 @@ def _resolve_build_request(
         profile = _rapidocr_tensorrt_profile(
             component,
             session,
-            preset=preset,
             det_batch_num=resolved_config.det_batch_num,
             rec_batch_num=resolved_config.rec_batch_num,
         )
