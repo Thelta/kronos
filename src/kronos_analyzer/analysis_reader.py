@@ -148,7 +148,17 @@ def aggregate_video_attempts(path: str | Path) -> list[SessionSummary]:
     """
 
     loaded = load_video_analysis(path)
-    return aggregate_observations(loaded.observations)
+    summaries = aggregate_observations(loaded.observations)
+    # Thumbnail evidence is optional on legacy artifacts.  It is deliberately
+    # attached as a separate field rather than folded into character-select
+    # roster_json/students.
+    from .thumbnail_analysis_store import load_thumbnail_team_assignments
+
+    assignments = load_thumbnail_team_assignments(path)
+    for summary in summaries:
+        for team in summary.team_segments:
+            team.thumbnail_team = assignments.get((summary.attempt_index, team.segment_index))
+    return summaries
 
 
 def _load_selected_detections(connection: Any) -> dict[int, tuple[RaidSkillResult, ...]]:

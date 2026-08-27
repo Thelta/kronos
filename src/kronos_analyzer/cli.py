@@ -106,6 +106,30 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument("--battle-cost-max-value", type=int, default=11)
     video_parser.set_defaults(handler=handle_analyze_video)
 
+    thumbnail_parser = subparsers.add_parser(
+        "analyze-thumbnail",
+        help="Recognize ordered thumbnail teams and attach immutable evidence to L1.",
+    )
+    thumbnail_parser.add_argument("--input", type=Path, required=True, help="Thumbnail image.")
+    thumbnail_parser.add_argument("--video-id", required=True, help="YouTube video identifier for the thumbnail.")
+    thumbnail_parser.add_argument("--analysis", type=Path, required=True, help="Canonical per-video analysis DuckDB.")
+    thumbnail_parser.add_argument("--artifact-output", type=Path, required=True, help="Versioned thumbnail analysis JSON.")
+    thumbnail_parser.add_argument("--yolo-model", type=Path, required=True)
+    thumbnail_parser.add_argument("--character-model", type=Path, required=True)
+    thumbnail_parser.add_argument("--cache", type=Path, required=True, help="Matching portrait embedding cache.")
+    thumbnail_parser.add_argument("--students-json", type=Path, required=True, help="Local SchaleDB students.min.json.")
+    thumbnail_parser.add_argument("--provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
+    thumbnail_parser.add_argument("--device-id", type=int, default=0)
+    thumbnail_parser.add_argument("--input-size", type=int, default=1280)
+    thumbnail_parser.add_argument("--proposal-confidence", type=float, default=0.05)
+    thumbnail_parser.add_argument("--anchor-confidence", type=float, default=0.25)
+    thumbnail_parser.add_argument("--nms-iou", type=float, default=0.50)
+    thumbnail_parser.add_argument("--minimum-similarity", type=float, default=0.45)
+    thumbnail_parser.add_argument("--minimum-margin", type=float, default=0.12)
+    thumbnail_parser.add_argument("--topk", type=int, default=5)
+    thumbnail_parser.add_argument("--yolo-canvas-fallback", action="store_true")
+    thumbnail_parser.set_defaults(handler=handle_analyze_thumbnail)
+
     discovery_parser = subparsers.add_parser(
         "discover-videos",
         help="Discover YouTube Total Assault videos in one single-shot cycle.",
@@ -381,6 +405,57 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         result.skill_detection_count,
     )
     print(f"{input_path.name} -> {analysis_path.name}")
+    return 0
+
+
+def handle_analyze_thumbnail(args: argparse.Namespace) -> int:
+    import cv2
+
+    from .character_prediction import CharacterCardPredictor
+    from .character_recognition import CharacterRecognitionConfig, CharacterRecognizer
+    from .inference_layers import ArcFaceModelConfig, CharacterArcFaceLayer, YOLOModelConfig, YOLOModelLayer
+    from .student_identity import StudentIdentityResolver
+    from .thumbnail_analysis import build_thumbnail_analysis_artifact, write_thumbnail_analysis_artifact
+    from .thumbnail_analysis_store import attach_thumbnail_analysis
+    from .thumbnail_roster import ThumbnailRosterAnalyzer, ThumbnailRosterConfig
+
+    if not args.input.is_file():
+        raise FileNotFoundError(f"Thumbnail image was not found: {args.input}")
+    image = cv2.imread(str(args.input), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"OpenCV could not decode thumbnail image: {args.input}")
+    runtime = OrtRuntimeConfig(preferred_provider=args.provider, cuda_device_id=args.device_id)
+    config = ThumbnailRosterConfig(
+        proposal_confidence=args.proposal_confidence,
+        anchor_confidence=args.anchor_confidence,
+        nms_iou_threshold=args.nms_iou,
+        minimum_similarity=args.minimum_similarity,
+        minimum_similarity_margin=args.minimum_margin,
+        retry_on_failed_layout_canvas=args.yolo_canvas_fallback,
+        expected_team_size=6,
+    )
+    detector = YOLOModelLayer(YOLOModelConfig(
+        model_path=args.yolo_model, runtime=runtime, input_size=(args.input_size, args.input_size),
+        confidence_threshold=config.proposal_confidence,
+    ))
+    character_layer = CharacterArcFaceLayer(ArcFaceModelConfig(model_path=args.character_model, runtime=runtime))
+    recognizer = CharacterRecognizer.from_cache(
+        character_layer, args.cache, CharacterRecognitionConfig(top_k=args.topk),
+    )
+    result = ThumbnailRosterAnalyzer(detector, CharacterCardPredictor(character_layer), recognizer, config).analyze(image)
+    artifact = build_thumbnail_analysis_artifact(
+        result, video_id=args.video_id, source_image_path=args.input,
+        resolver=StudentIdentityResolver.from_json(args.students_json),
+        analyzer_config=asdict(config),
+        model_provenance={"yolo_model": str(args.yolo_model), "character_model": str(args.character_model),
+                          "canonical_cache": str(args.cache), "provider": args.provider},
+    )
+    artifact_path = write_thumbnail_analysis_artifact(args.artifact_output, artifact)
+    association = attach_thumbnail_analysis(args.analysis, artifact)
+    print(json.dumps({"artifact": str(artifact_path), "analysis": str(args.analysis), "teams": len(artifact.teams),
+                      "complete_teams": sum(team.status == "complete" for team in artifact.teams),
+                      "partial_teams": sum(team.status == "partial" for team in artifact.teams),
+                      "association": association}, ensure_ascii=False))
     return 0
 
 

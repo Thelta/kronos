@@ -162,6 +162,10 @@ class TeamSegmentSummary:
     total_hp: int | None = None
     damage: int | None = None
     warnings: list[str] | None = None
+    # Immutable thumbnail evidence assigned after normalization.  It is kept
+    # separate from ``students`` because thumbnail and character-select data
+    # have different provenance and slot geometry.
+    thumbnail_team: Any | None = None
 
 
 @dataclass

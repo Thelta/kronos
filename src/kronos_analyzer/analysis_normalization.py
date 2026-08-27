@@ -85,6 +85,14 @@ def normalize_analysis_database(path: str | Path, *, raid_boss: str) -> Path:
             connection.execute("DELETE FROM raid_team_segments")
             _insert_timer_records(connection, records)
             _insert_team_segments(connection, summaries)
+            # Thumbnail evidence is immutable and lives in independent tables.
+            # Its ordinal link is derived from the normalized segment set, so
+            # recreate it whenever normalization recreates segment rows.
+            tables = {row[0] for row in connection.execute("SHOW TABLES").fetchall()}
+            if "thumbnail_analysis" in tables:
+                from .thumbnail_analysis_store import refresh_thumbnail_team_assignments
+
+                refresh_thumbnail_team_assignments(connection)
             connection.execute("COMMIT")
         except BaseException:
             connection.execute("ROLLBACK")

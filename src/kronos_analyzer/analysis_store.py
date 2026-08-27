@@ -407,6 +407,12 @@ class VideoAnalysisStore:
             WHERE scene = 'raid'
             """
         )
+        # Thumbnail evidence is a first-class L1 relation, but it is produced
+        # after video normalization.  Its tables therefore stay independent of
+        # the derived raid_team_segments roster_json.
+        from .thumbnail_analysis_store import ensure_thumbnail_schema
+
+        ensure_thumbnail_schema(connection)
 
 
 def _validated_embedding(value: Any, expected_dim: int) -> Any:

@@ -80,6 +80,15 @@ from .thumbnail_roster import (
     ThumbnailRosterSlot,
     ThumbnailTeam,
 )
+from .thumbnail_analysis import (
+    THUMBNAIL_ANALYSIS_ARTIFACT_VERSION,
+    ThumbnailAnalysisArtifact,
+    ThumbnailAnalysisSlot,
+    ThumbnailAnalysisTeam,
+    build_thumbnail_analysis_artifact,
+    read_thumbnail_analysis_artifact,
+    write_thumbnail_analysis_artifact,
+)
 
 __all__ = [
     "ArcFaceModelConfig",
@@ -132,6 +141,10 @@ __all__ = [
     "ThumbnailRosterResult",
     "ThumbnailRosterSlot",
     "ThumbnailTeam",
+    "THUMBNAIL_ANALYSIS_ARTIFACT_VERSION",
+    "ThumbnailAnalysisArtifact",
+    "ThumbnailAnalysisSlot",
+    "ThumbnailAnalysisTeam",
     "YOLOModelConfig",
     "YOLOModelLayer",
     "bind_ort_session",
@@ -147,6 +160,9 @@ __all__ = [
     "normalize_analysis_database",
     "resolve_raid_boss",
     "student_portrait_url",
+    "build_thumbnail_analysis_artifact",
+    "read_thumbnail_analysis_artifact",
+    "write_thumbnail_analysis_artifact",
     "upgrade_analysis_artifact",
     "infer_video_skill_card_uses",
     "main",
