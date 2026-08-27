@@ -1,0 +1,3929 @@
+{
+ "schema_version": 2,
+ "portraits": {
+  "Skill_Portrait_Airi": {
+   "sid": "23000",
+   "source": "costume"
+  },
+  "Skill_Portrait_Akane": {
+   "sid": "13000",
+   "source": "costume"
+  },
+  "Skill_Portrait_Akari": {
+   "sid": "13002",
+   "source": "costume"
+  },
+  "Skill_Portrait_Aris": {
+   "sid": "10015",
+   "source": "costume"
+  },
+  "Skill_Portrait_Aru": {
+   "sid": "10000",
+   "source": "costume"
+  },
+  "Skill_Portrait_Aru_newyear": {
+   "sid": "10031",
+   "source": "costume"
+  },
+  "Skill_Portrait_Asuna": {
+   "sid": "16001",
+   "source": "costume"
+  },
+  "Skill_Portrait_Atsuko": {
+   "sid": "10042",
+   "source": "costume"
+  },
+  "Skill_Portrait_Ayane": {
+   "sid": "23005",
+   "source": "costume"
+  },
+  "Skill_Portrait_Azusa": {
+   "sid": "10019",
+   "source": "costume"
+  },
+  "Skill_Portrait_Azusa_Swimsuit": {
+   "sid": "10021",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0055": {
+   "sid": "23007",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0056": {
+   "sid": "10019",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0057": {
+   "sid": "10020",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0058": {
+   "sid": "20005",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0059": {
+   "sid": "10021",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0060": {
+   "sid": "16005",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0061": {
+   "sid": "20004",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0062": {
+   "sid": "16006",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0063": {
+   "sid": "10022",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0064": {
+   "sid": "10023",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0065": {
+   "sid": "10024",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0066": {
+   "sid": "10025",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0067": {
+   "sid": "10061",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0068": {
+   "sid": "20024",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0069": {
+   "sid": "10059",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0070": {
+   "sid": "10110",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0071": {
+   "sid": "10077",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0072": {
+   "sid": "23008",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0073": {
+   "sid": "10036",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0075": {
+   "sid": "10049",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0076": {
+   "sid": "20058",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0077": {
+   "sid": "16014",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0079": {
+   "sid": "20033",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0080": {
+   "sid": "20040",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0081": {
+   "sid": "20012",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0082": {
+   "sid": "10113",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0083": {
+   "sid": "20008",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0084": {
+   "sid": "10031",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0085": {
+   "sid": "10032",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0086": {
+   "sid": "10064",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0087": {
+   "sid": "20025",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0088": {
+   "sid": "10060",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0089": {
+   "sid": "10078",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0090": {
+   "sid": "20011",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0091": {
+   "sid": "10045",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0092": {
+   "sid": "10044",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0095": {
+   "sid": "10052",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0098": {
+   "sid": "10028",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0099": {
+   "sid": "20019",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0100": {
+   "sid": "10027",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0101": {
+   "sid": "10026",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0103": {
+   "sid": "10048",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0104": {
+   "sid": "10042",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0105": {
+   "sid": "10041",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0106": {
+   "sid": "20017",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0107": {
+   "sid": "10065",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0109": {
+   "sid": "20046",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0110": {
+   "sid": "10090",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0111": {
+   "sid": "10033",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0113": {
+   "sid": "16009",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0114": {
+   "sid": "10040",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0115": {
+   "sid": "10034",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0116": {
+   "sid": "20015",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0119": {
+   "sid": "10037",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0120": {
+   "sid": "16007",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0122": {
+   "sid": "10055",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0123": {
+   "sid": "20031",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0124": {
+   "sid": "10075",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0126": {
+   "sid": "13013",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0133": {
+   "sid": "20006",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0134": {
+   "sid": "10104",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0135": {
+   "sid": "10069",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0136": {
+   "sid": "10093",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0137": {
+   "sid": "10050",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0138": {
+   "sid": "10070",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0139": {
+   "sid": "20039",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0140": {
+   "sid": "13012",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0141": {
+   "sid": "16008",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0142": {
+   "sid": "10038",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0143": {
+   "sid": "20018",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0144": {
+   "sid": "20014",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0145": {
+   "sid": "10039",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0152": {
+   "sid": "10058",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0155": {
+   "sid": "10029",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0156": {
+   "sid": "20016",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0158": {
+   "sid": "20041",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0159": {
+   "sid": "20020",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0160": {
+   "sid": "20013",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0161": {
+   "sid": "10081",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0163": {
+   "sid": "10030",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0164": {
+   "sid": "20009",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0165": {
+   "sid": "20010",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0166": {
+   "sid": "16018",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0167": {
+   "sid": "10068",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0169": {
+   "sid": "10035",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0170": {
+   "sid": "20023",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0172": {
+   "sid": "10139",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0173": {
+   "sid": "10140",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0174": {
+   "sid": "16020",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0175": {
+   "sid": "10043",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0176": {
+   "sid": "26007",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0177": {
+   "sid": "20022",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0178": {
+   "sid": "10047",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0179": {
+   "sid": "10046",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0180": {
+   "sid": "26008",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0181": {
+   "sid": "16010",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0182": {
+   "sid": "10051",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0183": {
+   "sid": "20029",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0184": {
+   "sid": "10053",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0185": {
+   "sid": "10076",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0186": {
+   "sid": "10054",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0187": {
+   "sid": "10062",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0187Mod": {
+   "sid": "10062",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0188": {
+   "sid": "20027",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0189": {
+   "sid": "20036",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0190": {
+   "sid": "16011",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0191": {
+   "sid": "10057",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0192": {
+   "sid": "16012",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0193": {
+   "sid": "20030",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0194": {
+   "sid": "10056",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0195": {
+   "sid": "20021",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0196": {
+   "sid": "20034",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0197": {
+   "sid": "20043",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0198": {
+   "sid": "10063",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0200": {
+   "sid": "10066",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0201": {
+   "sid": "10094",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0202": {
+   "sid": "10095",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0203": {
+   "sid": "26009",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0204": {
+   "sid": "10073",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0205": {
+   "sid": "16013",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0209": {
+   "sid": "10074",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0210": {
+   "sid": "20028",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0211": {
+   "sid": "10067",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0214": {
+   "sid": "20026",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0215": {
+   "sid": "10071",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0216": {
+   "sid": "10097",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0217": {
+   "sid": "10072",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0218": {
+   "sid": "26010",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0219": {
+   "sid": "20032",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0220": {
+   "sid": "10092",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0221": {
+   "sid": "10120",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0222": {
+   "sid": "10119",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0224": {
+   "sid": "10082",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0225": {
+   "sid": "10083",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0228": {
+   "sid": "20052",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0229": {
+   "sid": "10131",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0230": {
+   "sid": "10086",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0230_01": {
+   "sid": "10086",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0230_02": {
+   "sid": "10086",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0230_03": {
+   "sid": "10086",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0231": {
+   "sid": "10087",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0232": {
+   "sid": "10084",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0233": {
+   "sid": "10085",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0235": {
+   "sid": "20042",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0238": {
+   "sid": "10107",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0239": {
+   "sid": "10088",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0240": {
+   "sid": "10089",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0242": {
+   "sid": "10117",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0243": {
+   "sid": "10118",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0245": {
+   "sid": "10115",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0246": {
+   "sid": "20059",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0247": {
+   "sid": "10141",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0250": {
+   "sid": "10091",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0251": {
+   "sid": "16015",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0255": {
+   "sid": "20035",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0257": {
+   "sid": "20045",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0258": {
+   "sid": "10098",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0258_01": {
+   "sid": "10099",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0258_02": {
+   "sid": "10098",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0259": {
+   "sid": "10116",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0260": {
+   "sid": "10096",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0261": {
+   "sid": "20037",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0262": {
+   "sid": "26012",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0263": {
+   "sid": "10100",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0264": {
+   "sid": "10137",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0266": {
+   "sid": "10101",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0267": {
+   "sid": "26013",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0268": {
+   "sid": "20049",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0269": {
+   "sid": "10102",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0270": {
+   "sid": "10103",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0271": {
+   "sid": "20038",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0273": {
+   "sid": "10105",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0274": {
+   "sid": "10106",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0275": {
+   "sid": "16016",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0280": {
+   "sid": "10111",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0280_01": {
+   "sid": "10111",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0281": {
+   "sid": "10112",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0282": {
+   "sid": "26014",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0284": {
+   "sid": "10108",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0285": {
+   "sid": "10109",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0285_01": {
+   "sid": "10109",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0286": {
+   "sid": "10114",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0287": {
+   "sid": "20044",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0288": {
+   "sid": "16017",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0291": {
+   "sid": "10124",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0292": {
+   "sid": "26015",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0293": {
+   "sid": "20048",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0294": {
+   "sid": "10122",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0294_01": {
+   "sid": "10122",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0295": {
+   "sid": "10123",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0296": {
+   "sid": "20053",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0297": {
+   "sid": "10132",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0300": {
+   "sid": "20047",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0301": {
+   "sid": "10121",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0302": {
+   "sid": "13014",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0303": {
+   "sid": "10142",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0304": {
+   "sid": "10125",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0305": {
+   "sid": "10138",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0306": {
+   "sid": "10126",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0307": {
+   "sid": "20057",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0309": {
+   "sid": "10130",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0310": {
+   "sid": "20056",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0317": {
+   "sid": "10127",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0318": {
+   "sid": "10128",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0319": {
+   "sid": "20050",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0325": {
+   "sid": "10129",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0326": {
+   "sid": "20051",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0331": {
+   "sid": "10133",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0332": {
+   "sid": "20054",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0333": {
+   "sid": "16019",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0334": {
+   "sid": "10134",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0334_01": {
+   "sid": "10134",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0334_02": {
+   "sid": "10134",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0335": {
+   "sid": "10135",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0336": {
+   "sid": "20055",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0337": {
+   "sid": "10136",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0355": {
+   "sid": "10143",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0355_01": {
+   "sid": "10143",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_CH0355_01_01": {
+   "sid": "10143",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0355_02": {
+   "sid": "10144",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0356": {
+   "sid": "10145",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0356_01": {
+   "sid": "10145",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH9996": {
+   "sid": "26011",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH9997": {
+   "sid": "10080",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH9998": {
+   "sid": "10079",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH9999": {
+   "sid": "20007",
+   "source": "costume"
+  },
+  "Skill_Portrait_Cherino": {
+   "sid": "10017",
+   "source": "costume"
+  },
+  "Skill_Portrait_Chinatsu": {
+   "sid": "26000",
+   "source": "costume"
+  },
+  "Skill_Portrait_Chise": {
+   "sid": "13001",
+   "source": "costume"
+  },
+  "Skill_Portrait_Eimi": {
+   "sid": "10001",
+   "source": "costume"
+  },
+  "Skill_Portrait_Fuuka": {
+   "sid": "23001",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hanae": {
+   "sid": "23002",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hanako": {
+   "sid": "23007",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hare": {
+   "sid": "23003",
+   "source": "costume"
+  },
+  "Skill_Portrait_Haruka": {
+   "sid": "16000",
+   "source": "costume"
+  },
+  "Skill_Portrait_Haruna": {
+   "sid": "10002",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hasumi": {
+   "sid": "13003",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hibiki": {
+   "sid": "20000",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hihumi": {
+   "sid": "10003",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hina": {
+   "sid": "10004",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hinata": {
+   "sid": "10036",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hiyori": {
+   "sid": "20017",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hoshino": {
+   "sid": "10005",
+   "source": "costume"
+  },
+  "Skill_Portrait_Hoshino_Swimsuit": {
+   "sid": "10045",
+   "source": "costume"
+  },
+  "Skill_Portrait_Ibuki": {
+   "sid": "16014",
+   "source": "costume"
+  },
+  "Skill_Portrait_Iori": {
+   "sid": "10006",
+   "source": "costume"
+  },
+  "Skill_Portrait_Izumi": {
+   "sid": "10009",
+   "source": "costume"
+  },
+  "Skill_Portrait_Izumi_swimsuit": {
+   "sid": "16006",
+   "source": "costume"
+  },
+  "Skill_Portrait_Izuna": {
+   "sid": "10014",
+   "source": "costume"
+  },
+  "Skill_Portrait_Juri": {
+   "sid": "26002",
+   "source": "costume"
+  },
+  "Skill_Portrait_Kaede": {
+   "sid": "20015",
+   "source": "costume"
+  },
+  "Skill_Portrait_Karin": {
+   "sid": "20001",
+   "source": "costume"
+  },
+  "Skill_Portrait_Kayoko": {
+   "sid": "13005",
+   "source": "costume"
+  },
+  "Skill_Portrait_Kazusa": {
+   "sid": "10049",
+   "source": "costume"
+  },
+  "Skill_Portrait_Kirino": {
+   "sid": "13012",
+   "source": "costume"
+  },
+  "Skill_Portrait_Koharu": {
+   "sid": "10020",
+   "source": "costume"
+  },
+  "Skill_Portrait_Kotama": {
+   "sid": "26001",
+   "source": "costume"
+  },
+  "Skill_Portrait_Kotori": {
+   "sid": "16002",
+   "source": "costume"
+  },
+  "Skill_Portrait_Maki": {
+   "sid": "10007",
+   "source": "costume"
+  },
+  "Skill_Portrait_Mari": {
+   "sid": "23008",
+   "source": "costume"
+  },
+  "Skill_Portrait_Marina": {
+   "sid": "10037",
+   "source": "costume"
+  },
+  "Skill_Portrait_Mashiro": {
+   "sid": "20003",
+   "source": "costume"
+  },
+  "Skill_Portrait_Midori": {
+   "sid": "10016",
+   "source": "costume"
+  },
+  "Skill_Portrait_Mimori": {
+   "sid": "10034",
+   "source": "costume"
+  },
+  "Skill_Portrait_Misaki": {
+   "sid": "10041",
+   "source": "costume"
+  },
+  "Skill_Portrait_Miyako": {
+   "sid": "10038",
+   "source": "costume"
+  },
+  "Skill_Portrait_Moe": {
+   "sid": "20018",
+   "source": "costume"
+  },
+  "Skill_Portrait_Momiji": {
+   "sid": "13013",
+   "source": "costume"
+  },
+  "Skill_Portrait_Momoi": {
+   "sid": "13011",
+   "source": "costume"
+  },
+  "Skill_Portrait_Mutsuki": {
+   "sid": "13006",
+   "source": "costume"
+  },
+  "Skill_Portrait_Mutsuki_newyear": {
+   "sid": "10032",
+   "source": "costume"
+  },
+  "Skill_Portrait_Nagisa": {
+   "sid": "20024",
+   "source": "costume"
+  },
+  "Skill_Portrait_Neru": {
+   "sid": "10008",
+   "source": "costume"
+  },
+  "Skill_Portrait_Nodoka": {
+   "sid": "26006",
+   "source": "costume"
+  },
+  "Skill_Portrait_Nonomi": {
+   "sid": "13004",
+   "source": "costume"
+  },
+  "Skill_Portrait_Pina": {
+   "sid": "16004",
+   "source": "costume"
+  },
+  "Skill_Portrait_Sakurako": {
+   "sid": "10061",
+   "source": "costume"
+  },
+  "Skill_Portrait_Saori": {
+   "sid": "10048",
+   "source": "costume"
+  },
+  "Skill_Portrait_Saya": {
+   "sid": "20002",
+   "source": "costume"
+  },
+  "Skill_Portrait_Saya_Casual": {
+   "sid": "20006",
+   "source": "costume"
+  },
+  "Skill_Portrait_Sena": {
+   "sid": "20012",
+   "source": "costume"
+  },
+  "Skill_Portrait_Serika": {
+   "sid": "13008",
+   "source": "costume"
+  },
+  "Skill_Portrait_Serika_newyear": {
+   "sid": "20011",
+   "source": "costume"
+  },
+  "Skill_Portrait_Serina": {
+   "sid": "26003",
+   "source": "costume"
+  },
+  "Skill_Portrait_Shigure": {
+   "sid": "10055",
+   "source": "costume"
+  },
+  "Skill_Portrait_Shimiko": {
+   "sid": "26004",
+   "source": "costume"
+  },
+  "Skill_Portrait_Shiroko": {
+   "sid": "10010",
+   "source": "costume"
+  },
+  "Skill_Portrait_Shiroko_ridingsuit": {
+   "sid": "10024",
+   "source": "costume"
+  },
+  "Skill_Portrait_Shizuko": {
+   "sid": "23006",
+   "source": "costume"
+  },
+  "Skill_Portrait_Shun": {
+   "sid": "10011",
+   "source": "costume"
+  },
+  "Skill_Portrait_Sumire": {
+   "sid": "10012",
+   "source": "costume"
+  },
+  "Skill_Portrait_Suzumi": {
+   "sid": "16003",
+   "source": "costume"
+  },
+  "Skill_Portrait_Tomoe": {
+   "sid": "16007",
+   "source": "costume"
+  },
+  "Skill_Portrait_Tsubaki": {
+   "sid": "13009",
+   "source": "costume"
+  },
+  "Skill_Portrait_Tsurugi": {
+   "sid": "10013",
+   "source": "costume"
+  },
+  "Skill_Portrait_Utaha": {
+   "sid": "23004",
+   "source": "costume"
+  },
+  "Skill_Portrait_Wakamo": {
+   "sid": "10033",
+   "source": "costume"
+  },
+  "Skill_Portrait_Yoshimi": {
+   "sid": "26005",
+   "source": "costume"
+  },
+  "Skill_Portrait_Yuuka": {
+   "sid": "13010",
+   "source": "costume"
+  },
+  "Skill_Portrait_Yuzu": {
+   "sid": "10018",
+   "source": "costume"
+  },
+  "Skill_Portrait_Zunko": {
+   "sid": "13007",
+   "source": "costume"
+  },
+  "Skill_Portrait_airi": {
+   "sid": "23000",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_airi_band": {
+   "sid": "16015",
+   "source": "path_name"
+  },
+  "Skill_Portrait_akane": {
+   "sid": "13000",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_akane_bunnygirl": {
+   "sid": "20019",
+   "source": "path_name"
+  },
+  "Skill_Portrait_akane_uniform": {
+   "sid": "20057",
+   "source": "path_name"
+  },
+  "Skill_Portrait_akari": {
+   "sid": "13002",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_akari_newyear": {
+   "sid": "20034",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ako": {
+   "sid": "20008",
+   "source": "costume"
+  },
+  "Skill_Portrait_ako_dress": {
+   "sid": "10087",
+   "source": "path_name"
+  },
+  "Skill_Portrait_aoba": {
+   "sid": "16017",
+   "source": "path_name"
+  },
+  "Skill_Portrait_aris": {
+   "sid": "10015",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_aris_battle": {
+   "sid": "10134",
+   "source": "path_name"
+  },
+  "Skill_Portrait_aris_maid": {
+   "sid": "10066",
+   "source": "path_name"
+  },
+  "Skill_Portrait_aru": {
+   "sid": "10000",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_aru_dress": {
+   "sid": "10089",
+   "source": "path_name"
+  },
+  "Skill_Portrait_aru_newyear": {
+   "sid": "10031",
+   "source": "path_name"
+  },
+  "Skill_Portrait_asuna": {
+   "sid": "16001",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_asuna_bunnygirl": {
+   "sid": "10028",
+   "source": "path_name"
+  },
+  "Skill_Portrait_asuna_uniform": {
+   "sid": "10112",
+   "source": "path_name"
+  },
+  "Skill_Portrait_atsuko": {
+   "sid": "10042",
+   "source": "path_name"
+  },
+  "Skill_Portrait_atsuko_swimsuit": {
+   "sid": "26013",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ayane": {
+   "sid": "23005",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_ayane_swimsuit": {
+   "sid": "26007",
+   "source": "path_name"
+  },
+  "Skill_Portrait_azusa": {
+   "sid": "10019",
+   "source": "path_name"
+  },
+  "Skill_Portrait_azusa_swimsuit": {
+   "sid": "10021",
+   "source": "path_name"
+  },
+  "Skill_Portrait_cherino": {
+   "sid": "10017",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_cherino_onsen": {
+   "sid": "20009",
+   "source": "path_name"
+  },
+  "Skill_Portrait_chiaki": {
+   "sid": "10107",
+   "source": "path_name"
+  },
+  "Skill_Portrait_chihiro": {
+   "sid": "20013",
+   "source": "path_name"
+  },
+  "Skill_Portrait_chinatsu": {
+   "sid": "26000",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_chinatsu_onsen": {
+   "sid": "10030",
+   "source": "path_name"
+  },
+  "Skill_Portrait_chise": {
+   "sid": "13001",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_chise_swimsuit": {
+   "sid": "10047",
+   "source": "path_name"
+  },
+  "Skill_Portrait_eimi": {
+   "sid": "10001",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_eimi_battle": {
+   "sid": "10136",
+   "source": "path_name"
+  },
+  "Skill_Portrait_eimi_swimsuit": {
+   "sid": "20032",
+   "source": "path_name"
+  },
+  "Skill_Portrait_eri": {
+   "sid": "10125",
+   "source": "path_name"
+  },
+  "Skill_Portrait_erika": {
+   "sid": "20058",
+   "source": "costume"
+  },
+  "Skill_Portrait_fubuki": {
+   "sid": "16008",
+   "source": "path_name"
+  },
+  "Skill_Portrait_fubuki_swimsuit": {
+   "sid": "20037",
+   "source": "path_name"
+  },
+  "Skill_Portrait_fuuka": {
+   "sid": "23001",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_fuuka_newyear": {
+   "sid": "20022",
+   "source": "path_name"
+  },
+  "Skill_Portrait_fuyu": {
+   "sid": "10128",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hanae": {
+   "sid": "23002",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_hanae_christmas": {
+   "sid": "20021",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hanako": {
+   "sid": "23007",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hanako_swimsuit": {
+   "sid": "10074",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hare": {
+   "sid": "23003",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_hare_camp": {
+   "sid": "10085",
+   "source": "path_name"
+  },
+  "Skill_Portrait_haruka": {
+   "sid": "16000",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_haruka_dress": {
+   "sid": "10141",
+   "source": "path_name"
+  },
+  "Skill_Portrait_haruka_newyear": {
+   "sid": "20025",
+   "source": "path_name"
+  },
+  "Skill_Portrait_haruna": {
+   "sid": "10002",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_haruna_newyear": {
+   "sid": "10057",
+   "source": "path_name"
+  },
+  "Skill_Portrait_haruna_track": {
+   "sid": "20030",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hasumi": {
+   "sid": "13003",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_hasumi_swimsuit": {
+   "sid": "10124",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hasumi_track": {
+   "sid": "16011",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hatsune_miku": {
+   "sid": "20007",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hibiki": {
+   "sid": "20000",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_hibiki_cheerleader": {
+   "sid": "16010",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hifumi": {
+   "sid": "10003",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hifumi_swimsuit": {
+   "sid": "20005",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hikari": {
+   "sid": "10117",
+   "source": "path_name"
+  },
+  "Skill_Portrait_himari": {
+   "sid": "20020",
+   "source": "path_name"
+  },
+  "Skill_Portrait_himari_battle": {
+   "sid": "20054",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hina": {
+   "sid": "10004",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_hina_dress": {
+   "sid": "10086",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hina_swimsuit": {
+   "sid": "10022",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hinata": {
+   "sid": "10036",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hinata_swimsuit": {
+   "sid": "20028",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hiyori": {
+   "sid": "20017",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hiyori_swimsuit": {
+   "sid": "10102",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hoshino": {
+   "sid": "10005",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_hoshino_battle_dealer": {
+   "sid": "10099",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hoshino_battle_tank": {
+   "sid": "10098",
+   "source": "path_name"
+  },
+  "Skill_Portrait_hoshino_swimsuit": {
+   "sid": "10045",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ibuki": {
+   "sid": "16014",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ichika": {
+   "sid": "10077",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ichika_swimsuit": {
+   "sid": "26015",
+   "source": "path_name"
+  },
+  "Skill_Portrait_iori": {
+   "sid": "10006",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_iori_swimsuit": {
+   "sid": "10023",
+   "source": "path_name"
+  },
+  "Skill_Portrait_iroha": {
+   "sid": "20016",
+   "source": "path_name"
+  },
+  "Skill_Portrait_izumi": {
+   "sid": "10009",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_izumi_newyear": {
+   "sid": "20043",
+   "source": "path_name"
+  },
+  "Skill_Portrait_izumi_swimsuit": {
+   "sid": "16006",
+   "source": "path_name"
+  },
+  "Skill_Portrait_izuna": {
+   "sid": "10014",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_izuna_swimsuit": {
+   "sid": "10046",
+   "source": "path_name"
+  },
+  "Skill_Portrait_junko": {
+   "sid": "13007",
+   "source": "path_name"
+  },
+  "Skill_Portrait_junko_newyear": {
+   "sid": "16012",
+   "source": "path_name"
+  },
+  "Skill_Portrait_juri": {
+   "sid": "26002",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_juri_parttime": {
+   "sid": "10114",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kaede": {
+   "sid": "20015",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kaho": {
+   "sid": "10065",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kanna": {
+   "sid": "20023",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kanna_swimsuit": {
+   "sid": "10096",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kanoe": {
+   "sid": "10126",
+   "source": "path_name"
+  },
+  "Skill_Portrait_karin": {
+   "sid": "20001",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_karin_bunnygirl": {
+   "sid": "10027",
+   "source": "path_name"
+  },
+  "Skill_Portrait_karin_uniform": {
+   "sid": "26014",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kasumi": {
+   "sid": "10078",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kayoko": {
+   "sid": "13005",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_kayoko_dress": {
+   "sid": "10088",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kayoko_newyear": {
+   "sid": "10064",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kazusa": {
+   "sid": "10049",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kazusa_band": {
+   "sid": "10091",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kei": {
+   "sid": "10135",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kikyou": {
+   "sid": "10083",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kikyou_swimsuit": {
+   "sid": "20047",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kirara": {
+   "sid": "10093",
+   "source": "costume"
+  },
+  "Skill_Portrait_kirino": {
+   "sid": "13012",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kirino_swimsuit": {
+   "sid": "26012",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kisaki": {
+   "sid": "20039",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kisaki_swimsuit": {
+   "sid": "10145",
+   "source": "path_name"
+  },
+  "Skill_Portrait_koharu": {
+   "sid": "10020",
+   "source": "path_name"
+  },
+  "Skill_Portrait_koharu_swimsuit": {
+   "sid": "16013",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kokona": {
+   "sid": "10050",
+   "source": "path_name"
+  },
+  "Skill_Portrait_konoka": {
+   "sid": "10137",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kotama": {
+   "sid": "26001",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_kotama_camp": {
+   "sid": "10084",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kotori": {
+   "sid": "16002",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_kotori_cheerleader": {
+   "sid": "10076",
+   "source": "path_name"
+  },
+  "Skill_Portrait_koyuki": {
+   "sid": "10063",
+   "source": "path_name"
+  },
+  "Skill_Portrait_koyuki_pajama": {
+   "sid": "20056",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kurumi": {
+   "sid": "10140",
+   "source": "path_name"
+  },
+  "Skill_Portrait_maki": {
+   "sid": "10007",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_maki_camp": {
+   "sid": "20042",
+   "source": "path_name"
+  },
+  "Skill_Portrait_makoto": {
+   "sid": "20033",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mari": {
+   "sid": "23008",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mari_idol": {
+   "sid": "10105",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mari_track": {
+   "sid": "10054",
+   "source": "path_name"
+  },
+  "Skill_Portrait_marina": {
+   "sid": "10037",
+   "source": "path_name"
+  },
+  "Skill_Portrait_marina_qipao": {
+   "sid": "10103",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mashiro": {
+   "sid": "20003",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_mashiro_swimsuit": {
+   "sid": "20004",
+   "source": "costume"
+  },
+  "Skill_Portrait_megu": {
+   "sid": "10060",
+   "source": "path_name"
+  },
+  "Skill_Portrait_meru": {
+   "sid": "10075",
+   "source": "path_name"
+  },
+  "Skill_Portrait_michiru": {
+   "sid": "16009",
+   "source": "path_name"
+  },
+  "Skill_Portrait_michiru_dress": {
+   "sid": "20053",
+   "source": "path_name"
+  },
+  "Skill_Portrait_midori": {
+   "sid": "10016",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_midori_maid": {
+   "sid": "10095",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mika": {
+   "sid": "10059",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mika_swimsuit": {
+   "sid": "10122",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mimori": {
+   "sid": "10034",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mimori_swimsuit": {
+   "sid": "20029",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mina": {
+   "sid": "10070",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mine": {
+   "sid": "10058",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mine_idol": {
+   "sid": "16016",
+   "source": "path_name"
+  },
+  "Skill_Portrait_minori": {
+   "sid": "20026",
+   "source": "path_name"
+  },
+  "Skill_Portrait_misaka_mikoto": {
+   "sid": "10079",
+   "source": "path_name"
+  },
+  "Skill_Portrait_misaki": {
+   "sid": "10041",
+   "source": "path_name"
+  },
+  "Skill_Portrait_misaki_swimsuit": {
+   "sid": "20049",
+   "source": "path_name"
+  },
+  "Skill_Portrait_miyako": {
+   "sid": "10038",
+   "source": "path_name"
+  },
+  "Skill_Portrait_miyako_swimsuit": {
+   "sid": "10071",
+   "source": "path_name"
+  },
+  "Skill_Portrait_miyo": {
+   "sid": "10127",
+   "source": "path_name"
+  },
+  "Skill_Portrait_miyu": {
+   "sid": "10039",
+   "source": "path_name"
+  },
+  "Skill_Portrait_miyu_swimsuit": {
+   "sid": "26010",
+   "source": "path_name"
+  },
+  "Skill_Portrait_moe": {
+   "sid": "20018",
+   "source": "path_name"
+  },
+  "Skill_Portrait_moe_swimsuit": {
+   "sid": "10097",
+   "source": "path_name"
+  },
+  "Skill_Portrait_momiji": {
+   "sid": "13013",
+   "source": "path_name"
+  },
+  "Skill_Portrait_momoi": {
+   "sid": "13011",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_momoi_maid": {
+   "sid": "10094",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mutsuki": {
+   "sid": "13006",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_mutsuki_dress": {
+   "sid": "20059",
+   "source": "path_name"
+  },
+  "Skill_Portrait_mutsuki_newyear": {
+   "sid": "10032",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nagisa": {
+   "sid": "20024",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nagisa_swimsuit": {
+   "sid": "20048",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nagusa": {
+   "sid": "10119",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nagusa_swimsuit": {
+   "sid": "10142",
+   "source": "path_name"
+  },
+  "Skill_Portrait_natsu": {
+   "sid": "10029",
+   "source": "path_name"
+  },
+  "Skill_Portrait_natsu_band": {
+   "sid": "10120",
+   "source": "path_name"
+  },
+  "Skill_Portrait_neru": {
+   "sid": "10008",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_neru_bunnygirl": {
+   "sid": "10026",
+   "source": "path_name"
+  },
+  "Skill_Portrait_neru_uniform": {
+   "sid": "10111",
+   "source": "path_name"
+  },
+  "Skill_Portrait_niko": {
+   "sid": "10139",
+   "source": "path_name"
+  },
+  "Skill_Portrait_niya": {
+   "sid": "20046",
+   "source": "path_name"
+  },
+  "Skill_Portrait_noa": {
+   "sid": "10052",
+   "source": "path_name"
+  },
+  "Skill_Portrait_noa_pajama": {
+   "sid": "10109",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nodoka": {
+   "sid": "26006",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_nodoka_onsen": {
+   "sid": "20010",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nonomi": {
+   "sid": "13004",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_nonomi_swimsuit": {
+   "sid": "10044",
+   "source": "path_name"
+  },
+  "Skill_Portrait_nozomi": {
+   "sid": "10118",
+   "source": "path_name"
+  },
+  "Skill_Portrait_otogi": {
+   "sid": "16020",
+   "source": "path_name"
+  },
+  "Skill_Portrait_pina": {
+   "sid": "16004",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_pina_guide": {
+   "sid": "20045",
+   "source": "path_name"
+  },
+  "Skill_Portrait_rabu": {
+   "sid": "16018",
+   "source": "path_name"
+  },
+  "Skill_Portrait_rei": {
+   "sid": "10115",
+   "source": "path_name"
+  },
+  "Skill_Portrait_reijo": {
+   "sid": "10104",
+   "source": "path_name"
+  },
+  "Skill_Portrait_reisa": {
+   "sid": "10068",
+   "source": "path_name"
+  },
+  "Skill_Portrait_reisa_magical": {
+   "sid": "20051",
+   "source": "path_name"
+  },
+  "Skill_Portrait_reizyo": {
+   "sid": "10104",
+   "source": "costume"
+  },
+  "Skill_Portrait_rena": {
+   "sid": "10138",
+   "source": "path_name"
+  },
+  "Skill_Portrait_renge": {
+   "sid": "10082",
+   "source": "path_name"
+  },
+  "Skill_Portrait_renge_swimsuit": {
+   "sid": "13014",
+   "source": "path_name"
+  },
+  "Skill_Portrait_rio": {
+   "sid": "20041",
+   "source": "path_name"
+  },
+  "Skill_Portrait_rio_battle": {
+   "sid": "10133",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ritsu": {
+   "sid": "20050",
+   "source": "path_name"
+  },
+  "Skill_Portrait_rumi": {
+   "sid": "10069",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saki": {
+   "sid": "20014",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saki_swimsuit": {
+   "sid": "10072",
+   "source": "path_name"
+  },
+  "Skill_Portrait_sakurako": {
+   "sid": "10061",
+   "source": "path_name"
+  },
+  "Skill_Portrait_sakurako_idol": {
+   "sid": "10106",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saori": {
+   "sid": "10048",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saori_dress": {
+   "sid": "10116",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saori_swimsuit": {
+   "sid": "10101",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saten_ruiko": {
+   "sid": "26011",
+   "source": "path_name"
+  },
+  "Skill_Portrait_satsuki": {
+   "sid": "20040",
+   "source": "path_name"
+  },
+  "Skill_Portrait_saya": {
+   "sid": "20002",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_saya_casual": {
+   "sid": "20006",
+   "source": "path_name"
+  },
+  "Skill_Portrait_seia": {
+   "sid": "10110",
+   "source": "path_name"
+  },
+  "Skill_Portrait_seia_swimsuit": {
+   "sid": "10123",
+   "source": "path_name"
+  },
+  "Skill_Portrait_sena": {
+   "sid": "20012",
+   "source": "path_name"
+  },
+  "Skill_Portrait_sena_casual": {
+   "sid": "10113",
+   "source": "path_name"
+  },
+  "Skill_Portrait_serika": {
+   "sid": "13008",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_serika_newyear": {
+   "sid": "20011",
+   "source": "path_name"
+  },
+  "Skill_Portrait_serika_swimsuit": {
+   "sid": "20036",
+   "source": "path_name"
+  },
+  "Skill_Portrait_serina": {
+   "sid": "26003",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_serina_christmas": {
+   "sid": "10056",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shigure": {
+   "sid": "10055",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shigure_onsen": {
+   "sid": "20031",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shimiko": {
+   "sid": "26004",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_shiroko": {
+   "sid": "10010",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_shiroko_cycling": {
+   "sid": "10024",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shiroko_swimsuit": {
+   "sid": "20027",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shiroko_terror": {
+   "sid": "10100",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shizuko": {
+   "sid": "23006",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_shizuko_swimsuit": {
+   "sid": "26008",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shokuhou_misaki": {
+   "sid": "10080",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shun": {
+   "sid": "10011",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_shun_small": {
+   "sid": "10025",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shun_swimsuit": {
+   "sid": "10143",
+   "source": "path_name"
+  },
+  "Skill_Portrait_shunling_swimsuit": {
+   "sid": "10144",
+   "source": "path_name"
+  },
+  "Skill_Portrait_subaru": {
+   "sid": "10130",
+   "source": "path_name"
+  },
+  "Skill_Portrait_sumire": {
+   "sid": "10012",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_sumire_parttime": {
+   "sid": "20044",
+   "source": "path_name"
+  },
+  "Skill_Portrait_suzumi": {
+   "sid": "16003",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_suzumi_magical": {
+   "sid": "10129",
+   "source": "path_name"
+  },
+  "Skill_Portrait_takane": {
+   "sid": "10131",
+   "source": "path_name"
+  },
+  "Skill_Portrait_toki": {
+   "sid": "10062",
+   "source": "path_name"
+  },
+  "Skill_Portrait_toki_battle": {
+   "sid": "16019",
+   "source": "path_name"
+  },
+  "Skill_Portrait_toki_bunnygirl": {
+   "sid": "10067",
+   "source": "path_name"
+  },
+  "Skill_Portrait_tomoe": {
+   "sid": "16007",
+   "source": "path_name"
+  },
+  "Skill_Portrait_tomoe_qipao": {
+   "sid": "20038",
+   "source": "path_name"
+  },
+  "Skill_Portrait_tsubaki": {
+   "sid": "13009",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_tsubaki_guide": {
+   "sid": "20035",
+   "source": "path_name"
+  },
+  "Skill_Portrait_tsukuyo": {
+   "sid": "10040",
+   "source": "path_name"
+  },
+  "Skill_Portrait_tsukuyo_dress": {
+   "sid": "10132",
+   "source": "path_name"
+  },
+  "Skill_Portrait_tsurugi": {
+   "sid": "10013",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_tsurugi_swimsuit": {
+   "sid": "16005",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ui": {
+   "sid": "10035",
+   "source": "path_name"
+  },
+  "Skill_Portrait_ui_swimsuit": {
+   "sid": "10073",
+   "source": "path_name"
+  },
+  "Skill_Portrait_umika": {
+   "sid": "10090",
+   "source": "path_name"
+  },
+  "Skill_Portrait_utaha": {
+   "sid": "23004",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_utaha_cheerleader": {
+   "sid": "10051",
+   "source": "path_name"
+  },
+  "Skill_Portrait_wakamo": {
+   "sid": "10033",
+   "source": "path_name"
+  },
+  "Skill_Portrait_wakamo_swimsuit": {
+   "sid": "10043",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yakumo": {
+   "sid": "20052",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yoshimi": {
+   "sid": "26005",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_yoshimi_band": {
+   "sid": "10092",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yukari": {
+   "sid": "10081",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yukari_swimsuit": {
+   "sid": "10121",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yuuka": {
+   "sid": "13010",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_yuuka_pajama": {
+   "sid": "10108",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yuuka_track": {
+   "sid": "10053",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yuzu": {
+   "sid": "10018",
+   "source": "dev_name"
+  },
+  "Skill_Portrait_yuzu_battle": {
+   "sid": "20055",
+   "source": "path_name"
+  },
+  "Skill_Portrait_yuzu_maid": {
+   "sid": "26009",
+   "source": "path_name"
+  }
+ },
+ "students": {
+  "10000": {
+   "jp": "アル",
+   "en": "Aru",
+   "dev": "Aru",
+   "path": "aru"
+  },
+  "10001": {
+   "jp": "エイミ",
+   "en": "Eimi",
+   "dev": "Eimi",
+   "path": "eimi"
+  },
+  "10002": {
+   "jp": "ハルナ",
+   "en": "Haruna",
+   "dev": "Haruna",
+   "path": "haruna"
+  },
+  "10003": {
+   "jp": "ヒフミ",
+   "en": "Hifumi",
+   "dev": "Hihumi",
+   "path": "hifumi"
+  },
+  "10004": {
+   "jp": "ヒナ",
+   "en": "Hina",
+   "dev": "Hina",
+   "path": "hina"
+  },
+  "10005": {
+   "jp": "ホシノ",
+   "en": "Hoshino",
+   "dev": "Hoshino",
+   "path": "hoshino"
+  },
+  "10006": {
+   "jp": "イオリ",
+   "en": "Iori",
+   "dev": "Iori",
+   "path": "iori"
+  },
+  "10007": {
+   "jp": "マキ",
+   "en": "Maki",
+   "dev": "Maki",
+   "path": "maki"
+  },
+  "10008": {
+   "jp": "ネル",
+   "en": "Neru",
+   "dev": "Neru",
+   "path": "neru"
+  },
+  "10009": {
+   "jp": "イズミ",
+   "en": "Izumi",
+   "dev": "Izumi",
+   "path": "izumi"
+  },
+  "10010": {
+   "jp": "シロコ",
+   "en": "Shiroko",
+   "dev": "Shiroko",
+   "path": "shiroko"
+  },
+  "10011": {
+   "jp": "シュン",
+   "en": "Shun",
+   "dev": "Shun",
+   "path": "shun"
+  },
+  "10012": {
+   "jp": "スミレ",
+   "en": "Sumire",
+   "dev": "Sumire",
+   "path": "sumire"
+  },
+  "10013": {
+   "jp": "ツルギ",
+   "en": "Tsurugi",
+   "dev": "Tsurugi",
+   "path": "tsurugi"
+  },
+  "10014": {
+   "jp": "イズナ",
+   "en": "Izuna",
+   "dev": "Izuna",
+   "path": "izuna"
+  },
+  "10015": {
+   "jp": "アリス",
+   "en": "Aris",
+   "dev": "Aris",
+   "path": "aris"
+  },
+  "10016": {
+   "jp": "ミドリ",
+   "en": "Midori",
+   "dev": "Midori",
+   "path": "midori"
+  },
+  "10017": {
+   "jp": "チェリノ",
+   "en": "Cherino",
+   "dev": "Cherino",
+   "path": "cherino"
+  },
+  "10018": {
+   "jp": "ユズ",
+   "en": "Yuzu",
+   "dev": "Yuzu",
+   "path": "yuzu"
+  },
+  "10019": {
+   "jp": "アズサ",
+   "en": "Azusa",
+   "dev": "CH0056",
+   "path": "azusa"
+  },
+  "10020": {
+   "jp": "コハル",
+   "en": "Koharu",
+   "dev": "CH0057",
+   "path": "koharu"
+  },
+  "10021": {
+   "jp": "アズサ（水着）",
+   "en": "Azusa (Swimsuit)",
+   "dev": "CH0059",
+   "path": "azusa_swimsuit"
+  },
+  "10022": {
+   "jp": "ヒナ（水着）",
+   "en": "Hina (Swimsuit)",
+   "dev": "CH0063",
+   "path": "hina_swimsuit"
+  },
+  "10023": {
+   "jp": "イオリ（水着）",
+   "en": "Iori (Swimsuit)",
+   "dev": "CH0064",
+   "path": "iori_swimsuit"
+  },
+  "10024": {
+   "jp": "シロコ（ライディング）",
+   "en": "Shiroko (Cycling)",
+   "dev": "CH0065",
+   "path": "shiroko_cycling"
+  },
+  "10025": {
+   "jp": "シュン（幼女）",
+   "en": "Shun (Small)",
+   "dev": "CH0066",
+   "path": "shun_small"
+  },
+  "10026": {
+   "jp": "ネル（バニーガール）",
+   "en": "Neru (Bunny)",
+   "dev": "CH0101",
+   "path": "neru_bunnygirl"
+  },
+  "10027": {
+   "jp": "カリン（バニーガール）",
+   "en": "Karin (Bunny)",
+   "dev": "CH0100",
+   "path": "karin_bunnygirl"
+  },
+  "10028": {
+   "jp": "アスナ（バニーガール）",
+   "en": "Asuna (Bunny)",
+   "dev": "CH0098",
+   "path": "asuna_bunnygirl"
+  },
+  "10029": {
+   "jp": "ナツ",
+   "en": "Natsu",
+   "dev": "CH0155",
+   "path": "natsu"
+  },
+  "10030": {
+   "jp": "チナツ（温泉）",
+   "en": "Chinatsu (Hot Spring)",
+   "dev": "CH0163",
+   "path": "chinatsu_onsen"
+  },
+  "10031": {
+   "jp": "アル（正月）",
+   "en": "Aru (New Year)",
+   "dev": "CH0084",
+   "path": "aru_newyear"
+  },
+  "10032": {
+   "jp": "ムツキ（正月）",
+   "en": "Mutsuki (New Year)",
+   "dev": "CH0085",
+   "path": "mutsuki_newyear"
+  },
+  "10033": {
+   "jp": "ワカモ",
+   "en": "Wakamo",
+   "dev": "CH0111",
+   "path": "wakamo"
+  },
+  "10034": {
+   "jp": "ミモリ",
+   "en": "Mimori",
+   "dev": "CH0115",
+   "path": "mimori"
+  },
+  "10035": {
+   "jp": "ウイ",
+   "en": "Ui",
+   "dev": "CH0169",
+   "path": "ui"
+  },
+  "10036": {
+   "jp": "ヒナタ",
+   "en": "Hinata",
+   "dev": "CH0073",
+   "path": "hinata"
+  },
+  "10037": {
+   "jp": "マリナ",
+   "en": "Marina",
+   "dev": "CH0119",
+   "path": "marina"
+  },
+  "10038": {
+   "jp": "ミヤコ",
+   "en": "Miyako",
+   "dev": "CH0142",
+   "path": "miyako"
+  },
+  "10039": {
+   "jp": "ミユ",
+   "en": "Miyu",
+   "dev": "CH0145",
+   "path": "miyu"
+  },
+  "10040": {
+   "jp": "ツクヨ",
+   "en": "Tsukuyo",
+   "dev": "CH0114",
+   "path": "tsukuyo"
+  },
+  "10041": {
+   "jp": "ミサキ",
+   "en": "Misaki",
+   "dev": "CH0105",
+   "path": "misaki"
+  },
+  "10042": {
+   "jp": "アツコ",
+   "en": "Atsuko",
+   "dev": "CH0104",
+   "path": "atsuko"
+  },
+  "10043": {
+   "jp": "ワカモ（水着）",
+   "en": "Wakamo (Swimsuit)",
+   "dev": "CH0175",
+   "path": "wakamo_swimsuit"
+  },
+  "10044": {
+   "jp": "ノノミ（水着）",
+   "en": "Nonomi (Swimsuit)",
+   "dev": "CH0092",
+   "path": "nonomi_swimsuit"
+  },
+  "10045": {
+   "jp": "ホシノ（水着）",
+   "en": "Hoshino (Swimsuit)",
+   "dev": "CH0091",
+   "path": "hoshino_swimsuit"
+  },
+  "10046": {
+   "jp": "イズナ（水着）",
+   "en": "Izuna (Swimsuit)",
+   "dev": "CH0179",
+   "path": "izuna_swimsuit"
+  },
+  "10047": {
+   "jp": "チセ（水着）",
+   "en": "Chise (Swimsuit)",
+   "dev": "CH0178",
+   "path": "chise_swimsuit"
+  },
+  "10048": {
+   "jp": "サオリ",
+   "en": "Saori",
+   "dev": "CH0103",
+   "path": "saori"
+  },
+  "10049": {
+   "jp": "カズサ",
+   "en": "Kazusa",
+   "dev": "CH0075",
+   "path": "kazusa"
+  },
+  "10050": {
+   "jp": "ココナ",
+   "en": "Kokona",
+   "dev": "CH0137",
+   "path": "kokona"
+  },
+  "10051": {
+   "jp": "ウタハ（応援団）",
+   "en": "Utaha (Cheer Squad)",
+   "dev": "CH0182",
+   "path": "utaha_cheerleader"
+  },
+  "10052": {
+   "jp": "ノア",
+   "en": "Noa",
+   "dev": "CH0095",
+   "path": "noa"
+  },
+  "10053": {
+   "jp": "ユウカ（体操服）",
+   "en": "Yuuka (Track)",
+   "dev": "CH0184",
+   "path": "yuuka_track"
+  },
+  "10054": {
+   "jp": "マリー（体操服）",
+   "en": "Mari (Track)",
+   "dev": "CH0186",
+   "path": "mari_track"
+  },
+  "10055": {
+   "jp": "シグレ",
+   "en": "Shigure",
+   "dev": "CH0122",
+   "path": "shigure"
+  },
+  "10056": {
+   "jp": "セリナ（クリスマス）",
+   "en": "Serina (Christmas)",
+   "dev": "CH0194",
+   "path": "serina_christmas"
+  },
+  "10057": {
+   "jp": "ハルナ（正月）",
+   "en": "Haruna (New Year)",
+   "dev": "CH0191",
+   "path": "haruna_newyear"
+  },
+  "10058": {
+   "jp": "ミネ",
+   "en": "Mine",
+   "dev": "CH0152",
+   "path": "mine"
+  },
+  "10059": {
+   "jp": "ミカ",
+   "en": "Mika",
+   "dev": "CH0069",
+   "path": "mika"
+  },
+  "10060": {
+   "jp": "メグ",
+   "en": "Megu",
+   "dev": "CH0088",
+   "path": "megu"
+  },
+  "10061": {
+   "jp": "サクラコ",
+   "en": "Sakurako",
+   "dev": "CH0067",
+   "path": "sakurako"
+  },
+  "10062": {
+   "jp": "トキ",
+   "en": "Toki",
+   "dev": "CH0187",
+   "path": "toki"
+  },
+  "10063": {
+   "jp": "コユキ",
+   "en": "Koyuki",
+   "dev": "CH0198",
+   "path": "koyuki"
+  },
+  "10064": {
+   "jp": "カヨコ（正月）",
+   "en": "Kayoko (New Year)",
+   "dev": "CH0086",
+   "path": "kayoko_newyear"
+  },
+  "10065": {
+   "jp": "カホ",
+   "en": "Kaho",
+   "dev": "CH0107",
+   "path": "kaho"
+  },
+  "10066": {
+   "jp": "アリス（メイド）",
+   "en": "Aris (Maid)",
+   "dev": "CH0200",
+   "path": "aris_maid"
+  },
+  "10067": {
+   "jp": "トキ（バニーガール）",
+   "en": "Toki (Bunny)",
+   "dev": "CH0211",
+   "path": "toki_bunnygirl"
+  },
+  "10068": {
+   "jp": "レイサ",
+   "en": "Reisa",
+   "dev": "CH0167",
+   "path": "reisa"
+  },
+  "10069": {
+   "jp": "ルミ",
+   "en": "Rumi",
+   "dev": "CH0135",
+   "path": "rumi"
+  },
+  "10070": {
+   "jp": "ミナ",
+   "en": "Mina",
+   "dev": "CH0138",
+   "path": "mina"
+  },
+  "10071": {
+   "jp": "ミヤコ（水着）",
+   "en": "Miyako (Swimsuit)",
+   "dev": "CH0215",
+   "path": "miyako_swimsuit"
+  },
+  "10072": {
+   "jp": "サキ（水着）",
+   "en": "Saki (Swimsuit)",
+   "dev": "CH0217",
+   "path": "saki_swimsuit"
+  },
+  "10073": {
+   "jp": "ウイ（水着）",
+   "en": "Ui (Swimsuit)",
+   "dev": "CH0204",
+   "path": "ui_swimsuit"
+  },
+  "10074": {
+   "jp": "ハナコ（水着）",
+   "en": "Hanako (Swimsuit)",
+   "dev": "CH0209",
+   "path": "hanako_swimsuit"
+  },
+  "10075": {
+   "jp": "メル",
+   "en": "Meru",
+   "dev": "CH0124",
+   "path": "meru"
+  },
+  "10076": {
+   "jp": "コトリ（応援団）",
+   "en": "Kotori (Cheer Squad)",
+   "dev": "CH0185",
+   "path": "kotori_cheerleader"
+  },
+  "10077": {
+   "jp": "イチカ",
+   "en": "Ichika",
+   "dev": "CH0071",
+   "path": "ichika"
+  },
+  "10078": {
+   "jp": "カスミ",
+   "en": "Kasumi",
+   "dev": "CH0089",
+   "path": "kasumi"
+  },
+  "10079": {
+   "jp": "御坂美琴",
+   "en": "Misaka Mikoto",
+   "dev": "CH9998",
+   "path": "misaka_mikoto"
+  },
+  "10080": {
+   "jp": "食蜂操祈",
+   "en": "Shokuhou Misaki",
+   "dev": "CH9997",
+   "path": "shokuhou_misaki"
+  },
+  "10081": {
+   "jp": "ユカリ",
+   "en": "Yukari",
+   "dev": "CH0161",
+   "path": "yukari"
+  },
+  "10082": {
+   "jp": "レンゲ",
+   "en": "Renge",
+   "dev": "CH0224",
+   "path": "renge"
+  },
+  "10083": {
+   "jp": "キキョウ",
+   "en": "Kikyou",
+   "dev": "CH0225",
+   "path": "kikyou"
+  },
+  "10084": {
+   "jp": "コタマ（キャンプ）",
+   "en": "Kotama (Camp)",
+   "dev": "CH0232",
+   "path": "kotama_camp"
+  },
+  "10085": {
+   "jp": "ハレ（キャンプ）",
+   "en": "Hare (Camp)",
+   "dev": "CH0233",
+   "path": "hare_camp"
+  },
+  "10086": {
+   "jp": "ヒナ（ドレス）",
+   "en": "Hina (Dress)",
+   "dev": "CH0230",
+   "path": "hina_dress"
+  },
+  "10087": {
+   "jp": "アコ（ドレス）",
+   "en": "Ako (Dress)",
+   "dev": "CH0231",
+   "path": "ako_dress"
+  },
+  "10088": {
+   "jp": "カヨコ（ドレス）",
+   "en": "Kayoko (Dress)",
+   "dev": "CH0239",
+   "path": "kayoko_dress"
+  },
+  "10089": {
+   "jp": "アル（ドレス）",
+   "en": "Aru (Dress)",
+   "dev": "CH0240",
+   "path": "aru_dress"
+  },
+  "10090": {
+   "jp": "ウミカ",
+   "en": "Umika",
+   "dev": "CH0110",
+   "path": "umika"
+  },
+  "10091": {
+   "jp": "カズサ（バンド）",
+   "en": "Kazusa (Band)",
+   "dev": "CH0250",
+   "path": "kazusa_band"
+  },
+  "10092": {
+   "jp": "ヨシミ（バンド）",
+   "en": "Yoshimi (Band)",
+   "dev": "CH0220",
+   "path": "yoshimi_band"
+  },
+  "10093": {
+   "jp": "キララ",
+   "en": "Kirara",
+   "dev": "CH0136",
+   "path": "kirara"
+  },
+  "10094": {
+   "jp": "モモイ（メイド）",
+   "en": "Momoi (Maid)",
+   "dev": "CH0201",
+   "path": "momoi_maid"
+  },
+  "10095": {
+   "jp": "ミドリ（メイド）",
+   "en": "Midori (Maid)",
+   "dev": "CH0202",
+   "path": "midori_maid"
+  },
+  "10096": {
+   "jp": "カンナ（水着）",
+   "en": "Kanna (Swimsuit)",
+   "dev": "CH0260",
+   "path": "kanna_swimsuit"
+  },
+  "10097": {
+   "jp": "モエ（水着）",
+   "en": "Moe (Swimsuit)",
+   "dev": "CH0216",
+   "path": "moe_swimsuit"
+  },
+  "10098": {
+   "jp": "ホシノ（臨戦）",
+   "en": "Hoshino (Armed)",
+   "dev": "CH0258_02",
+   "path": "hoshino_battle_tank"
+  },
+  "10099": {
+   "jp": "ホシノ（臨戦）",
+   "en": "Hoshino (Armed)",
+   "dev": "CH0258_01",
+   "path": "hoshino_battle_dealer"
+  },
+  "10100": {
+   "jp": "シロコ＊テラー",
+   "en": "Shiroko*Terror",
+   "dev": "CH0263",
+   "path": "shiroko_terror"
+  },
+  "10101": {
+   "jp": "サオリ（水着）",
+   "en": "Saori (Swimsuit)",
+   "dev": "CH0266",
+   "path": "saori_swimsuit"
+  },
+  "10102": {
+   "jp": "ヒヨリ（水着）",
+   "en": "Hiyori (Swimsuit)",
+   "dev": "CH0269",
+   "path": "hiyori_swimsuit"
+  },
+  "10103": {
+   "jp": "マリナ（チーパオ）",
+   "en": "Marina (Qipao)",
+   "dev": "CH0270",
+   "path": "marina_qipao"
+  },
+  "10104": {
+   "jp": "レイジョ",
+   "en": "Reijo",
+   "dev": "CH0134",
+   "path": "reijo"
+  },
+  "10105": {
+   "jp": "マリー（アイドル）",
+   "en": "Mari (Pop Idol)",
+   "dev": "CH0273",
+   "path": "mari_idol"
+  },
+  "10106": {
+   "jp": "サクラコ（アイドル）",
+   "en": "Sakurako (Pop Idol)",
+   "dev": "CH0274",
+   "path": "sakurako_idol"
+  },
+  "10107": {
+   "jp": "チアキ",
+   "en": "Chiaki",
+   "dev": "CH0238",
+   "path": "chiaki"
+  },
+  "10108": {
+   "jp": "ユウカ（パジャマ）",
+   "en": "Yuuka (Pajamas)",
+   "dev": "CH0284",
+   "path": "yuuka_pajama"
+  },
+  "10109": {
+   "jp": "ノア（パジャマ）",
+   "en": "Noa (Pajamas)",
+   "dev": "CH0285",
+   "path": "noa_pajama"
+  },
+  "10110": {
+   "jp": "セイア",
+   "en": "Seia",
+   "dev": "CH0070",
+   "path": "seia"
+  },
+  "10111": {
+   "jp": "ネル（制服）",
+   "en": "Neru (School)",
+   "dev": "CH0280",
+   "path": "neru_uniform"
+  },
+  "10112": {
+   "jp": "アスナ（制服）",
+   "en": "Asuna (School)",
+   "dev": "CH0281",
+   "path": "asuna_uniform"
+  },
+  "10113": {
+   "jp": "セナ（私服）",
+   "en": "Sena (Casual)",
+   "dev": "CH0082",
+   "path": "sena_casual"
+  },
+  "10114": {
+   "jp": "ジュリ（アルバイト）",
+   "en": "Juri (Part-Timer)",
+   "dev": "CH0286",
+   "path": "juri_parttime"
+  },
+  "10115": {
+   "jp": "レイ",
+   "en": "Rei",
+   "dev": "CH0245",
+   "path": "rei"
+  },
+  "10116": {
+   "jp": "サオリ（ドレス）",
+   "en": "Saori (Dress)",
+   "dev": "CH0259",
+   "path": "saori_dress"
+  },
+  "10117": {
+   "jp": "ヒカリ",
+   "en": "Hikari",
+   "dev": "CH0242",
+   "path": "hikari"
+  },
+  "10118": {
+   "jp": "ノゾミ",
+   "en": "Nozomi",
+   "dev": "CH0243",
+   "path": "nozomi"
+  },
+  "10119": {
+   "jp": "ナグサ",
+   "en": "Nagusa",
+   "dev": "CH0222",
+   "path": "nagusa"
+  },
+  "10120": {
+   "jp": "ナツ（バンド）",
+   "en": "Natsu (Band)",
+   "dev": "CH0221",
+   "path": "natsu_band"
+  },
+  "10121": {
+   "jp": "ユカリ（水着）",
+   "en": "Yukari (Swimsuit)",
+   "dev": "CH0301",
+   "path": "yukari_swimsuit"
+  },
+  "10122": {
+   "jp": "ミカ（水着）",
+   "en": "Mika (Swimsuit)",
+   "dev": "CH0294",
+   "path": "mika_swimsuit"
+  },
+  "10123": {
+   "jp": "セイア（水着）",
+   "en": "Seia (Swimsuit)",
+   "dev": "CH0295",
+   "path": "seia_swimsuit"
+  },
+  "10124": {
+   "jp": "ハスミ（水着）",
+   "en": "Hasumi (Swimsuit)",
+   "dev": "CH0291",
+   "path": "hasumi_swimsuit"
+  },
+  "10125": {
+   "jp": "エリ",
+   "en": "Eri",
+   "dev": "CH0304",
+   "path": "eri"
+  },
+  "10126": {
+   "jp": "カノエ",
+   "en": "Kanoe",
+   "dev": "CH0306",
+   "path": "kanoe"
+  },
+  "10127": {
+   "jp": "ミヨ",
+   "en": "Miyo",
+   "dev": "CH0317",
+   "path": "miyo"
+  },
+  "10128": {
+   "jp": "フユ",
+   "en": "Fuyu",
+   "dev": "CH0318",
+   "path": "fuyu"
+  },
+  "10129": {
+   "jp": "スズミ（マジカル）",
+   "en": "Suzumi (Magical)",
+   "dev": "CH0325",
+   "path": "suzumi_magical"
+  },
+  "10130": {
+   "jp": "スバル",
+   "en": "Subaru",
+   "dev": "CH0309",
+   "path": "subaru"
+  },
+  "10131": {
+   "jp": "タカネ",
+   "en": "Takane",
+   "dev": "CH0229",
+   "path": "takane"
+  },
+  "10132": {
+   "jp": "ツクヨ（ドレス）",
+   "en": "Tsukuyo (Dress)",
+   "dev": "CH0297",
+   "path": "tsukuyo_dress"
+  },
+  "10133": {
+   "jp": "リオ（臨戦）",
+   "en": "Rio (Armed)",
+   "dev": "CH0331",
+   "path": "rio_battle"
+  },
+  "10134": {
+   "jp": "アリス（臨戦）",
+   "en": "Aris (Armed)",
+   "dev": "CH0334",
+   "path": "aris_battle"
+  },
+  "10135": {
+   "jp": "ケイ",
+   "en": "Kei",
+   "dev": "CH0335",
+   "path": "kei"
+  },
+  "10136": {
+   "jp": "エイミ（臨戦）",
+   "en": "Eimi (Armed)",
+   "dev": "CH0337",
+   "path": "eimi_battle"
+  },
+  "10137": {
+   "jp": "コノカ",
+   "en": "Konoka",
+   "dev": "CH0264",
+   "path": "konoka"
+  },
+  "10138": {
+   "jp": "レナ",
+   "en": "Rena",
+   "dev": "CH0305",
+   "path": "rena"
+  },
+  "10139": {
+   "jp": "ニコ",
+   "en": "Niko",
+   "dev": "CH0172",
+   "path": "niko"
+  },
+  "10140": {
+   "jp": "クルミ",
+   "en": "Kurumi",
+   "dev": "CH0173",
+   "path": "kurumi"
+  },
+  "10141": {
+   "jp": "ハルカ（ドレス）",
+   "en": "Haruka (Dress)",
+   "dev": "CH0247",
+   "path": "haruka_dress"
+  },
+  "10142": {
+   "jp": "ナグサ（水着）",
+   "en": "Nagusa (Swimsuit)",
+   "dev": "CH0303",
+   "path": "nagusa_swimsuit"
+  },
+  "10143": {
+   "jp": "シュン（水着）",
+   "en": "Shun (Swimsuit)",
+   "dev": "CH0355_01",
+   "path": "shun_swimsuit"
+  },
+  "10144": {
+   "jp": "シュン（水着）",
+   "en": "Shun (Swimsuit)",
+   "dev": "CH0355_02",
+   "path": "shunling_swimsuit"
+  },
+  "10145": {
+   "jp": "キサキ（水着）",
+   "en": "Kisaki (Swimsuit)",
+   "dev": "CH0356",
+   "path": "kisaki_swimsuit"
+  },
+  "13000": {
+   "jp": "アカネ",
+   "en": "Akane",
+   "dev": "Akane",
+   "path": "akane"
+  },
+  "13001": {
+   "jp": "チセ",
+   "en": "Chise",
+   "dev": "Chise",
+   "path": "chise"
+  },
+  "13002": {
+   "jp": "アカリ",
+   "en": "Akari",
+   "dev": "Akari",
+   "path": "akari"
+  },
+  "13003": {
+   "jp": "ハスミ",
+   "en": "Hasumi",
+   "dev": "Hasumi",
+   "path": "hasumi"
+  },
+  "13004": {
+   "jp": "ノノミ",
+   "en": "Nonomi",
+   "dev": "Nonomi",
+   "path": "nonomi"
+  },
+  "13005": {
+   "jp": "カヨコ",
+   "en": "Kayoko",
+   "dev": "Kayoko",
+   "path": "kayoko"
+  },
+  "13006": {
+   "jp": "ムツキ",
+   "en": "Mutsuki",
+   "dev": "Mutsuki",
+   "path": "mutsuki"
+  },
+  "13007": {
+   "jp": "ジュンコ",
+   "en": "Junko",
+   "dev": "Zunko",
+   "path": "junko"
+  },
+  "13008": {
+   "jp": "セリカ",
+   "en": "Serika",
+   "dev": "Serika",
+   "path": "serika"
+  },
+  "13009": {
+   "jp": "ツバキ",
+   "en": "Tsubaki",
+   "dev": "Tsubaki",
+   "path": "tsubaki"
+  },
+  "13010": {
+   "jp": "ユウカ",
+   "en": "Yuuka",
+   "dev": "Yuuka",
+   "path": "yuuka"
+  },
+  "13011": {
+   "jp": "モモイ",
+   "en": "Momoi",
+   "dev": "Momoi",
+   "path": "momoi"
+  },
+  "13012": {
+   "jp": "キリノ",
+   "en": "Kirino",
+   "dev": "CH0140",
+   "path": "kirino"
+  },
+  "13013": {
+   "jp": "モミジ",
+   "en": "Momiji",
+   "dev": "CH0126",
+   "path": "momiji"
+  },
+  "13014": {
+   "jp": "レンゲ（水着）",
+   "en": "Renge (Swimsuit)",
+   "dev": "CH0302",
+   "path": "renge_swimsuit"
+  },
+  "16000": {
+   "jp": "ハルカ",
+   "en": "Haruka",
+   "dev": "Haruka",
+   "path": "haruka"
+  },
+  "16001": {
+   "jp": "アスナ",
+   "en": "Asuna",
+   "dev": "Asuna",
+   "path": "asuna"
+  },
+  "16002": {
+   "jp": "コトリ",
+   "en": "Kotori",
+   "dev": "Kotori",
+   "path": "kotori"
+  },
+  "16003": {
+   "jp": "スズミ",
+   "en": "Suzumi",
+   "dev": "Suzumi",
+   "path": "suzumi"
+  },
+  "16004": {
+   "jp": "フィーナ",
+   "en": "Pina",
+   "dev": "Pina",
+   "path": "pina"
+  },
+  "16005": {
+   "jp": "ツルギ（水着）",
+   "en": "Tsurugi (Swimsuit)",
+   "dev": "CH0060",
+   "path": "tsurugi_swimsuit"
+  },
+  "16006": {
+   "jp": "イズミ（水着）",
+   "en": "Izumi (Swimsuit)",
+   "dev": "CH0062",
+   "path": "izumi_swimsuit"
+  },
+  "16007": {
+   "jp": "トモエ",
+   "en": "Tomoe",
+   "dev": "CH0120",
+   "path": "tomoe"
+  },
+  "16008": {
+   "jp": "フブキ",
+   "en": "Fubuki",
+   "dev": "CH0141",
+   "path": "fubuki"
+  },
+  "16009": {
+   "jp": "ミチル",
+   "en": "Michiru",
+   "dev": "CH0113",
+   "path": "michiru"
+  },
+  "16010": {
+   "jp": "ヒビキ（応援団）",
+   "en": "Hibiki (Cheer Squad)",
+   "dev": "CH0181",
+   "path": "hibiki_cheerleader"
+  },
+  "16011": {
+   "jp": "ハスミ（体操服）",
+   "en": "Hasumi (Track)",
+   "dev": "CH0190",
+   "path": "hasumi_track"
+  },
+  "16012": {
+   "jp": "ジュンコ（正月）",
+   "en": "Junko (New Year)",
+   "dev": "CH0192",
+   "path": "junko_newyear"
+  },
+  "16013": {
+   "jp": "コハル（水着）",
+   "en": "Koharu (Swimsuit)",
+   "dev": "CH0205",
+   "path": "koharu_swimsuit"
+  },
+  "16014": {
+   "jp": "イブキ",
+   "en": "Ibuki",
+   "dev": "CH0077",
+   "path": "ibuki"
+  },
+  "16015": {
+   "jp": "アイリ（バンド）",
+   "en": "Airi (Band)",
+   "dev": "CH0251",
+   "path": "airi_band"
+  },
+  "16016": {
+   "jp": "ミネ（アイドル）",
+   "en": "Mine (Pop Idol)",
+   "dev": "CH0275",
+   "path": "mine_idol"
+  },
+  "16017": {
+   "jp": "アオバ",
+   "en": "Aoba",
+   "dev": "CH0288",
+   "path": "aoba"
+  },
+  "16018": {
+   "jp": "ラブ",
+   "en": "Rabu",
+   "dev": "CH0166",
+   "path": "rabu"
+  },
+  "16019": {
+   "jp": "トキ（臨戦）",
+   "en": "Toki (Armed)",
+   "dev": "CH0333",
+   "path": "toki_battle"
+  },
+  "16020": {
+   "jp": "オトギ",
+   "en": "Otogi",
+   "dev": "CH0174",
+   "path": "otogi"
+  },
+  "20000": {
+   "jp": "ヒビキ",
+   "en": "Hibiki",
+   "dev": "Hibiki",
+   "path": "hibiki"
+  },
+  "20001": {
+   "jp": "カリン",
+   "en": "Karin",
+   "dev": "Karin",
+   "path": "karin"
+  },
+  "20002": {
+   "jp": "サヤ",
+   "en": "Saya",
+   "dev": "Saya",
+   "path": "saya"
+  },
+  "20003": {
+   "jp": "マシロ",
+   "en": "Mashiro",
+   "dev": "Mashiro",
+   "path": "mashiro"
+  },
+  "20004": {
+   "jp": "マシロ（水着）",
+   "en": "Mashiro (Swimsuit)",
+   "dev": "CH0061",
+   "path": "mashiro_swimsuit"
+  },
+  "20005": {
+   "jp": "ヒフミ（水着）",
+   "en": "Hifumi (Swimsuit)",
+   "dev": "CH0058",
+   "path": "hifumi_swimsuit"
+  },
+  "20006": {
+   "jp": "サヤ（私服）",
+   "en": "Saya (Casual)",
+   "dev": "CH0133",
+   "path": "saya_casual"
+  },
+  "20007": {
+   "jp": "初音ミク",
+   "en": "Hatsune Miku",
+   "dev": "CH9999",
+   "path": "hatsune_miku"
+  },
+  "20008": {
+   "jp": "アコ",
+   "en": "Ako",
+   "dev": "CH0083",
+   "path": "ako"
+  },
+  "20009": {
+   "jp": "チェリノ（温泉）",
+   "en": "Cherino (Hot Spring)",
+   "dev": "CH0164",
+   "path": "cherino_onsen"
+  },
+  "20010": {
+   "jp": "ノドカ（温泉）",
+   "en": "Nodoka (Hot Spring)",
+   "dev": "CH0165",
+   "path": "nodoka_onsen"
+  },
+  "20011": {
+   "jp": "セリカ（正月）",
+   "en": "Serika (New Year)",
+   "dev": "CH0090",
+   "path": "serika_newyear"
+  },
+  "20012": {
+   "jp": "セナ",
+   "en": "Sena",
+   "dev": "CH0081",
+   "path": "sena"
+  },
+  "20013": {
+   "jp": "チヒロ",
+   "en": "Chihiro",
+   "dev": "CH0160",
+   "path": "chihiro"
+  },
+  "20014": {
+   "jp": "サキ",
+   "en": "Saki",
+   "dev": "CH0144",
+   "path": "saki"
+  },
+  "20015": {
+   "jp": "カエデ",
+   "en": "Kaede",
+   "dev": "CH0116",
+   "path": "kaede"
+  },
+  "20016": {
+   "jp": "イロハ",
+   "en": "Iroha",
+   "dev": "CH0156",
+   "path": "iroha"
+  },
+  "20017": {
+   "jp": "ヒヨリ",
+   "en": "Hiyori",
+   "dev": "CH0106",
+   "path": "hiyori"
+  },
+  "20018": {
+   "jp": "モエ",
+   "en": "Moe",
+   "dev": "CH0143",
+   "path": "moe"
+  },
+  "20019": {
+   "jp": "アカネ（バニーガール）",
+   "en": "Akane (Bunny)",
+   "dev": "CH0099",
+   "path": "akane_bunnygirl"
+  },
+  "20020": {
+   "jp": "ヒマリ",
+   "en": "Himari",
+   "dev": "CH0159",
+   "path": "himari"
+  },
+  "20021": {
+   "jp": "ハナエ（クリスマス）",
+   "en": "Hanae (Christmas)",
+   "dev": "CH0195",
+   "path": "hanae_christmas"
+  },
+  "20022": {
+   "jp": "フウカ（正月）",
+   "en": "Fuuka (New Year)",
+   "dev": "CH0177",
+   "path": "fuuka_newyear"
+  },
+  "20023": {
+   "jp": "カンナ",
+   "en": "Kanna",
+   "dev": "CH0170",
+   "path": "kanna"
+  },
+  "20024": {
+   "jp": "ナギサ",
+   "en": "Nagisa",
+   "dev": "CH0068",
+   "path": "nagisa"
+  },
+  "20025": {
+   "jp": "ハルカ（正月）",
+   "en": "Haruka (New Year)",
+   "dev": "CH0087",
+   "path": "haruka_newyear"
+  },
+  "20026": {
+   "jp": "ミノリ",
+   "en": "Minori",
+   "dev": "CH0214",
+   "path": "minori"
+  },
+  "20027": {
+   "jp": "シロコ（水着）",
+   "en": "Shiroko (Swimsuit)",
+   "dev": "CH0188",
+   "path": "shiroko_swimsuit"
+  },
+  "20028": {
+   "jp": "ヒナタ（水着）",
+   "en": "Hinata (Swimsuit)",
+   "dev": "CH0210",
+   "path": "hinata_swimsuit"
+  },
+  "20029": {
+   "jp": "ミモリ（水着）",
+   "en": "Mimori (Swimsuit)",
+   "dev": "CH0183",
+   "path": "mimori_swimsuit"
+  },
+  "20030": {
+   "jp": "ハルナ（体操服）",
+   "en": "Haruna (Track)",
+   "dev": "CH0193",
+   "path": "haruna_track"
+  },
+  "20031": {
+   "jp": "シグレ（温泉）",
+   "en": "Shigure (Hot Spring)",
+   "dev": "CH0123",
+   "path": "shigure_onsen"
+  },
+  "20032": {
+   "jp": "エイミ（水着）",
+   "en": "Eimi (Swimsuit)",
+   "dev": "CH0219",
+   "path": "eimi_swimsuit"
+  },
+  "20033": {
+   "jp": "マコト",
+   "en": "Makoto",
+   "dev": "CH0079",
+   "path": "makoto"
+  },
+  "20034": {
+   "jp": "アカリ（正月）",
+   "en": "Akari (New Year)",
+   "dev": "CH0196",
+   "path": "akari_newyear"
+  },
+  "20035": {
+   "jp": "ツバキ（ガイド）",
+   "en": "Tsubaki (Guide)",
+   "dev": "CH0255",
+   "path": "tsubaki_guide"
+  },
+  "20036": {
+   "jp": "セリカ（水着）",
+   "en": "Serika (Swimsuit)",
+   "dev": "CH0189",
+   "path": "serika_swimsuit"
+  },
+  "20037": {
+   "jp": "フブキ（水着）",
+   "en": "Fubuki (Swimsuit)",
+   "dev": "CH0261",
+   "path": "fubuki_swimsuit"
+  },
+  "20038": {
+   "jp": "トモエ（チーパオ）",
+   "en": "Tomoe (Qipao)",
+   "dev": "CH0271",
+   "path": "tomoe_qipao"
+  },
+  "20039": {
+   "jp": "キサキ",
+   "en": "Kisaki",
+   "dev": "CH0139",
+   "path": "kisaki"
+  },
+  "20040": {
+   "jp": "サツキ",
+   "en": "Satsuki",
+   "dev": "CH0080",
+   "path": "satsuki"
+  },
+  "20041": {
+   "jp": "リオ",
+   "en": "Rio",
+   "dev": "CH0158",
+   "path": "rio"
+  },
+  "20042": {
+   "jp": "マキ（キャンプ）",
+   "en": "Maki (Camp)",
+   "dev": "CH0235",
+   "path": "maki_camp"
+  },
+  "20043": {
+   "jp": "イズミ（正月）",
+   "en": "Izumi (New Year)",
+   "dev": "CH0197",
+   "path": "izumi_newyear"
+  },
+  "20044": {
+   "jp": "スミレ（アルバイト）",
+   "en": "Sumire (Part-Timer)",
+   "dev": "CH0287",
+   "path": "sumire_parttime"
+  },
+  "20045": {
+   "jp": "フィーナ（ガイド）",
+   "en": "Pina (Guide)",
+   "dev": "CH0257",
+   "path": "pina_guide"
+  },
+  "20046": {
+   "jp": "ニヤ",
+   "en": "Niya",
+   "dev": "CH0109",
+   "path": "niya"
+  },
+  "20047": {
+   "jp": "キキョウ（水着）",
+   "en": "Kikyou (Swimsuit)",
+   "dev": "CH0300",
+   "path": "kikyou_swimsuit"
+  },
+  "20048": {
+   "jp": "ナギサ（水着）",
+   "en": "Nagisa (Swimsuit)",
+   "dev": "CH0293",
+   "path": "nagisa_swimsuit"
+  },
+  "20049": {
+   "jp": "ミサキ（水着）",
+   "en": "Misaki (Swimsuit)",
+   "dev": "CH0268",
+   "path": "misaki_swimsuit"
+  },
+  "20050": {
+   "jp": "リツ",
+   "en": "Ritsu",
+   "dev": "CH0319",
+   "path": "ritsu"
+  },
+  "20051": {
+   "jp": "レイサ（マジカル）",
+   "en": "Reisa (Magical)",
+   "dev": "CH0326",
+   "path": "reisa_magical"
+  },
+  "20052": {
+   "jp": "ヤクモ",
+   "en": "Yakumo",
+   "dev": "CH0228",
+   "path": "yakumo"
+  },
+  "20053": {
+   "jp": "ミチル（ドレス）",
+   "en": "Michiru (Dress)",
+   "dev": "CH0296",
+   "path": "michiru_dress"
+  },
+  "20054": {
+   "jp": "ヒマリ（臨戦）",
+   "en": "Himari (Armed)",
+   "dev": "CH0332",
+   "path": "himari_battle"
+  },
+  "20055": {
+   "jp": "ユズ（臨戦）",
+   "en": "Yuzu (Armed)",
+   "dev": "CH0336",
+   "path": "yuzu_battle"
+  },
+  "20056": {
+   "jp": "コユキ（パジャマ）",
+   "en": "Koyuki (Pajamas)",
+   "dev": "CH0310",
+   "path": "koyuki_pajama"
+  },
+  "20057": {
+   "jp": "アカネ（制服）",
+   "en": "Akane (School)",
+   "dev": "CH0307",
+   "path": "akane_uniform"
+  },
+  "20058": {
+   "jp": "エリカ",
+   "en": "Erika",
+   "dev": "CH0076",
+   "path": "erika"
+  },
+  "20059": {
+   "jp": "ムツキ（ドレス）",
+   "en": "Mutsuki (Dress)",
+   "dev": "CH0246",
+   "path": "mutsuki_dress"
+  },
+  "23000": {
+   "jp": "アイリ",
+   "en": "Airi",
+   "dev": "Airi",
+   "path": "airi"
+  },
+  "23001": {
+   "jp": "フウカ",
+   "en": "Fuuka",
+   "dev": "Fuuka",
+   "path": "fuuka"
+  },
+  "23002": {
+   "jp": "ハナエ",
+   "en": "Hanae",
+   "dev": "Hanae",
+   "path": "hanae"
+  },
+  "23003": {
+   "jp": "ハレ",
+   "en": "Hare",
+   "dev": "Hare",
+   "path": "hare"
+  },
+  "23004": {
+   "jp": "ウタハ",
+   "en": "Utaha",
+   "dev": "Utaha",
+   "path": "utaha"
+  },
+  "23005": {
+   "jp": "アヤネ",
+   "en": "Ayane",
+   "dev": "Ayane",
+   "path": "ayane"
+  },
+  "23006": {
+   "jp": "シズコ",
+   "en": "Shizuko",
+   "dev": "Shizuko",
+   "path": "shizuko"
+  },
+  "23007": {
+   "jp": "ハナコ",
+   "en": "Hanako",
+   "dev": "CH0055",
+   "path": "hanako"
+  },
+  "23008": {
+   "jp": "マリー",
+   "en": "Mari",
+   "dev": "CH0072",
+   "path": "mari"
+  },
+  "26000": {
+   "jp": "チナツ",
+   "en": "Chinatsu",
+   "dev": "Chinatsu",
+   "path": "chinatsu"
+  },
+  "26001": {
+   "jp": "コタマ",
+   "en": "Kotama",
+   "dev": "Kotama",
+   "path": "kotama"
+  },
+  "26002": {
+   "jp": "ジュリ",
+   "en": "Juri",
+   "dev": "Juri",
+   "path": "juri"
+  },
+  "26003": {
+   "jp": "セリナ",
+   "en": "Serina",
+   "dev": "Serina",
+   "path": "serina"
+  },
+  "26004": {
+   "jp": "シミコ",
+   "en": "Shimiko",
+   "dev": "Shimiko",
+   "path": "shimiko"
+  },
+  "26005": {
+   "jp": "ヨシミ",
+   "en": "Yoshimi",
+   "dev": "Yoshimi",
+   "path": "yoshimi"
+  },
+  "26006": {
+   "jp": "ノドカ",
+   "en": "Nodoka",
+   "dev": "Nodoka",
+   "path": "nodoka"
+  },
+  "26007": {
+   "jp": "アヤネ（水着）",
+   "en": "Ayane (Swimsuit)",
+   "dev": "CH0176",
+   "path": "ayane_swimsuit"
+  },
+  "26008": {
+   "jp": "シズコ（水着）",
+   "en": "Shizuko (Swimsuit)",
+   "dev": "CH0180",
+   "path": "shizuko_swimsuit"
+  },
+  "26009": {
+   "jp": "ユズ（メイド）",
+   "en": "Yuzu (Maid)",
+   "dev": "CH0203",
+   "path": "yuzu_maid"
+  },
+  "26010": {
+   "jp": "ミユ（水着）",
+   "en": "Miyu (Swimsuit)",
+   "dev": "CH0218",
+   "path": "miyu_swimsuit"
+  },
+  "26011": {
+   "jp": "佐天涙子",
+   "en": "Saten Ruiko",
+   "dev": "CH9996",
+   "path": "saten_ruiko"
+  },
+  "26012": {
+   "jp": "キリノ（水着）",
+   "en": "Kirino (Swimsuit)",
+   "dev": "CH0262",
+   "path": "kirino_swimsuit"
+  },
+  "26013": {
+   "jp": "アツコ（水着）",
+   "en": "Atsuko (Swimsuit)",
+   "dev": "CH0267",
+   "path": "atsuko_swimsuit"
+  },
+  "26014": {
+   "jp": "カリン（制服）",
+   "en": "Karin (School)",
+   "dev": "CH0282",
+   "path": "karin_uniform"
+  },
+  "26015": {
+   "jp": "イチカ（水着）",
+   "en": "Ichika (Swimsuit)",
+   "dev": "CH0292",
+   "path": "ichika_swimsuit"
+  }
+ }
+}

@@ -51,6 +51,7 @@ from kronos_analyzer.ort_runtime import OrtRuntimeConfig  # noqa: E402
 from kronos_analyzer.student_identity import (  # noqa: E402
     DEFAULT_PORTRAIT_URL_TEMPLATE,
     DEFAULT_STUDENT_DATA_URL,
+    DEFAULT_STUDENT_DATA_URL_EN,
     StudentIdentityResolver,
     student_portrait_url,
 )
@@ -108,7 +109,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--students-url",
         default=DEFAULT_STUDENT_DATA_URL,
-        help="Fallback student metadata URL.",
+        help="Fallback Japanese student metadata URL.",
+    )
+    parser.add_argument(
+        "--students-en-json",
+        type=Path,
+        default=None,
+        help="English SchaleDB students.min.json; downloaded into the output cache when omitted.",
+    )
+    parser.add_argument(
+        "--students-en-url",
+        default=DEFAULT_STUDENT_DATA_URL_EN,
+        help="Fallback English student metadata URL.",
     )
     parser.add_argument(
         "--portrait-url-template",
@@ -207,7 +219,11 @@ def main(argv: list[str] | None = None) -> int:
         args.students_url,
         args.output / "_cache/students.min.json",
     )
-    student_resolver = StudentIdentityResolver.from_json(students_path)
+    students_en_path = args.students_en_json or download_student_table(
+        args.students_en_url,
+        args.output / "_cache/students.en.min.json",
+    )
+    student_resolver = StudentIdentityResolver.from_json(students_path, en_path=students_en_path)
 
     reference_cache = args.output / "_cache/references"
     run_results: list[dict[str, object]] = []

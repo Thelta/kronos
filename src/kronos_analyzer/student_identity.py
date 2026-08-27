@@ -8,6 +8,9 @@ from typing import Any, Mapping
 
 
 DEFAULT_STUDENT_DATA_URL = "https://schaledb.com/data/jp/students.min.json"
+# The EN feed carries the same records under the same numeric ``Id``, so it
+# joins on ``Id`` alone -- it is a second name column, not a second catalogue.
+DEFAULT_STUDENT_DATA_URL_EN = "https://schaledb.com/data/en/students.min.json"
 DEFAULT_PORTRAIT_URL_TEMPLATE = (
     "https://d10ckrrtuobdz8.cloudfront.net/portraits/{student_id}.webp"
 )
@@ -19,6 +22,9 @@ class StudentIdentity:
     dev_name: str
     path_name: str
     display_name: str
+    # Never used for matching or merging: identity decisions stay on the JP
+    # name so that translation choices cannot change identity equivalence.
+    display_name_en: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,20 +59,26 @@ class StudentIdentityResolver:
         cls,
         path: str | Path,
         *,
+        en_path: str | Path,
         aliases: Mapping[str, str] | None = None,
     ) -> "StudentIdentityResolver":
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.from_payload(payload, aliases=aliases)
+        en_payload = json.loads(Path(en_path).read_text(encoding="utf-8"))
+        return cls.from_payload(payload, en_payload=en_payload, aliases=aliases)
 
     @classmethod
     def from_payload(
         cls,
         payload: object,
         *,
+        en_payload: object,
         aliases: Mapping[str, str] | None = None,
     ) -> "StudentIdentityResolver":
         if not isinstance(payload, dict):
             raise ValueError("Student identity JSON must contain an object")
+        if not isinstance(en_payload, dict):
+            raise ValueError("English student identity JSON must contain an object")
+        english = _index_display_names(en_payload)
         students: list[StudentIdentity] = []
         for key, value in payload.items():
             if not isinstance(value, dict):
@@ -83,7 +95,16 @@ class StudentIdentityResolver:
                     dev_name=dev_name,
                     path_name=path_name,
                     display_name=display_name,
+                    display_name_en=english.get(student_id, ""),
                 )
+            )
+        missing_english = [student.student_id for student in students if not student.display_name_en]
+        if missing_english:
+            preview = ", ".join(missing_english[:5])
+            suffix = "..." if len(missing_english) > 5 else ""
+            raise ValueError(
+                "English student identity JSON is missing names for "
+                f"{len(missing_english)} student IDs: {preview}{suffix}"
             )
         resolved_aliases = load_default_student_aliases() if aliases is None else aliases
         return cls(tuple(students), resolved_aliases)
@@ -148,6 +169,21 @@ class StudentIdentityResolver:
         return results
 
 
+def _index_display_names(payload: object) -> dict[str, str]:
+    """``Id`` -> display name from a second SchaleDB locale feed."""
+    if not isinstance(payload, dict):
+        return {}
+    names: dict[str, str] = {}
+    for key, value in payload.items():
+        if not isinstance(value, dict):
+            continue
+        student_id = str(value.get("Id", key))
+        name = str(value.get("Name", "")).strip()
+        if student_id and name:
+            names[student_id] = name
+    return names
+
+
 def load_default_student_aliases() -> dict[str, str]:
     resource = files("kronos_analyzer").joinpath("data/student_devname_aliases.json")
     payload = json.loads(resource.read_text(encoding="utf-8"))
@@ -178,6 +214,7 @@ def _index_students(
 __all__ = [
     "DEFAULT_PORTRAIT_URL_TEMPLATE",
     "DEFAULT_STUDENT_DATA_URL",
+    "DEFAULT_STUDENT_DATA_URL_EN",
     "StudentIdentity",
     "StudentIdentityResolution",
     "StudentIdentityResolver",

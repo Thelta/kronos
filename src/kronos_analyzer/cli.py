@@ -118,6 +118,12 @@ def build_parser() -> argparse.ArgumentParser:
     thumbnail_parser.add_argument("--character-model", type=Path, required=True)
     thumbnail_parser.add_argument("--cache", type=Path, required=True, help="Matching portrait embedding cache.")
     thumbnail_parser.add_argument("--students-json", type=Path, required=True, help="Local SchaleDB students.min.json.")
+    thumbnail_parser.add_argument(
+        "--students-en-json",
+        type=Path,
+        required=True,
+        help="Local English SchaleDB students.min.json paired with --students-json.",
+    )
     thumbnail_parser.add_argument("--provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
     thumbnail_parser.add_argument("--device-id", type=int, default=0)
     thumbnail_parser.add_argument("--input-size", type=int, default=1280)
@@ -445,7 +451,7 @@ def handle_analyze_thumbnail(args: argparse.Namespace) -> int:
     result = ThumbnailRosterAnalyzer(detector, CharacterCardPredictor(character_layer), recognizer, config).analyze(image)
     artifact = build_thumbnail_analysis_artifact(
         result, video_id=args.video_id, source_image_path=args.input,
-        resolver=StudentIdentityResolver.from_json(args.students_json),
+        resolver=StudentIdentityResolver.from_json(args.students_json, en_path=args.students_en_json),
         analyzer_config=asdict(config),
         model_provenance={"yolo_model": str(args.yolo_model), "character_model": str(args.character_model),
                           "canonical_cache": str(args.cache), "provider": args.provider},

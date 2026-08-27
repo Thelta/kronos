@@ -302,7 +302,8 @@ comparisons:
 uv run python tools/thumbnail_roster_debug.py `
   --input samples/thumbnails/S87/A8hImTJcmY4.jpg `
   --cache D:\kronos-training\portrait-canonical\portrait_embeddings.duckdb `
-  --students-json D:\projects\shittim\tmp\students.min.json
+  --students-json D:\projects\shittim\tmp\students.min.json `
+  --students-en-json D:\projects\shittim\tmp\students.en.min.json
 ```
 
 The output includes all detector candidates, the reconstructed roster overlay,
@@ -318,6 +319,7 @@ uv run python tools/thumbnail_roster_debug.py `
   --input samples/thumbnails/S87 `
   --cache D:\kronos-training\portrait-canonical\portrait_embeddings.duckdb `
   --students-json D:\projects\shittim\tmp\students.min.json `
+  --students-en-json D:\projects\shittim\tmp\students.en.min.json `
   --yolo-canvas-fallback `
   --yolo-fallback-canvas-size 2560x1440
 ```
