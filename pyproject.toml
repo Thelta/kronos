@@ -18,6 +18,8 @@ dependencies = [
     "rapidocr>=3.4.0",
     "rapidfuzz>=3.10.0",
     "onnxruntime-gpu[cuda,cudnn]>=1.26.0",
+    "openai>=2.0",
+    "pydantic>=2.12.5",
     "tensorrt-cu12<11",
 ]
 

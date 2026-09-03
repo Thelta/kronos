@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,29 @@ from .thumbnail_analysis import (
     ThumbnailAnalysisTeam,
     validate_thumbnail_analysis_artifact,
 )
+
+REQUIRED_TABLES = frozenset({
+    "thumbnail_analysis", "thumbnail_teams", "thumbnail_team_slots",
+    "thumbnail_team_segment_assignment",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class ThumbnailAnalysisSummary:
+    """The current thumbnail analysis of one L1 artifact, assignment aside.
+
+    ``association_status`` is the same vocabulary
+    :func:`refresh_thumbnail_team_assignments` writes -- ``ordinal_exact_team_count``
+    when every team was attached to a segment, ``count_mismatch`` or
+    ``no_reconstructable_team`` when none was. ``teams`` is populated in the
+    latter cases too, which is the point: a consumer that only wants to know
+    *which students appear somewhere in this video* must not lose the whole
+    thumbnail just because its team count disagreed with segmentation.
+    """
+
+    analysis_id: str
+    association_status: str
+    teams: tuple[ThumbnailAnalysisTeam, ...]
 
 
 def attach_thumbnail_analysis(path: str | Path, artifact: ThumbnailAnalysisArtifact) -> dict[str, Any]:
@@ -113,9 +137,7 @@ def load_thumbnail_team_assignments(path: str | Path) -> dict[tuple[int, int], T
 
     connection = duckdb.connect(str(Path(path).expanduser().resolve()), read_only=True)
     try:
-        tables = {row[0] for row in connection.execute("SHOW TABLES").fetchall()}
-        required = {"thumbnail_analysis", "thumbnail_teams", "thumbnail_team_slots", "thumbnail_team_segment_assignment"}
-        if not required <= tables:
+        if not REQUIRED_TABLES <= _table_names(connection):
             return {}
         rows = connection.execute(
             """SELECT a.attempt_index, a.team_index_in_attempt, t.analysis_id, t.team_index,
@@ -127,28 +149,7 @@ def load_thumbnail_team_assignments(path: str | Path) -> dict[tuple[int, int], T
                WHERE h.is_current
                ORDER BY a.attempt_index, a.team_index_in_attempt"""
         ).fetchall()
-        slots_by_team: dict[tuple[str, int], list[ThumbnailAnalysisSlot]] = defaultdict(list)
-        for row in connection.execute(
-            """SELECT s.analysis_id, s.team_index, s.slot_index, s.state, s.character_id, s.student_id,
-                      s.identity_resolution_status, s.identity_resolution_method, s.box_x1, s.box_y1,
-                      s.box_x2, s.box_y2, s.detection_index, s.detection_strength, s.yolo_confidence,
-                      s.empty_probability, s.similarity, s.similarity_margin, s.accepted, s.rejection_reason,
-                      s.star_state, s.star_color, s.star_value, s.star_confidence, s.star_margin,
-                      s.top_matches_json, s.star_predictions_json
-               FROM thumbnail_team_slots s
-               JOIN thumbnail_analysis h ON h.analysis_id = s.analysis_id
-               WHERE h.is_current ORDER BY s.team_index, s.slot_index"""
-        ).fetchall():
-            box = tuple(int(value) for value in row[8:12]) if row[8] is not None else None
-            slots_by_team[(str(row[0]), int(row[1]))].append(ThumbnailAnalysisSlot(
-                slot_index=int(row[2]), state=str(row[3]), character_id=row[4], student_id=row[5],
-                identity_resolution_status=str(row[6]), identity_resolution_method=row[7], box=box,
-                detection_index=row[12], detection_strength=row[13], yolo_confidence=row[14],
-                empty_probability=row[15], similarity=row[16], similarity_margin=row[17], accepted=bool(row[18]),
-                rejection_reason=row[19], star_state=row[20], star_color=row[21], star_value=row[22],
-                star_confidence=row[23], star_margin=row[24], top_matches=tuple(json.loads(row[25])),
-                star_predictions=tuple(json.loads(row[26])),
-            ))
+        slots_by_team = _load_current_slots(connection)
         return {
             (int(row[0]), int(row[1])): ThumbnailAnalysisTeam(
                 team_index=int(row[3]), row_index=int(row[4]), column_index=int(row[5]),
@@ -159,6 +160,88 @@ def load_thumbnail_team_assignments(path: str | Path) -> dict[tuple[int, int], T
         }
     finally:
         connection.close()
+
+
+def load_thumbnail_analysis(path: str | Path) -> ThumbnailAnalysisSummary | None:
+    """Every team the current analysis reconstructed, ignoring segment assignment.
+
+    Companion to :func:`load_thumbnail_team_assignments`, which by construction
+    returns nothing for the ~half of the corpus whose team count did not match
+    the segment count. Those videos still carry real recognitions, so a caller
+    building a video-wide candidate pool reads them from here and takes the
+    per-segment attachment from the assignment reader.
+
+    Returns ``None`` -- distinct from a summary with no teams -- when the
+    artifact predates the thumbnail schema, so "never analysed" cannot be
+    mistaken for "analysed, found nothing".
+    """
+
+    import duckdb
+
+    connection = duckdb.connect(str(Path(path).expanduser().resolve()), read_only=True)
+    try:
+        if not REQUIRED_TABLES <= _table_names(connection):
+            return None
+        header = connection.execute(
+            "SELECT analysis_id, association_status FROM thumbnail_analysis WHERE is_current"
+        ).fetchone()
+        if header is None:
+            return None
+        analysis_id = str(header[0])
+        slots_by_team = _load_current_slots(connection)
+        # Reading order, matching the order `refresh_thumbnail_team_assignments`
+        # zips against segments, so team k here is the team L1 would attach to
+        # segment k. Consumers must not re-derive that order themselves.
+        teams = tuple(
+            ThumbnailAnalysisTeam(
+                team_index=int(row[0]), row_index=int(row[1]), column_index=int(row[2]),
+                bounds=(float(row[3]), float(row[4]), float(row[5]), float(row[6])),
+                status=str(row[7]), slots=tuple(slots_by_team[(analysis_id, int(row[0]))]),
+            )
+            for row in connection.execute(
+                """SELECT team_index, row_index, column_index, bounds_left, bounds_top,
+                          bounds_right, bounds_bottom, status
+                   FROM thumbnail_teams WHERE analysis_id = ?
+                   ORDER BY row_index, column_index, team_index""", [analysis_id]).fetchall()
+        )
+        return ThumbnailAnalysisSummary(
+            analysis_id=analysis_id,
+            association_status=str(header[1]),
+            teams=teams,
+        )
+    finally:
+        connection.close()
+
+
+def _table_names(connection: Any) -> set[str]:
+    return {row[0] for row in connection.execute("SHOW TABLES").fetchall()}
+
+
+def _load_current_slots(connection: Any) -> dict[tuple[str, int], list[ThumbnailAnalysisSlot]]:
+    """Slots of every team on the current analysis, keyed ``(analysis_id, team_index)``."""
+    slots_by_team: dict[tuple[str, int], list[ThumbnailAnalysisSlot]] = defaultdict(list)
+    for row in connection.execute(
+        """SELECT s.analysis_id, s.team_index, s.slot_index, s.state, s.character_id, s.student_id,
+                  s.identity_resolution_status, s.identity_resolution_method, s.box_x1, s.box_y1,
+                  s.box_x2, s.box_y2, s.detection_index, s.detection_strength, s.yolo_confidence,
+                  s.empty_probability, s.similarity, s.similarity_margin, s.accepted, s.rejection_reason,
+                  s.star_state, s.star_color, s.star_value, s.star_confidence, s.star_margin,
+                  s.top_matches_json, s.star_predictions_json
+           FROM thumbnail_team_slots s
+           JOIN thumbnail_analysis h ON h.analysis_id = s.analysis_id
+           WHERE h.is_current ORDER BY s.team_index, s.slot_index"""
+    ).fetchall():
+        box = tuple(int(value) for value in row[8:12]) if row[8] is not None else None
+        slots_by_team[(str(row[0]), int(row[1]))].append(ThumbnailAnalysisSlot(
+            slot_index=int(row[2]), state=str(row[3]), character_id=row[4], student_id=row[5],
+            identity_resolution_status=str(row[6]), identity_resolution_method=row[7], box=box,
+            detection_index=row[12], detection_strength=row[13], yolo_confidence=row[14],
+            empty_probability=row[15], similarity=row[16], similarity_margin=row[17], accepted=bool(row[18]),
+            rejection_reason=row[19], star_state=row[20], star_color=row[21], star_value=row[22],
+            star_confidence=row[23], star_margin=row[24], top_matches=tuple(json.loads(row[25])),
+            star_predictions=tuple(json.loads(row[26])),
+        ))
+    return slots_by_team
 
 
 def _ensure_schema(connection: Any) -> None:
@@ -222,4 +305,6 @@ def _insert_teams(connection: Any, artifact: ThumbnailAnalysisArtifact) -> None:
             """INSERT INTO thumbnail_team_slots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
 
 
-__all__ = ["attach_thumbnail_analysis", "ensure_thumbnail_schema", "load_thumbnail_team_assignments", "refresh_thumbnail_team_assignments"]
+__all__ = ["ThumbnailAnalysisSummary", "attach_thumbnail_analysis", "ensure_thumbnail_schema",
+           "load_thumbnail_analysis", "load_thumbnail_team_assignments",
+           "refresh_thumbnail_team_assignments"]

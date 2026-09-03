@@ -186,9 +186,55 @@ whole collection window. Discovery accepts up to 200 matching videos per JP/EN
 query by default; pass `--max-results-per-query 0` to exhaust all available
 pages. Broad historical ranges are split into 168-hour windows by default and
 merged by YouTube video ID; use `--query-slice-hours 0` to disable slicing.
+Every selected result is then hydrated through YouTube's `videos.list` API before
+it is stored, so the catalog keeps the full multiline description rather than
+the truncated search snippet.
 
 The YouTube key may instead come from `YOUTUBE_API_KEY`. The season/plana-stats
 DuckDB builder is deliberately separate.
+
+### Hydrate existing YouTube descriptions
+
+Catalogs created before full-description hydration can be repaired in place.
+This only refreshes videos linked to the requested normalized season; missing,
+private, or deleted videos are counted and left unchanged.
+
+```powershell
+uv run --package kronos-analyzer kronos-analyzer hydrate-youtube-descriptions `
+  --raid-season S87 `
+  --youtube-api-key $env:YOUTUBE_API_KEY
+```
+
+The command prints JSON with `selected`, `updated`, and `missing` counts. It
+uses batches of at most 50 video IDs and commits each successful batch
+atomically. Afterwards, rerun `parse-youtube-descriptions --raid-season S87`:
+the updated description hashes cause affected videos to reparse automatically.
+
+### Parse YouTube description teams
+
+`parse-youtube-descriptions` consumes the discovery catalog in read-only mode and writes separate description evidence; it never changes discovery data or OCR-derived team members. Download the bilingual SchaleDB catalogs explicitly on first use:
+
+```powershell
+kronos-analyzer parse-youtube-descriptions --raid-season S87 --refresh-students
+```
+
+The default output is `outputs/youtube-descriptions/S87.sqlite3`. It snapshots descriptions and traces, stores normalized teams/members, and resumes exact terminal parses. Use repeatable `--video-id`, `--limit`, or `--force` as needed. Model reasoning and prompt output are opt-in (`--include-thoughts`, `--prompt-output-dir`); credentials come from `DEEPSEEK_API_KEY` or `OPENAI_API_KEY`.
+
+Generate the ported season summary and diagnostic trace views directly from that
+SQLite file:
+
+```powershell
+uv run --package kronos-analyzer kronos-analyzer visualize-youtube-descriptions `
+  --raid-season S87
+
+uv run --package kronos-analyzer kronos-analyzer visualize-youtube-description-traces `
+  --raid-season S87
+```
+
+The default outputs are `S87.teams.html` and `S87.trace.html` beside the database.
+Both commands render the latest parser run in its original item order. Pass
+`--run-id`, `--output`, `--db-path`, or `--exclude-not-present` to select another
+run or customize the page.
 
 ### Download and analyze YouTube batches
 

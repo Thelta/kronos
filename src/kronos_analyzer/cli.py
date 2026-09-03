@@ -159,6 +159,20 @@ def build_parser() -> argparse.ArgumentParser:
     discovery_parser.add_argument("--query-overlap-seconds", type=int, default=1800)
     discovery_parser.set_defaults(handler=handle_discover_videos)
 
+    hydration_parser = subparsers.add_parser(
+        "hydrate-youtube-descriptions",
+        help="Replace stored YouTube search snippets with full video descriptions.",
+    )
+    hydration_parser.add_argument("--raid-season", required=True, help="JP Total Assault season, such as S87.")
+    hydration_parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=Path("outputs/video-discovery/discovery.sqlite3"),
+        help="Existing persistent SQLite discovery history.",
+    )
+    hydration_parser.add_argument("--youtube-api-key", default=None, help="YouTube Data API key; defaults to YOUTUBE_API_KEY.")
+    hydration_parser.set_defaults(handler=handle_hydrate_youtube_descriptions)
+
     batch_parser = subparsers.add_parser(
         "youtube-batch",
         help="Discover, download, and analyze YouTube videos in score order.",
@@ -202,6 +216,59 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument("--battle-cost-min-value", type=int, default=-5)
     batch_parser.add_argument("--battle-cost-max-value", type=int, default=11)
     batch_parser.set_defaults(handler=handle_youtube_batch)
+
+    description_parser = subparsers.add_parser("parse-youtube-descriptions", help="Parse team compositions from the read-only discovery catalog.")
+    description_parser.add_argument("--raid-season", required=True, help="JP Total Assault season, for example S87.")
+    description_parser.add_argument("--db-path", type=Path, default=Path("outputs/video-discovery/discovery.sqlite3"), help="Read-only discovery SQLite database.")
+    description_parser.add_argument("--output", type=Path, default=None, help="Defaults to outputs/youtube-descriptions/<SEASON>.sqlite3.")
+    description_parser.add_argument("--limit", type=int, default=None, help="Process at most this many videos; 0 means no limit.")
+    description_parser.add_argument("--video-id", action="append", default=[], help="Only process this YouTube video ID; repeatable.")
+    description_parser.add_argument("--force", action="store_true", help="Reparse exact terminal results.")
+    description_parser.add_argument("--student-cache", type=Path, default=Path(".cache/schaledb"))
+    description_parser.add_argument("--refresh-students", action="store_true", help="Refresh both SchaleDB datasets before parsing.")
+    description_parser.add_argument("--model", default="deepseek-chat")
+    description_parser.add_argument("--base-url", default="")
+    description_parser.add_argument("--seed", type=int, default=123)
+    description_parser.add_argument("--max-tokens", type=int, default=8192)
+    description_parser.add_argument("--temperature", type=float, default=0.0)
+    description_parser.add_argument("--top-p", type=float, default=1.0)
+    description_parser.add_argument("--model-retries", type=int, default=2)
+    description_parser.add_argument("--retry-delay", type=float, default=1.0)
+    description_parser.add_argument("--request-timeout", type=float, default=180.0)
+    description_parser.add_argument("--request-log", action="store_true")
+    description_parser.add_argument("--prompt-output-dir", type=Path, default=None)
+    description_parser.add_argument("--include-thoughts", action="store_true", help="Request model reasoning; disabled by default.")
+    description_parser.add_argument("--thinking-budget", type=int, default=None)
+    description_parser.add_argument("--thinking-level", default=None)
+    description_parser.set_defaults(handler=handle_parse_youtube_descriptions)
+
+    description_view_parser = subparsers.add_parser(
+        "visualize-youtube-descriptions",
+        help="Generate a self-contained HTML view of parsed description teams.",
+    )
+    _add_description_visualizer_arguments(description_view_parser)
+    description_view_parser.set_defaults(handler=handle_visualize_youtube_descriptions)
+
+    description_trace_parser = subparsers.add_parser(
+        "visualize-youtube-description-traces",
+        help="Generate a self-contained HTML diagnostic view of parser traces.",
+    )
+    _add_description_visualizer_arguments(description_trace_parser)
+    description_trace_parser.set_defaults(handler=handle_visualize_youtube_description_traces)
+
+    review_ingest = subparsers.add_parser("review-ingest", help="Snapshot L1 artifacts and every roster signal into the L2 review store.")
+    review_ingest.add_argument("--corpus", required=True, help="Glob of L1 analysis .duckdb artifacts; read-only.")
+    review_ingest.add_argument("--store", type=Path, default=Path("outputs/roster-review/review.duckdb"), help="L2 review store; created on first use.")
+    review_ingest.add_argument("--description-db", type=Path, default=None, help="Description-parser SQLite store, e.g. outputs/youtube-descriptions/S87.sqlite3.")
+    review_ingest.add_argument("--card-floor", type=float, default=0.02, help="Minimum share of segment detections for a skill-card id.")
+    review_ingest.add_argument("--card-margin", type=float, default=0.0, help="Minimum ArcFace similarity_margin per detection.")
+    review_ingest.set_defaults(handler=handle_review_ingest)
+
+    review_serve = subparsers.add_parser("review-serve", help="Serve the read-only roster review page on localhost.")
+    review_serve.add_argument("--store", type=Path, default=Path("outputs/roster-review/review.duckdb"))
+    review_serve.add_argument("--host", default="127.0.0.1")
+    review_serve.add_argument("--port", type=int, default=8731)
+    review_serve.set_defaults(handler=handle_review_serve)
 
     season_parser = subparsers.add_parser(
         "build-season-db",
@@ -301,6 +368,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     view_parser.set_defaults(handler=handle_view_skills)
     return parser
+
+
+def _add_description_visualizer_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--raid-season", required=True, help="Raid season, such as S87.")
+    parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=None,
+        help="Defaults to outputs/youtube-descriptions/<SEASON>.sqlite3.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output HTML path; defaults beside the description SQLite database.",
+    )
+    parser.add_argument("--run-id", type=int, default=None, help="Parser run to render; defaults to the latest run.")
+    parser.add_argument(
+        "--exclude-not-present",
+        action="store_true",
+        help="Do not include videos whose parse status is not_present.",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -478,6 +567,18 @@ def handle_discover_videos(args: argparse.Namespace) -> int:
     )
 
 
+def handle_hydrate_youtube_descriptions(args: argparse.Namespace) -> int:
+    from .video_discovery import hydrate_discovery_descriptions
+
+    result = hydrate_discovery_descriptions(
+        db_path=args.db_path,
+        raid_season=args.raid_season,
+        youtube_api_key=args.youtube_api_key,
+    )
+    print(json.dumps(result.as_dict(), ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def handle_youtube_batch(args: argparse.Namespace) -> int:
     from .analysis_store import recover_completed_analysis
     from .video_discovery import run_discovery_command
@@ -598,6 +699,136 @@ def _log_youtube_batch_result(result: Any) -> None:
     )
     for failure in result.failures:
         logger.error("YouTube batch failure video=%s stage=%s error=%s", failure.video_id, failure.stage, failure.message)
+
+
+def handle_parse_youtube_descriptions(args: argparse.Namespace) -> int:
+    from .description_parser.config import ParserConfig
+    from .description_parser.discovery import normalize_season
+    from .description_parser.runner import parse_descriptions
+
+    season = normalize_season(args.raid_season)
+    output = args.output or Path("outputs/youtube-descriptions") / f"{season}.sqlite3"
+    config = ParserConfig(
+        model_alias=args.model, base_url=args.base_url, seed=args.seed, max_tokens=args.max_tokens,
+        temperature=args.temperature, top_p=args.top_p, request_log=args.request_log,
+        prompt_output_dir=args.prompt_output_dir, include_thoughts=args.include_thoughts,
+        thinking_budget=args.thinking_budget, thinking_level=args.thinking_level,
+        model_retries=args.model_retries, retry_delay_seconds=args.retry_delay,
+        request_timeout_seconds=args.request_timeout,
+    )
+    summary = parse_descriptions(
+        raid_season=season, discovery_db=args.db_path, output=output, student_cache=args.student_cache,
+        refresh_students=args.refresh_students, config=config, limit=args.limit,
+        video_ids=tuple(args.video_id), force=args.force,
+    )
+    print(json.dumps(summary.as_dict(), ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def handle_visualize_youtube_descriptions(args: argparse.Namespace) -> int:
+    from .description_parser.discovery import normalize_season
+    from .description_parser.visualizer import write_season_visualization
+
+    season = normalize_season(args.raid_season)
+    database = args.db_path or Path("outputs/youtube-descriptions") / f"{season}.sqlite3"
+    output = args.output or database.with_name(f"{database.stem}.teams.html")
+    result = write_season_visualization(
+        database,
+        output,
+        run_id=args.run_id,
+        exclude_not_present=args.exclude_not_present,
+    )
+    print(json.dumps(result.as_dict(), ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def handle_visualize_youtube_description_traces(args: argparse.Namespace) -> int:
+    from .description_parser.discovery import normalize_season
+    from .description_parser.visualizer import write_trace_visualization
+
+    season = normalize_season(args.raid_season)
+    database = args.db_path or Path("outputs/youtube-descriptions") / f"{season}.sqlite3"
+    output = args.output or database.with_name(f"{database.stem}.trace.html")
+    result = write_trace_visualization(
+        database,
+        output,
+        run_id=args.run_id,
+        exclude_not_present=args.exclude_not_present,
+    )
+    print(json.dumps(result.as_dict(), ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def handle_review_ingest(args: argparse.Namespace) -> int:
+    from .roster_review.ingest import ingest
+    from .roster_review.join import load_join
+    from .roster_review.signals import ExternalSources
+
+    join = load_join()
+    summary = ingest(
+        corpus=args.corpus,
+        store=args.store,
+        join=join,
+        sources=ExternalSources(description_db=args.description_db),
+        card_floor=args.card_floor,
+        card_margin=args.card_margin,
+    )
+    _print_review_summary(summary, join)
+    return 0
+
+
+def _print_review_summary(summary: Any, join: Any) -> None:
+    print(f"run                : {summary.run_id}")
+    print(f"videos read        : {summary.videos_read}")
+    dropped = sum(summary.videos_disabled.values())
+    reasons = ", ".join(f"{reason} {count}" for reason, count
+                        in sorted(summary.videos_disabled.items()))
+    # Disabled videos are ingested like any other; the split is reported here so
+    # "how many videos does the dataset actually claim, and why not the rest"
+    # is answerable from the ingest log alone.
+    print(f"  in dataset       : {summary.videos_enabled} enabled, "
+          f"{dropped} dropped" + (f"  ({reasons})" if reasons else ""))
+    print(f"team segments      : {summary.segments}")
+    print(f"  not a team       : {summary.not_a_team_segments}"
+          + ("   <- segmentation split out non-team transitions; if this is "
+             "large, fix phase_normalization"
+             if summary.not_a_team_segments else ""))
+    if summary.videos_unreadable:
+        print(f"unreadable artifacts ({len(summary.videos_unreadable)}):")
+        for path in summary.videos_unreadable:
+            print(f"    {path}")
+    print("\nsignal                 segments  members  videos  (of "
+          f"{summary.segments} segments)")
+    for name in sorted(set(summary.coverage_by_signal) | set(summary.video_claims_by_signal)):
+        segments = summary.coverage_by_signal.get(name, 0)
+        share = 100 * segments / max(1, summary.segments)
+        print(f"  {name:20s} {segments:>8} ({share:4.1f}%) {summary.members_by_signal.get(name, 0):>7}"
+              f" {summary.video_claims_by_signal.get(name, 0):>7}")
+    print(f"\nsegment identity   : {summary.reattach_counts}")
+    if summary.name_collisions:
+        print(
+            f"students sharing a display name ({len(summary.name_collisions)}) "
+            f"-- distinct units, NOT merged; text signals cannot separate them:")
+        for fold, sids in sorted(summary.name_collisions.items()):
+            for sid in sids:
+                print(f"    {sid}  {join.name(sid)}  ({join.path_name(sid)})")
+    if summary.unresolved_portraits:
+        print(f"UNRESOLVED portrait ids ({len(summary.unresolved_portraits)}):")
+        for portrait in summary.unresolved_portraits:
+            print(f"    {portrait}")
+
+
+def handle_review_serve(args: argparse.Namespace) -> int:
+    from .roster_review.join import load_join
+    from .roster_review.web import serve
+
+    serve(
+        store=args.store,
+        join=load_join(),
+        host=args.host,
+        port=args.port,
+    )
+    return 0
 
 
 def handle_build_season_db(args: argparse.Namespace) -> int:
