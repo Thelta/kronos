@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from fractions import Fraction
 import logging
 from pathlib import Path
 import time
@@ -10,7 +9,7 @@ from typing import Any, Callable, Iterator, Literal
 from .character_select import extract_students
 from .battle_cost_recognition import BattleCostModelLayer
 from .config import CHARACTER_SELECT_CONFIG
-from .ocr_engine import OCREngine, OCRModelPreset
+from .ocr_engine import OCRFrameTensor, OCREngine, OCRModelPreset
 from .raid import extract_raid_fields
 from .analysis_store import VideoAnalysisStore
 from .raid_skill_postprocessing import (
@@ -33,6 +32,7 @@ logger = logging.getLogger(__name__)
 PROGRESS_LOG_INTERVAL = 100
 ANALYSIS_FPS = 5
 ANALYSIS_FRAME_INTERVAL_MS = int(round(1000 / ANALYSIS_FPS))
+ANALYSIS_FRAME_SIZE = (1080, 1920)
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,7 @@ class VideoFrame:
     video_time_ms: int
     image_name: str
     image_array: Any | None = None
+    rgb_tensor: Any | None = field(default=None, repr=False, compare=False)
     _image_loader: Callable[[], Any] | None = field(
         default=None,
         repr=False,
@@ -53,6 +54,12 @@ class VideoFrame:
         if self._image_loader is None:
             raise ValueError(f"Video frame has no image data: {self.image_name}")
         return self._image_loader()
+
+    def detector_input(self) -> Any:
+        """Return the tensor-resident RGB frame when decoding supplied one."""
+        if self.rgb_tensor is not None:
+            return OCRFrameTensor(self.rgb_tensor, channel_order="rgb")
+        return self.materialize_image()
 
 
 @dataclass
@@ -73,71 +80,151 @@ class VideoAnalysisResult:
     skill_detection_count: int
 
 
-class PyAVVideoSource:
-    def __init__(self, opener: Callable[[str], Any] | None = None):
-        self._opener = opener
+class TorchCodecVideoSource:
+    """Sequential tensor-resident video source backed by TorchCodec."""
+
+    def __init__(
+        self,
+        decoder_factory: Callable[..., Any] | None = None,
+        *,
+        device: str = "cpu",
+        decode_batch_size: int = 8,
+        num_ffmpeg_threads: int = 0,
+        target_size: tuple[int, int] = ANALYSIS_FRAME_SIZE,
+    ) -> None:
+        if decode_batch_size <= 0:
+            raise ValueError("decode_batch_size must be positive")
+        if num_ffmpeg_threads < 0:
+            raise ValueError("num_ffmpeg_threads must be non-negative")
+        if len(target_size) != 2 or any(dimension <= 0 for dimension in target_size):
+            raise ValueError("target_size must contain positive height and width")
+        self._decoder_factory = decoder_factory
+        self._device = device
+        self._decode_batch_size = decode_batch_size
+        self._num_ffmpeg_threads = num_ffmpeg_threads
+        self._target_size = tuple(int(dimension) for dimension in target_size)
 
     def iter_frames(self, video_path: Path) -> Iterator[VideoFrame]:
         if not video_path.is_file():
             raise FileNotFoundError(f"Video input not found: {video_path}")
 
-        with self._open_container(video_path) as container:
-            streams = getattr(container, "streams", None)
-            video_streams = list(getattr(streams, "video", [])) if streams is not None else []
-            if not video_streams:
-                raise ValueError(f"No video stream found in {video_path}")
-            stream = video_streams[0]
-            frame_duration_ms = _frame_duration_ms_from_rate(getattr(stream, "average_rate", None))
-            logger.info(
-                "Opened video %s with PyAV: average_rate=%s, fallback_frame_duration_ms=%s",
-                video_path,
-                getattr(stream, "average_rate", None),
-                frame_duration_ms,
-            )
+        decoder = self._create_decoder(video_path)
+        frame_count = len(decoder)
+        logger.info(
+            "Opened video %s with TorchCodec: device=%s, frames=%d, decode_batch_size=%d",
+            video_path,
+            self._device,
+            frame_count,
+            self._decode_batch_size,
+        )
 
-            previous_time_ms: int | None = None
-            decoded_count = 0
-            for frame_index, frame in enumerate(container.decode(video=0)):
-                pts = getattr(frame, "pts", None)
-                if pts is not None:
-                    video_time_ms = _pts_to_ms(pts, getattr(frame, "time_base", None))
-                elif frame_index == 0:
-                    video_time_ms = 0
-                    logger.info("Frame %d in %s has no pts; using 0ms", frame_index, video_path.name)
-                else:
-                    if frame_duration_ms is None or previous_time_ms is None:
-                        raise ValueError(
-                            f"Frame timestamp missing without recoverable frame-rate fallback in {video_path}"
-                        )
-                    video_time_ms = previous_time_ms + frame_duration_ms
-                    logger.info(
-                        "Frame %d in %s has no pts; using fallback timestamp %dms",
-                        frame_index,
-                        video_path.name,
-                        video_time_ms,
-                    )
-
-                previous_time_ms = video_time_ms
+        decoded_count = 0
+        for start in range(0, frame_count, self._decode_batch_size):
+            stop = min(start + self._decode_batch_size, frame_count)
+            batch = decoder.get_frames_in_range(start, stop)
+            if len(batch) != stop - start:
+                raise ValueError(
+                    f"TorchCodec returned {len(batch)} frames for requested range [{start}, {stop}) "
+                    f"in {video_path}"
+                )
+            for offset in range(len(batch)):
+                frame_index = start + offset
+                video_time_ms = _seconds_to_ms(batch.pts_seconds[offset])
+                frame_tensor = _resize_video_frame_tensor(
+                    batch.data[offset],
+                    self._target_size,
+                )
                 decoded_count += 1
                 yield VideoFrame(
                     frame_index=frame_index,
                     video_time_ms=video_time_ms,
                     image_name=f"{video_path.stem}.frame_{frame_index:06d}.png",
-                    _image_loader=lambda frame=frame: frame.to_ndarray(format="bgr24"),
+                    rgb_tensor=frame_tensor,
+                    _image_loader=lambda tensor=frame_tensor: _torchcodec_tensor_to_bgr(tensor),
                 )
-            logger.info("Decoded %d frames from %s", decoded_count, video_path.name)
+        logger.info("Decoded %d frames from %s", decoded_count, video_path.name)
 
-    def _open_container(self, video_path: Path) -> Any:
-        if self._opener is not None:
-            return self._opener(str(video_path))
+    def _create_decoder(self, video_path: Path) -> Any:
+        decoder_options = {
+            "dimension_order": "NHWC",
+            "device": self._device,
+            "num_ffmpeg_threads": self._num_ffmpeg_threads,
+            "seek_mode": "exact",
+        }
+        if self._decoder_factory is not None:
+            return self._decoder_factory(video_path, **decoder_options)
 
-        import av
+        from torchcodec.decoders import VideoDecoder, set_cuda_backend
 
-        return av.open(str(video_path))
+        # TorchCodec 0.13 only supports decoder transforms on CPU. CUDA decode
+        # remains tensor-resident and is normalized by _resize_video_frame_tensor
+        # after each frame is returned.
+        if not str(self._device).startswith("cuda"):
+            from torchcodec.transforms import Resize
+
+            decoder_options["transforms"] = (Resize(self._target_size),)
+
+        if str(self._device).startswith("cuda"):
+            # TorchCodec 0.12+ defaults to its faster CUDA backend. On native
+            # Windows that backend corrupts VP9 YUV420p colors and can repeat
+            # early timestamps. The FFmpeg CUDA backend still decodes through
+            # NVDEC, returns CUDA tensors, and matches CPU output.
+            logger.info("Using TorchCodec FFmpeg CUDA backend")
+            with set_cuda_backend("ffmpeg"):
+                return VideoDecoder(video_path, **decoder_options)
+        return VideoDecoder(
+            video_path,
+            **decoder_options,
+        )
 
 
-def create_video_source() -> PyAVVideoSource:
-    return PyAVVideoSource()
+def create_video_source(device: str = "auto") -> TorchCodecVideoSource:
+    if device not in {"auto", "cpu", "cuda"}:
+        raise ValueError(f"Unsupported video decoder device: {device}")
+    if device == "auto":
+        try:
+            import torch
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception as exc:
+            logger.warning(
+                "Unable to inspect CUDA for automatic video decoding; using CPU: %s",
+                exc,
+            )
+            device = "cpu"
+    logger.info("Selected TorchCodec decoder device=%s", device)
+    return TorchCodecVideoSource(device=device)
+
+
+def _resize_video_frame_tensor(frame_tensor: Any, size: tuple[int, int]) -> Any:
+    """Enforce the shared HWC uint8 analysis geometry on the source device."""
+
+    if tuple(int(value) for value in frame_tensor.shape[:2]) == size:
+        return frame_tensor
+    import torch
+    from torch.nn import functional
+
+    tensor = (
+        frame_tensor
+        if isinstance(frame_tensor, torch.Tensor)
+        else torch.as_tensor(frame_tensor)
+    )
+    if tensor.ndim != 3 or tensor.shape[-1] != 3:
+        raise ValueError("TorchCodec video frames must be HWC with three channels")
+    resized = functional.interpolate(
+        tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32),
+        size=size,
+        mode="bilinear",
+        align_corners=False,
+        antialias=True,
+    )
+    return (
+        resized.round_()
+        .clamp_(0, 255)
+        .to(dtype=torch.uint8)[0]
+        .permute(1, 2, 0)
+        .contiguous()
+    )
 
 
 def analyze_video(
@@ -146,10 +233,12 @@ def analyze_video(
     engine: OCREngine,
     raid_skill_analyzer: RaidSkillAnalyzer,
     battle_cost_classifier: BattleCostModelLayer | None = None,
-    battle_cost_source: Literal["classifier", "ocr"] = "classifier",
+    mobile_ocr_batch_size: int = 8,
+    timer_ctc_policy: str = "shadow",
     analysis_path: Path,
     raid_boss: str = "Decagrammaton: Binah",
-    video_source: PyAVVideoSource | None = None,
+    video_source: TorchCodecVideoSource | None = None,
+    pipeline_profile_path: Path | None = None,
 ) -> VideoAnalysisResult:
     from .raid_boss_catalog import resolve_raid_boss
 
@@ -170,21 +259,59 @@ def analyze_video(
     raid_tracker = RaidTracker(
         skill_analyzer=raid_skill_analyzer,
         cost_classifier=battle_cost_classifier,
-        cost_source=battle_cost_source,
+        cost_source="classifier",
         timer_max_ms=boss.timer_max_ms,
     )
+    from .pipeline_profiler import PipelineProfiler, profile_span
+
+    pipeline_profiler = (
+        PipelineProfiler(pipeline_profile_path)
+        if pipeline_profile_path is not None
+        else None
+    )
+    # Metadata has already been copied into the store. Runtime sessions are
+    # recreated, used, and destroyed inside their dedicated worker threads.
+    release_skills = getattr(
+        raid_skill_analyzer,
+        "release_runtime_sessions",
+        None,
+    )
+    if callable(release_skills):
+        release_skills()
+    release_cost = getattr(
+        battle_cost_classifier,
+        "release_runtime_session",
+        None,
+    )
+    if callable(release_cost):
+        release_cost()
     try:
-        result = _analyze_video_core(
+        from .offline_analyzer import analyze_offline_core
+
+        result = analyze_offline_core(
             video_path=video_path,
             engine=engine,
             raid_tracker=raid_tracker,
             analysis_store=analysis_store,
-            video_source=video_source,
+            video_source=video_source or create_video_source(),
+            analysis_frame_interval_ms=ANALYSIS_FRAME_INTERVAL_MS,
+            mobile_ocr_batch_size=mobile_ocr_batch_size,
+            timer_ctc_policy=timer_ctc_policy,
+            pipeline_profiler=pipeline_profiler,
         )
-        finalized_path = analysis_store.finalize()
+        with profile_span(
+            pipeline_profiler,
+            "phase",
+            "canonical_finalize",
+        ):
+            finalized_path = analysis_store.finalize()
     except BaseException:
         analysis_store.abort()
+        if pipeline_profiler is not None:
+            pipeline_profiler.finalize(success=False)
         raise
+    if pipeline_profiler is not None:
+        pipeline_profiler.finalize(success=True)
     result.analysis_path = str(finalized_path)
     return result
 
@@ -195,7 +322,7 @@ def _analyze_video_core(
     engine: OCREngine,
     raid_tracker: RaidTracker,
     analysis_store: VideoAnalysisStore,
-    video_source: PyAVVideoSource | None = None,
+    video_source: TorchCodecVideoSource | None = None,
 ) -> VideoAnalysisResult:
     source = video_source or create_video_source()
     observations: list[SceneObservation] = []
@@ -230,7 +357,9 @@ def _analyze_video_core(
         detection: Any = None
         scene_diagnostics: dict[str, Any] = {}
         try:
-            model_preset: OCRModelPreset = "server" if previous_detected_scene == "character_select" else "mobile"
+            # Compatibility-only synchronous core follows the same primary-pass
+            # policy as the offline runtime: full-frame OCR is always mobile.
+            model_preset: OCRModelPreset = "mobile"
             stage_started = time.perf_counter()
             run = engine.run(image_array, frame.image_name, model_preset=model_preset)
             ocr_ms += _elapsed_ms(stage_started)
@@ -241,15 +370,6 @@ def _analyze_video_core(
             scene_detection_ms += _elapsed_ms(stage_started)
             detected_scene = detection.scene
             if detection.scene != previous_detected_scene:
-                if detection.scene == "character_select" and model_preset != "server":
-                    stage_started = time.perf_counter()
-                    run = engine.run(image_array, frame.image_name, model_preset="server")
-                    ocr_ms += _elapsed_ms(stage_started)
-                    stage_started = time.perf_counter()
-                    detection = detect_scene_details(run.dump)
-                    scene_detection_ms += _elapsed_ms(stage_started)
-                    detected_scene = detection.scene
-                    model_preset = "server"
                 logger.info(
                     "Scene changed at frame=%d time_ms=%d from=%s to=%s because %s text_excerpt=%r",
                     frame.frame_index,
@@ -390,6 +510,10 @@ def build_scene_observation(
     raid_tracker: RaidTracker | None = None,
     model_preset: OCRModelPreset | None = None,
     diagnostic_sink: dict[str, Any] | None = None,
+    cost_decision: Any = None,
+    skill_detections: Any = None,
+    frame_brightness: float | None = None,
+    precomputed_inference: bool = False,
 ) -> SceneObservation | None:
     from .cli import detect_scene
 
@@ -428,6 +552,15 @@ def build_scene_observation(
                 engine,
                 frame_index=frame_index,
                 video_time_ms=video_time_ms,
+                frame_brightness=frame_brightness,
+                **(
+                    {
+                        "cost_decision": cost_decision,
+                        "skill_detections": skill_detections or (),
+                    }
+                    if precomputed_inference
+                    else {}
+                ),
             )
             if raid_tracker is not None
             else extract_raid_fields(dump)
@@ -523,19 +656,25 @@ def build_video_analysis_event(
     )
 
 
-def _pts_to_ms(pts: int, time_base: Fraction | float | None) -> int:
-    if time_base is None:
-        raise ValueError("Missing frame time_base for timestamped video analysis")
-    return int(round(float(pts * time_base) * 1000.0))
+def _seconds_to_ms(seconds: Any) -> int:
+    """Convert a Torch/TorchCodec scalar timestamp into integral milliseconds."""
+    item = getattr(seconds, "item", None)
+    if callable(item):
+        seconds = item()
+    return int(round(float(seconds) * 1000.0))
 
 
-def _frame_duration_ms_from_rate(rate: Fraction | float | None) -> int | None:
-    if rate is None:
-        return None
-    rate_value = float(rate)
-    if rate_value <= 0:
-        return None
-    return int(round(1000.0 / rate_value))
+def _torchcodec_tensor_to_bgr(tensor: Any) -> Any:
+    """Materialize one NHWC TorchCodec RGB tensor as a contiguous BGR image."""
+    import numpy as np
+
+    image_rgb = tensor.detach().cpu().numpy()
+    if image_rgb.ndim != 3 or image_rgb.shape[-1] != 3:
+        raise ValueError(
+            "TorchCodec must return an NHWC RGB frame with three channels; "
+            f"got shape {image_rgb.shape}"
+        )
+    return np.ascontiguousarray(image_rgb[..., ::-1])
 
 
 def _elapsed_ms(started: float) -> float:

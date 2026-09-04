@@ -15,6 +15,7 @@ from .ocr_engine import (
     _ort_runtime_config_from_ocr,
     _resolve_rapidocr_model_path,
     _rapidocr_tensorrt_profile,
+    resolve_ocr_backend_config,
 )
 from .ort_runtime import (
     OrtRuntimeConfig,
@@ -23,6 +24,7 @@ from .ort_runtime import (
     create_ort_session,
     get_available_providers,
     inspect_tensorrt_engine_cache,
+    preload_onnxruntime_gpu_dlls,
 )
 
 
@@ -30,9 +32,6 @@ OCRComponent = Literal["det", "cls", "rec"]
 logger = logging.getLogger(__name__)
 
 _BUILD_ORDER: tuple[tuple[OCRModelPreset, OCRComponent], ...] = (
-    ("server", "rec"),
-    ("server", "det"),
-    ("server", "cls"),
     ("mobile", "rec"),
     ("mobile", "det"),
     ("mobile", "cls"),
@@ -139,7 +138,8 @@ def _resolve_build_request(
     preset: OCRModelPreset,
     component: OCRComponent,
 ) -> OCRTensorRTBuildRequest:
-    model_path = _resolve_rapidocr_model_path(config, preset, component)
+    resolved_config = resolve_ocr_backend_config(config, model_preset=preset)
+    model_path = _resolve_rapidocr_model_path(resolved_config, preset, component)
 
     import onnxruntime as ort
 
@@ -148,7 +148,12 @@ def _resolve_build_request(
         providers=["CPUExecutionProvider"],
     )
     try:
-        profile = _rapidocr_tensorrt_profile(component, session)
+        profile = _rapidocr_tensorrt_profile(
+            component,
+            session,
+            det_batch_num=resolved_config.det_batch_num,
+            rec_batch_num=resolved_config.rec_batch_num,
+        )
     finally:
         del session
         gc.collect()
@@ -210,6 +215,9 @@ def _run_isolated_build(request: OCRTensorRTBuildRequest) -> OCRTensorRTBuildRes
 
 def _build_worker_entry(request: OCRTensorRTBuildRequest, sender: Any) -> None:
     try:
+        # ``spawn`` starts a fresh Windows process.  Register PyTorch's CUDA
+        # DLL directory before any OCR worker code can create an ORT session.
+        preload_onnxruntime_gpu_dlls()
         _build_ocr_tensorrt_cache(request)
         result = OCRTensorRTBuildResult(success=True)
     except BaseException:

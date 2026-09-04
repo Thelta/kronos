@@ -33,7 +33,7 @@ def make_profile() -> TensorRTShapeProfile:
     return TensorRTShapeProfile(
         min_shapes={"x": (1, 3, 48, 32)},
         opt_shapes={"x": (8, 3, 48, 320)},
-        max_shapes={"x": (16, 3, 48, 2048)},
+        max_shapes={"x": (16, 3, 48, 1664)},
     )
 
 
@@ -51,6 +51,27 @@ def make_status(model_path: Path, *, complete: bool) -> TensorRTEngineCacheStatu
 
 
 class OCRTensorRTCacheTests(unittest.TestCase):
+    def test_isolated_worker_prepares_gpu_runtime_before_building(self) -> None:
+        from kronos_analyzer import ocr_tensorrt_cache
+
+        order: list[str] = []
+        sent: list[OCRTensorRTBuildResult] = []
+        sender = SimpleNamespace(send=sent.append, close=lambda: order.append("close"))
+        with (
+            patch(
+                "kronos_analyzer.ocr_tensorrt_cache.preload_onnxruntime_gpu_dlls",
+                side_effect=lambda: order.append("preload"),
+            ),
+            patch(
+                "kronos_analyzer.ocr_tensorrt_cache._build_ocr_tensorrt_cache",
+                side_effect=lambda request: order.append("build"),
+            ),
+        ):
+            ocr_tensorrt_cache._build_worker_entry(SimpleNamespace(), sender)
+
+        self.assertEqual(order, ["preload", "build", "close"])
+        self.assertEqual(sent, [OCRTensorRTBuildResult(success=True)])
+
     def test_preparation_builds_missing_components_serially_in_priority_order(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -106,10 +127,10 @@ class OCRTensorRTCacheTests(unittest.TestCase):
 
     def test_preparation_skips_complete_caches(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            model_path = Path(temp_dir) / "server-rec.onnx"
+            model_path = Path(temp_dir) / "mobile-rec.onnx"
             model_path.write_bytes(b"model")
             request = OCRTensorRTBuildRequest(
-                preset="server",
+                preset="mobile",
                 component="rec",
                 model_path=model_path,
                 runtime=OrtRuntimeConfig(cache_root=Path(temp_dir) / "cache"),
@@ -118,7 +139,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             with (
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache._BUILD_ORDER",
-                    (("server", "rec"),),
+                    (("mobile", "rec"),),
                 ),
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache.get_available_providers",
@@ -142,10 +163,10 @@ class OCRTensorRTCacheTests(unittest.TestCase):
 
     def test_preparation_aborts_when_worker_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            model_path = Path(temp_dir) / "server-rec.onnx"
+            model_path = Path(temp_dir) / "mobile-rec.onnx"
             model_path.write_bytes(b"model")
             request = OCRTensorRTBuildRequest(
-                preset="server",
+                preset="mobile",
                 component="rec",
                 model_path=model_path,
                 runtime=OrtRuntimeConfig(cache_root=Path(temp_dir) / "cache"),
@@ -154,7 +175,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             with (
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache._BUILD_ORDER",
-                    (("server", "rec"),),
+                    (("mobile", "rec"),),
                 ),
                 patch(
                     "kronos_analyzer.ocr_tensorrt_cache.get_available_providers",
@@ -175,7 +196,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(
                     OCRTensorRTPreparationError,
-                    r"(?s)preset=server component=rec.*GPU out of memory",
+                    r"(?s)preset=mobile component=rec.*GPU out of memory",
                 ):
                     prepare_ocr_tensorrt_caches(OCRBackendConfig())
 
@@ -184,7 +205,7 @@ class OCRTensorRTCacheTests(unittest.TestCase):
             model_path = Path(temp_dir) / "rec.onnx"
             model_path.write_bytes(b"model")
             request = OCRTensorRTBuildRequest(
-                preset="server",
+                preset="mobile",
                 component="rec",
                 model_path=model_path,
                 runtime=OrtRuntimeConfig(cache_root=Path(temp_dir) / "cache"),

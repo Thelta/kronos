@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,11 +22,24 @@ from kronos_analyzer.config import CHARACTER_SELECT_CONFIG  # noqa: E402
 from kronos_analyzer.ocr_engine import (  # noqa: E402
     OnDemandOCREngine,
     OCRBackendConfig,
+    OCRPreparedBatch,
+    OCRPreparedTensorGroup,
+    OCRCompactRecognition,
+    OCRRecognitionInference,
+    OCRRecognitionCrop,
     OCRRun,
+    OCRFrameTensor,
     RapidOCREngine,
     _bind_rapidocr_ort_sessions,
+    _build_detector_tensor_groups,
+    _detector_masks_to_cpu,
+    _torch_detector_tensor,
     _ort_runtime_config_from_ocr,
+    _normalize_box,
     _preload_onnxruntime_gpu_dlls,
+    _prepare_scheduled_recognition_tensor,
+    _rapidocr_boxes_from_compact_bitmap,
+    _rapidocr_tensorrt_profile,
     _resolve_cuda_enabled,
     _ShapeLoggingOrtSession,
     build_rapidocr_params,
@@ -58,6 +72,230 @@ class FakeEngine:
 
 
 class OCREngineTests(unittest.TestCase):
+    def test_detector_cuda_threshold_matches_rapidocr_strict_semantics(self) -> None:
+        probabilities = np.array(
+            [[[0.2999, 0.3, 0.3001, np.nan]]], dtype=np.float32
+        )
+
+        mask = _detector_masks_to_cpu(probabilities, 0.3)
+
+        self.assertEqual(mask.dtype, np.uint8)
+        np.testing.assert_array_equal(mask, np.array([[[0, 0, 1, 0]]], dtype=np.uint8))
+
+    def test_compact_detector_postprocessing_matches_rapidocr(self) -> None:
+        from rapidocr.ch_ppocr_det.utils import DBPostProcess
+
+        rng = np.random.default_rng(1701)
+        probability = rng.uniform(0.0, 0.18, size=(72, 96)).astype(np.float32)
+        probability[8:24, 7:42] = 0.82
+        probability[39:61, 51:89] = 0.67
+        probability[42:45, 54:57] = 0.29
+
+        for score_mode in ("fast", "slow"):
+            for use_dilation in (False, True):
+                postprocess = DBPostProcess(
+                    thresh=0.3,
+                    box_thresh=0.5,
+                    max_candidates=1000,
+                    unclip_ratio=1.6,
+                    score_mode=score_mode,
+                    use_dilation=use_dilation,
+                )
+                prediction = probability[None, None, :, :]
+                expected_boxes, expected_scores = postprocess(prediction, (144, 192))
+                mask = _detector_masks_to_cpu(probability, postprocess.thresh)
+                if postprocess.dilation_kernel is not None:
+                    import cv2
+
+                    mask = cv2.dilate(mask, postprocess.dilation_kernel)
+                boxes, scores = _rapidocr_boxes_from_compact_bitmap(
+                    postprocess, probability, mask, 192, 144
+                )
+                boxes, scores = postprocess.filter_det_res(boxes, scores, 144, 192)
+
+                np.testing.assert_array_equal(boxes, expected_boxes)
+                np.testing.assert_array_equal(np.asarray(scores), np.asarray(expected_scores))
+
+    def test_detector_cuda_fallback_releases_lease_and_preserves_frame_order(self) -> None:
+        class FakeCudaTensor:
+            is_cuda = True
+            shape = (2, 3, 4, 6)
+            device = SimpleNamespace(index=0)
+
+        from kronos_analyzer.ort_runtime import OrtCudaOutputLease
+
+        lease = OrtCudaOutputLease(
+            outputs=[object()],
+            output_names=["maps"],
+            device_id=0,
+            input_tensor=FakeCudaTensor(),
+            binding=object(),
+        )
+        fallback = np.stack(
+            [np.full((1, 2, 2), value, dtype=np.float32) for value in (1.0, 2.0)]
+        )
+        binding = SimpleNamespace(
+            run_torch_input_cuda_outputs=lambda _tensor, **_kwargs: lease,
+            run_torch_input=lambda _tensor: [fallback],
+        )
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._shape_log_context = threading.local()
+        engine._ort_bindings = {"det": binding}
+        engine._engine = SimpleNamespace(text_det=SimpleNamespace())
+        frames = [
+            {"prediction": None, "image": np.zeros((4, 6, 3), dtype=np.uint8)},
+            {"prediction": None, "image": np.zeros((4, 6, 3), dtype=np.uint8)},
+        ]
+        prepared = OCRPreparedBatch(
+            ("frame_0", "frame_1"),
+            frames,
+            (OCRPreparedTensorGroup((0, 1), FakeCudaTensor()),),
+        )
+
+        with patch(
+            "kronos_analyzer.ocr_engine._compact_ort_detector_predictions",
+            side_effect=Exception,
+        ) as compact:
+            from kronos_analyzer.ocr_engine import _CudaOutputAdaptationUnsupported
+
+            compact.side_effect = _CudaOutputAdaptationUnsupported("unsupported")
+            engine.infer_detection_batch(prepared)
+
+        self.assertTrue(lease.released)
+        self.assertEqual(float(frames[0]["prediction"][0, 0, 0, 0]), 1.0)
+        self.assertEqual(float(frames[1]["prediction"][0, 0, 0, 0]), 2.0)
+
+    def test_compact_ctc_inputs_decode_identically_to_full_logits(self) -> None:
+        from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode
+
+        logits = np.array(
+            [[[0.9, 0.1, 0.0], [0.1, 0.8, 0.1], [0.0, 0.7, 0.3], [0.8, 0.1, 0.1]]],
+            dtype=np.float32,
+        )
+        decoder = CTCLabelDecode(character=["a"])
+        expected_lines, _expected_words = decoder(logits)
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._engine = SimpleNamespace(
+            text_rec=SimpleNamespace(postprocess_op=decoder),
+            return_word_box=False,
+        )
+        inference = OCRRecognitionInference(
+            OCRCompactRecognition(logits.argmax(axis=2), logits.max(axis=2)),
+            (1.0,),
+            1.0,
+        )
+
+        actual = engine.decode_scheduled_recognition(inference)
+
+        self.assertEqual([(item.text, item.score) for item in actual], expected_lines)
+        self.assertEqual([item.word_result for item in actual], [None])
+
+    def test_normalize_box_accepts_numpy_detector_points(self) -> None:
+        box = np.asarray(
+            [[10.5, 20.25], [30.0, 20.25], [30.0, 40.0], [10.5, 40.0]],
+            dtype=np.float32,
+        )
+
+        self.assertEqual(
+            _normalize_box(box),
+            [[10.5, 20.25], [30.0, 20.25], [30.0, 40.0], [10.5, 40.0]],
+        )
+
+    def test_scheduled_opencv_preprocessing_uses_stable_bucket_width(self) -> None:
+        import cv2
+
+        crop = np.arange(12 * 40 * 3, dtype=np.uint8).reshape(12, 40, 3)
+        item = OCRRecognitionCrop(
+            crop=crop,
+            source=None,
+            box=None,
+            width=160,
+            aspect_ratio=40 / 12,
+        )
+
+        batch = _prepare_scheduled_recognition_tensor(
+            [item],
+            320,
+            mode="opencv",
+        )
+
+        reference = cv2.resize(crop, (160, 48)).astype(np.float32)
+        reference = (reference.transpose((2, 0, 1)) / 255.0 - 0.5) / 0.5
+        self.assertEqual(batch.shape, (1, 3, 48, 320))
+        np.testing.assert_allclose(batch[0, :, :, :160], reference, rtol=0.0, atol=0.0)
+        np.testing.assert_array_equal(batch[0, :, :, 160:], 0.0)
+
+    def test_scheduled_torch_cpu_preprocessing_matches_shape_and_padding(self) -> None:
+        crop = np.full((24, 80, 3), 255, dtype=np.uint8)
+        item = OCRRecognitionCrop(
+            crop=crop,
+            source=None,
+            box=None,
+            width=160,
+            aspect_ratio=80 / 24,
+        )
+
+        batch = _prepare_scheduled_recognition_tensor(
+            [item],
+            320,
+            mode="torch_two_stage",
+        )
+
+        self.assertEqual(batch.shape, (1, 3, 48, 320))
+        np.testing.assert_allclose(batch[0, :, :, :160], 1.0, rtol=0.0, atol=1e-6)
+        np.testing.assert_array_equal(batch[0, :, :, 160:], 0.0)
+
+    def test_fused_same_frame_batch_matches_individual_sampling(self) -> None:
+        import torch
+
+        frame = torch.arange(96 * 160 * 3, dtype=torch.int64).reshape(96, 160, 3)
+        source = OCRFrameTensor((frame % 256).to(dtype=torch.uint8), "bgr")
+        boxes = (
+            np.asarray([[8, 10], [78, 12], [76, 35], [6, 33]], dtype=np.float32),
+            np.asarray([[42, 48], [142, 46], [144, 76], [44, 78]], dtype=np.float32),
+        )
+        items = [
+            OCRRecognitionCrop(
+                crop=np.empty((24, 72, 3), dtype=np.uint8),
+                source=source,
+                box=box,
+                width=width,
+                aspect_ratio=width / 48.0,
+            )
+            for box, width in zip(boxes, (144, 160), strict=True)
+        ]
+
+        combined = _prepare_scheduled_recognition_tensor(
+            items, 320, mode="torch_fused"
+        )
+        individual = np.concatenate(
+            [
+                _prepare_scheduled_recognition_tensor(
+                    [item], 320, mode="torch_fused"
+                )
+                for item in items
+            ],
+            axis=0,
+        )
+
+        np.testing.assert_allclose(combined, individual, rtol=0.0, atol=1e-6)
+
+    def test_recognition_tensorrt_profile_tracks_configured_scheduler_batch(self) -> None:
+        session = SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="rec_input")]
+        )
+
+        profile = _rapidocr_tensorrt_profile(
+            "rec",
+            session,
+            rec_batch_num=32,
+        )
+
+        self.assertEqual(profile.opt_shapes["rec_input"], (32, 3, 48, 128))
+        self.assertEqual(profile.max_shapes["rec_input"], (32, 3, 48, 1664))
+
     def test_shape_logging_session_reports_component_context_and_inputs(self) -> None:
         calls = []
         session = SimpleNamespace(
@@ -68,7 +306,7 @@ class OCREngineTests(unittest.TestCase):
         )
         proxy = _ShapeLoggingOrtSession(session, "rec", lambda: "frame_001.png")
 
-        with self.assertLogs("kronos_analyzer.ocr_engine", level="INFO") as captured:
+        with self.assertLogs("kronos_analyzer.ocr_engine", level="DEBUG") as captured:
             result = proxy.run(None, {"x": np.zeros((22, 3, 48, 515), dtype=np.float32)})
 
         self.assertEqual(result, ["result"])
@@ -112,6 +350,7 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(params["Rec.model_type"].value, "mobile")
         self.assertEqual(params["Cls.cls_batch_num"], 64)
         self.assertEqual(params["Rec.rec_batch_num"], 16)
+        self.assertFalse(params["Global.use_cls"])
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 0)
 
@@ -122,79 +361,58 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(resolved.cls_model_type, "mobile")
         self.assertEqual(resolved.rec_model_type, "mobile")
 
-    def test_resolve_ocr_backend_config_applies_server_preset(self) -> None:
-        resolved = resolve_ocr_backend_config(OCRBackendConfig(), model_preset="server")
-
-        self.assertEqual(resolved.det_model_type, "server")
-        self.assertEqual(resolved.cls_model_type, "server")
-        self.assertEqual(resolved.rec_model_type, "server")
+    def test_resolve_ocr_backend_config_rejects_removed_server_preset(self) -> None:
+        with self.assertRaisesRegex(ValueError, "server OCR preset has been removed"):
+            resolve_ocr_backend_config(OCRBackendConfig(), model_preset="server")
 
     def test_create_ocr_engine_resolves_model_preset_before_building_backend(self) -> None:
         created = create_ocr_engine(model_preset="mobile")
 
         self.assertIsInstance(created, OnDemandOCREngine)
 
-    def test_on_demand_engine_switches_presets_per_call(self) -> None:
-        built_configs: list[OCRBackendConfig] = []
-        mobile_run = OCRRun(
-            dump=OCRDump(image="mobile.png", line_count=0, combined_text="", lines=[]),
-            _write_visualization=lambda output_path: None,
-        )
-        server_run = OCRRun(
-            dump=OCRDump(image="server.png", line_count=0, combined_text="", lines=[]),
-            _write_visualization=lambda output_path: None,
-        )
+    def test_on_demand_engine_forwards_cross_frame_batches(self) -> None:
+        calls = []
 
         class BuiltEngine:
-            def __init__(self, config: OCRBackendConfig):
-                self.config = config
-
-            def run(self, image_array, image_name: str) -> OCRRun:
-                return mobile_run if self.config.det_model_type == "mobile" else server_run
-
-            def detect_text(self, image_array):
-                return []
-
-            def recognize_crops(self, crops, profile: str = "default") -> list[OCRLine]:
-                return []
-
-        engine = OnDemandOCREngine(engine_builder=lambda config: built_configs.append(config) or BuiltEngine(config))
-
-        first = engine.run(object(), "frame_a.png", model_preset="mobile")
-        second = engine.run(object(), "frame_b.png", model_preset="server")
-
-        self.assertIs(first, mobile_run)
-        self.assertIs(second, server_run)
-        self.assertEqual([config.det_model_type for config in built_configs], ["mobile", "server"])
-        self.assertEqual([config.cls_model_type for config in built_configs], ["mobile", "server"])
-        self.assertEqual([config.rec_model_type for config in built_configs], ["mobile", "server"])
-
-    def test_on_demand_engine_reuses_active_preset_until_it_changes(self) -> None:
-        built_configs: list[OCRBackendConfig] = []
-
-        class BuiltEngine:
-            def __init__(self, config: OCRBackendConfig):
-                self.config = config
-
-            def run(self, image_array, image_name: str) -> OCRRun:
-                return OCRRun(
-                    dump=OCRDump(image=image_name, line_count=0, combined_text="", lines=[]),
-                    _write_visualization=lambda output_path: None,
+            def run_batch(self, images, image_names):
+                calls.append((list(images), list(image_names)))
+                return tuple(
+                    OCRRun(
+                        dump=OCRDump(name, 0, "", []),
+                        _write_visualization=lambda _path: None,
+                    )
+                    for name in image_names
                 )
 
-            def detect_text(self, image_array):
-                return []
+        engine = OnDemandOCREngine(engine_builder=lambda _config: BuiltEngine())
+        runs = engine.run_batch(
+            [object(), object()],
+            ["a.png", "b.png"],
+            model_preset="mobile",
+        )
 
-            def recognize_crops(self, crops, profile: str = "default") -> list[OCRLine]:
-                return []
+        self.assertEqual([run.dump.image for run in runs], ["a.png", "b.png"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], ["a.png", "b.png"])
 
-        engine = OnDemandOCREngine(engine_builder=lambda config: built_configs.append(config) or BuiltEngine(config))
+    def test_on_demand_engine_forwards_detection_materialization(self) -> None:
+        calls = []
 
-        engine.run(object(), "frame_a.png", model_preset="mobile")
-        engine.run(object(), "frame_b.png", model_preset="mobile")
-        engine.run(object(), "frame_c.png", model_preset="server")
+        class BuiltEngine:
+            def materialize_detection_batch(self, prepared, images):
+                calls.append((prepared, list(images)))
 
-        self.assertEqual([config.det_model_type for config in built_configs], ["mobile", "server"])
+        prepared = object()
+        images = [object(), object()]
+        engine = OnDemandOCREngine(engine_builder=lambda _config: BuiltEngine())
+
+        engine.materialize_detection_batch(
+            prepared,
+            images,
+            model_preset="mobile",
+        )
+
+        self.assertEqual(calls, [(prepared, images)])
 
     def test_build_rapidocr_params_honors_non_default_values(self) -> None:
         with patch("kronos_analyzer.ocr_engine._get_onnxruntime_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
@@ -205,10 +423,11 @@ class OCREngineTests(unittest.TestCase):
                     rec_lang="japan",
                     det_ocr_version="ppocrv4",
                     det_model_type="mobile",
-                    cls_model_type="server",
+                    cls_model_type="mobile",
                     rec_model_type="mobile",
                     cls_batch_num=32,
                     rec_batch_num=48,
+                    use_cls=True,
                 )
             )
 
@@ -216,10 +435,11 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(params["Rec.lang_type"].value, "japan")
         self.assertEqual(params["Det.ocr_version"].value, "PP-OCRv4")
         self.assertEqual(params["Det.model_type"].value, "mobile")
-        self.assertEqual(params["Cls.model_type"].value, "server")
+        self.assertEqual(params["Cls.model_type"].value, "mobile")
         self.assertEqual(params["Rec.model_type"].value, "mobile")
         self.assertEqual(params["Cls.cls_batch_num"], 32)
         self.assertEqual(params["Rec.rec_batch_num"], 48)
+        self.assertTrue(params["Global.use_cls"])
         self.assertTrue(params["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 2)
 
@@ -228,6 +448,14 @@ class OCREngineTests(unittest.TestCase):
             OCRBackendConfig(cls_batch_num=0)
         with self.assertRaisesRegex(ValueError, "recognition batch size"):
             OCRBackendConfig(rec_batch_num=-1)
+        with self.assertRaisesRegex(ValueError, "detection batch size"):
+            OCRBackendConfig(det_batch_num=0)
+        with self.assertRaisesRegex(ValueError, "detection batch size"):
+            OCRBackendConfig(det_batch_num=9)
+
+    def test_server_model_types_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "server OCR model type has been removed"):
+            OCRBackendConfig(rec_model_type="server")
 
     def test_gpu_request_falls_back_to_cpu_when_cuda_provider_is_unavailable(self) -> None:
         with (
@@ -245,7 +473,10 @@ class OCREngineTests(unittest.TestCase):
         recorded: list[dict[str, object]] = []
         fake_ort.preload_dlls = lambda **kwargs: recorded.append(kwargs)
 
-        with patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+        with (
+            patch.dict(sys.modules, {"onnxruntime": fake_ort}),
+            patch("kronos_analyzer.ort_runtime._GPU_DLL_PRELOAD_COMPLETE", False),
+        ):
             _preload_onnxruntime_gpu_dlls()
 
         self.assertEqual(
@@ -319,15 +550,137 @@ class OCREngineTests(unittest.TestCase):
         )
         self.assertTrue(all(call[2].preferred_provider == "tensorrt" for call in calls))
         expected_shapes = [
-            ((1, 3, 32, 32), (1, 3, 736, 736), (1, 3, 2048, 2048)),
-            ((1, 3, 48, 192), (6, 3, 48, 192), (64, 3, 48, 192)),
-            ((1, 3, 48, 32), (8, 3, 48, 320), (16, 3, 48, 2048)),
+            (
+                (1, 3, 1088, 1920),
+                (8, 3, 1088, 1920),
+                (8, 3, 1088, 1920),
+            ),
+            ((1, 3, 80, 160), (6, 3, 80, 160), (64, 3, 80, 160)),
+            ((1, 3, 48, 32), (8, 3, 48, 128), (16, 3, 48, 1664)),
         ]
         for call, input_name, expected in zip(calls, input_names, expected_shapes, strict=True):
             profile = call[3]
             self.assertEqual(profile.min_shapes[input_name], expected[0])
             self.assertEqual(profile.opt_shapes[input_name], expected[1])
             self.assertEqual(profile.max_shapes[input_name], expected[2])
+
+    def test_torch_detector_tensor_matches_rapidocr_normalization(self) -> None:
+        image = np.array(
+            [[[0, 20, 40], [60, 80, 100]], [[120, 140, 160], [180, 200, 255]]],
+            dtype=np.uint8,
+        )
+        rapidocr_reference = np.expand_dims(
+            (
+                (image.astype("float32") * (1.0 / 255.0) - np.array([0.5] * 3))
+                / np.array([0.5] * 3)
+            ).transpose((2, 0, 1)),
+            axis=0,
+        ).astype(np.float32)
+
+        blob = _torch_detector_tensor([image], [0.5] * 3, [0.5] * 3)
+
+        self.assertEqual(blob.dtype, np.float32)
+        self.assertTrue(blob.flags.c_contiguous)
+        np.testing.assert_allclose(blob, rapidocr_reference, rtol=0.0, atol=2e-7)
+
+    def test_torch_detector_tensor_keeps_cuda_rgb_input_on_device(self) -> None:
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        rgb = torch.tensor([[[10, 20, 30]]], dtype=torch.uint8, device="cuda")
+
+        tensor = _torch_detector_tensor(
+            [OCRFrameTensor(rgb, channel_order="rgb")],
+            [0.0] * 3,
+            [1.0] * 3,
+        )
+
+        self.assertTrue(tensor.is_cuda)
+        self.assertEqual(tuple(tensor.shape), (1, 3, 1, 1))
+        np.testing.assert_allclose(
+            tensor.cpu().numpy(),
+            np.array([[[[30 / 255]], [[20 / 255]], [[10 / 255]]]], dtype=np.float32),
+            rtol=0.0,
+            atol=1e-7,
+        )
+
+    def test_detector_tensor_groups_preserve_shape_and_frame_order(self) -> None:
+        preprocess = SimpleNamespace(
+            mean=np.array([0.5] * 3),
+            std=np.array([0.5] * 3),
+        )
+        image_a = np.zeros((4, 6, 3), dtype=np.uint8)
+        image_b = np.zeros((8, 6, 3), dtype=np.uint8)
+
+        groups = _build_detector_tensor_groups(
+            [
+                (2, image_a, preprocess),
+                (3, image_b, preprocess),
+                (4, image_a, preprocess),
+            ]
+        )
+
+        self.assertEqual([group.frame_indices for group in groups], [(2, 4), (3,)])
+        self.assertEqual([group.tensor.shape for group in groups], [(2, 3, 4, 6), (1, 3, 8, 6)])
+
+    def test_prepare_detection_batch_builds_one_tensor_for_equal_frames(self) -> None:
+        preprocess = SimpleNamespace(
+            mean=np.array([0.5] * 3),
+            std=np.array([0.5] * 3),
+            resize=lambda image: image,
+        )
+        detector = SimpleNamespace(get_preprocess=lambda _max_wh: preprocess)
+        backend = SimpleNamespace(
+            load_img=lambda image: image,
+            preprocess_img=lambda image: (image, {}),
+            width_height_ratio=1.0,
+            min_height=1,
+            text_det=detector,
+        )
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._engine = backend
+        images = [
+            np.zeros((32, 32, 3), dtype=np.uint8),
+            np.ones((32, 32, 3), dtype=np.uint8),
+        ]
+
+        prepared = engine.prepare_detection_batch(images, ["frame_0", "frame_1"])
+
+        self.assertEqual(len(prepared.frames), 2)
+        self.assertNotIn("tensor", prepared.frames[0])
+        self.assertEqual(len(prepared.tensor_groups), 1)
+        self.assertEqual(prepared.tensor_groups[0].frame_indices, (0, 1))
+        self.assertEqual(prepared.tensor_groups[0].tensor.shape, (2, 3, 32, 32))
+
+    def test_detector_inference_consumes_prebuilt_tensor_without_copy(self) -> None:
+        calls: list[np.ndarray] = []
+
+        def session(tensor: np.ndarray) -> np.ndarray:
+            calls.append(tensor)
+            return np.zeros((tensor.shape[0], 1, 2, 2), dtype=np.float32)
+
+        engine = RapidOCREngine.__new__(RapidOCREngine)
+        engine.config = OCRBackendConfig()
+        engine._shape_log_context = threading.local()
+        engine._engine = SimpleNamespace(
+            text_det=SimpleNamespace(session=session),
+        )
+        tensor = np.zeros((2, 3, 4, 6), dtype=np.float32)
+        frames = [{"prediction": None}, {"prediction": None}]
+        prepared = OCRPreparedBatch(
+            ("frame_0", "frame_1"),
+            frames,
+            (OCRPreparedTensorGroup((0, 1), tensor),),
+        )
+
+        detected = engine.infer_detection_batch(prepared)
+
+        self.assertIs(calls[0], tensor)
+        self.assertIs(detected.prepared, prepared)
+        self.assertEqual(frames[0]["prediction"].shape, (1, 1, 2, 2))
+        self.assertEqual(frames[1]["prediction"].shape, (1, 1, 2, 2))
 
     def test_rapidocr_log_reports_requested_and_active_providers(self) -> None:
         session = SimpleNamespace(
@@ -435,9 +788,14 @@ class OCREngineTests(unittest.TestCase):
     def test_character_select_digit_fallback_uses_engine_profile(self) -> None:
         dump = OCRDump(
             image="frame.png",
-            line_count=3,
-            combined_text="STRIKER\nHoshino\nLv.90",
+            line_count=5,
+            combined_text="部隊4\nSTRIKER\nHoshino\nLv.90\n出撃",
             lines=[
+                OCRLine(
+                    text="部隊4",
+                    score=0.99,
+                    box=[[10.0, 50.0], [32.0, 50.0], [32.0, 55.0], [10.0, 55.0]],
+                ),
                 OCRLine(
                     text="STRIKER",
                     score=0.99,
@@ -452,7 +810,12 @@ class OCREngineTests(unittest.TestCase):
                     text="Lv.90",
                     score=0.9,
                     box=[[35.0, 70.0], [52.0, 70.0], [52.0, 78.0], [35.0, 78.0]],
-                )
+                ),
+                OCRLine(
+                    text="出撃",
+                    score=0.99,
+                    box=[[10.0, 86.0], [32.0, 86.0], [32.0, 91.0], [10.0, 91.0]],
+                ),
             ],
         )
         image = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -468,7 +831,7 @@ class OCREngineTests(unittest.TestCase):
                 config=CHARACTER_SELECT_CONFIG,
             )
 
-        self.assertEqual(engine.calls, [("recognize_crops", "digits")])
+        self.assertEqual(engine.calls, [("recognize_crops", "digits"), ("recognize_crops", "digits")])
         self.assertIsNone(students[0].star_yellow)
         self.assertIsNone(students[0].star_blue)
 

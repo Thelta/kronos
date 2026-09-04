@@ -8,26 +8,40 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "av>=17.0.1",
     "duckdb>=1.4.0",
     "httpx>=0.28.0",
     "kronos-shared",
     "numpy>=1.26.0",
+    "onnxruntime-gpu==1.26.0",
     "opencv-python-headless>=4.10.0",
     "pyarrow>=19.0.0",
     "rapidocr>=3.4.0",
     "rapidfuzz>=3.10.0",
-    "onnxruntime-gpu[cuda,cudnn]>=1.26.0",
     "openai>=2.0",
     "pydantic>=2.12.5",
-    "tensorrt-cu12<11",
+    "tensorrt-cu13==10.14.1.48.post1",
+    "torch==2.11.0+cu130",
+    "torchcodec==0.13.0+cu130",
 ]
 
 [tool.uv.sources]
 kronos-shared = { workspace = true }
+onnxruntime-gpu = { index = "ort-cuda13" }
+torch = { index = "pytorch-cu130" }
+torchcodec = { index = "pytorch-cu130" }
 
 [tool.uv.workspace]
 members = ["packages/*"]
+
+[[tool.uv.index]]
+name = "ort-cuda13"
+url = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ort-cuda-13-nightly/pypi/simple/"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [project.scripts]
 kronos-analyzer = "kronos_analyzer.cli:main"

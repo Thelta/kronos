@@ -119,6 +119,11 @@ def _artifacts() -> RaidSkillArtifactMetadata:
 
 
 class RaidSkillTests(unittest.TestCase):
+    def test_package_selects_arrow_system_memory_pool_before_store_use(self) -> None:
+        import pyarrow as pa
+
+        self.assertEqual(pa.default_memory_pool().backend_name, "system")
+
     def test_completed_writer_temp_is_recovered_without_removing_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

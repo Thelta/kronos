@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -10,7 +10,7 @@ from kronos_analyzer.raid_tracker import (
     AxisAlignedBox,
     RaidFieldTracker,
     RaidTracker,
-    _crop_from_box,
+    _mean_frame_brightness,
     detect_cost_color,
 )
 from kronos_analyzer.battle_cost_recognition import (
@@ -131,7 +131,7 @@ class TestEMAConvergence:
 
 
 class TestHPParseFailure:
-    def test_reocr_triggered_on_none_hp(self):
+    def test_none_hp_holds_last_valid_without_recognition(self):
         tracker = RaidTracker()
         engine = _make_engine()
         image = _make_image()
@@ -140,20 +140,19 @@ class TestHPParseFailure:
         for hp in ["50000/100000", "48000/100000", "46000/100000"]:
             tracker.extract(_make_dump(hp, "03:00.000"), image, engine)
 
-        # Now garbled HP
-        engine.recognize_crops.return_value = [
-            OCRLine(text="44000/100000", score=0.9, box=[])
-        ]
         result = tracker.extract(
             _make_dump("garbled", "02:50.000"), image, engine
         )
-        engine.recognize_crops.assert_called_once()
-        assert result.boss_remaining_hp == 44000
+        engine.recognize_crops.assert_not_called()
+        assert result.boss_remaining_hp == 46000
         assert result.boss_total_hp == 100000
+        evidence = tracker.last_field_diagnostics["boss_hp"]
+        assert evidence["fallback"] is None
+        assert evidence["selected_source"] == "held_last_valid"
 
 
 class TestHPIncrease:
-    def test_reocr_triggered_on_hp_increase(self):
+    def test_hp_increase_holds_last_valid_without_recognition(self):
         tracker = RaidTracker()
         engine = _make_engine()
         image = _make_image()
@@ -161,19 +160,16 @@ class TestHPIncrease:
         for hp in ["50000/100000", "48000/100000", "46000/100000"]:
             tracker.extract(_make_dump(hp, "03:00.000"), image, engine)
 
-        # HP goes up — anomaly
-        engine.recognize_crops.return_value = [
-            OCRLine(text="44000/100000", score=0.9, box=[])
-        ]
         result = tracker.extract(
             _make_dump("60000/100000", "02:50.000"), image, engine
         )
-        engine.recognize_crops.assert_called_once()
-        assert result.boss_remaining_hp == 44000
+        engine.recognize_crops.assert_not_called()
+        assert result.boss_remaining_hp == 46000
+        assert tracker.prev_remaining_hp == 46000
 
 
 class TestTotalHPChange:
-    def test_reocr_triggered_on_total_hp_change(self):
+    def test_total_hp_change_holds_last_valid_without_recognition(self):
         tracker = RaidTracker()
         engine = _make_engine()
         image = _make_image()
@@ -181,19 +177,16 @@ class TestTotalHPChange:
         for hp in ["50000/100000", "48000/100000", "46000/100000"]:
             tracker.extract(_make_dump(hp, "03:00.000"), image, engine)
 
-        # Total HP changed
-        engine.recognize_crops.return_value = [
-            OCRLine(text="44000/100000", score=0.9, box=[])
-        ]
         result = tracker.extract(
             _make_dump("44000/200000", "02:50.000"), image, engine
         )
-        engine.recognize_crops.assert_called_once()
+        engine.recognize_crops.assert_not_called()
         assert result.boss_total_hp == 100000
+        assert result.boss_remaining_hp == 46000
 
 
 class TestTimerIncrease:
-    def test_reocr_triggered_on_timer_increase(self):
+    def test_timer_increase_holds_last_valid_without_recognition(self):
         tracker = RaidTracker()
         engine = _make_engine()
         image = _make_image()
@@ -202,15 +195,11 @@ class TestTimerIncrease:
         for timer in ["03:00.000", "02:59.000", "02:58.000"]:
             tracker.extract(_make_dump("50000/100000", timer), image, engine)
 
-        # Timer goes up by < 3s — anomaly, not team change
-        engine.recognize_crops.return_value = [
-            OCRLine(text="02:57.000", score=0.9, box=[])
-        ]
         result = tracker.extract(
             _make_dump("49000/100000", "02:59.500"), image, engine
         )
-        engine.recognize_crops.assert_called()
-        assert result.timer == "02:57.000"
+        engine.recognize_crops.assert_not_called()
+        assert result.timer == "02:58.000"
 
     def test_invalid_timer_fallback_holds_last_valid_without_advancing_state(self):
         tracker = RaidTracker()
@@ -220,9 +209,6 @@ class TestTimerIncrease:
         for timer in ["03:00.000", "02:59.000", "02:58.000"]:
             tracker.extract(_make_dump("50000/100000", timer), image, engine)
 
-        engine.recognize_crops.return_value = [
-            OCRLine(text="02:59.500", score=0.8, box=[])
-        ]
         result = tracker.extract(
             _make_dump("49000/100000", "02:59.000"), image, engine
         )
@@ -232,12 +218,14 @@ class TestTimerIncrease:
         assert tracker.prev_timer_ms == 178_000
         assert tracker.timer_tracker.sample_count == 3
         evidence = tracker.last_field_diagnostics["timer"]
-        assert evidence["fallback"]["issue"] == "timer_increased"
+        assert evidence["fallback"] is None
+        assert evidence["primary"]["issue"] == "timer_increased"
         assert evidence["selected_source"] == "held_last_valid"
+        engine.recognize_crops.assert_not_called()
 
 
-class TestReOCRFails:
-    def test_last_valid_result_is_held_when_reocr_fails(self):
+class TestAnomalyHolding:
+    def test_last_valid_result_is_held_without_secondary_recognition(self):
         tracker = RaidTracker()
         engine = _make_engine()
         image = _make_image()
@@ -245,10 +233,6 @@ class TestReOCRFails:
         for hp in ["50000/100000", "48000/100000", "46000/100000"]:
             tracker.extract(_make_dump(hp, "03:00.000"), image, engine)
 
-        # Re-OCR returns garbage too
-        engine.recognize_crops.return_value = [
-            OCRLine(text="garbled_again", score=0.1, box=[])
-        ]
         result = tracker.extract(
             _make_dump("garbled", "02:50.000"), image, engine
         )
@@ -256,8 +240,9 @@ class TestReOCRFails:
         assert result.boss_total_hp == 100000
         assert tracker.prev_remaining_hp == 46000
         assert tracker.last_field_diagnostics["boss_hp"]["selected_source"] == "held_last_valid"
+        engine.recognize_crops.assert_not_called()
 
-    def test_parseable_invalid_fallback_is_not_committed(self):
+    def test_parseable_invalid_primary_is_not_committed(self):
         tracker = RaidTracker()
         engine = _make_engine()
         image = _make_image()
@@ -267,9 +252,6 @@ class TestReOCRFails:
                 _make_dump("30,933,709/50,000,000", timer), image, engine
             )
 
-        engine.recognize_crops.return_value = [
-            OCRLine(text="30,90.61/0.00.000", score=0.70462, box=[])
-        ]
         result = tracker.extract(
             _make_dump("30.930.615/50.000,0001", "02:13.966"), image, engine
         )
@@ -285,10 +267,10 @@ class TestReOCRFails:
         assert tracker.hp_tracker.sample_count == 3
         evidence = tracker.last_field_diagnostics["boss_hp"]
         assert evidence["primary"]["value"] == [30_930_615, 500_000_001]
-        assert evidence["fallback"]["value"] == [309_061, 0]
-        assert evidence["fallback"]["issue"] == "total_hp_changed"
+        assert evidence["fallback"] is None
         assert evidence["accepted"] is False
         assert evidence["selected_source"] == "held_last_valid"
+        engine.recognize_crops.assert_not_called()
 
 
 class TestTeamChange:
@@ -876,11 +858,76 @@ class TestClassifierOnlyCost:
         assert result.cost is None
         assert result.cost != 9
 
-    def test_ocr_cost_mode_keeps_the_existing_rollback_path(self):
+    def test_ocr_cost_mode_accepts_valid_primary_without_secondary_recognition(self):
+        engine = _make_engine()
         result = RaidTracker(cost_source="ocr").extract(
-            _make_dump(cost_text="9"), _make_image(), _make_engine()
+            _make_dump(cost_text="9"), _make_image(), engine
         )
         assert result.cost == 9
+        engine.detect_text.assert_not_called()
+        engine.recognize_crops.assert_not_called()
+
+    def test_ocr_cost_mode_invalid_primary_is_missing_without_secondary_recognition(self):
+        engine = _make_engine()
+        tracker = RaidTracker(cost_source="ocr")
+
+        result = tracker.extract(
+            _make_dump(cost_text="12"), _make_image(), engine
+        )
+
+        assert result.cost is None
+        evidence = tracker.last_field_diagnostics["cost"]
+        assert evidence["primary"]["issue"] == "cost_parse_failure"
+        assert evidence["fallback"] is None
+        assert evidence["selected_source"] == "missing"
+        engine.detect_text.assert_not_called()
+        engine.recognize_crops.assert_not_called()
+
+    def test_ocr_cost_mode_skewed_primary_is_missing_without_secondary_recognition(self):
+        engine = _make_engine()
+        tracker = RaidTracker(cost_source="ocr")
+        skewed_box = [
+            [1568, 1314],
+            [1608, 1334],
+            [1583, 1378],
+            [1543, 1358],
+        ]
+
+        result = tracker.extract(
+            _make_dump(cost_text="7", cost_box=skewed_box),
+            _make_cost_color_image("nonnegative"),
+            engine,
+        )
+
+        assert result.cost is None
+        evidence = tracker.last_field_diagnostics["cost"]
+        assert evidence["primary"]["issue"] == "cost_bbox_skewed"
+        assert evidence["fallback"] is None
+        assert evidence["selected_source"] == "missing"
+        engine.detect_text.assert_not_called()
+        engine.recognize_crops.assert_not_called()
+
+    def test_ocr_cost_mode_unverified_sign_transition_is_missing(self):
+        engine = _make_engine()
+        tracker = RaidTracker(cost_source="ocr")
+        negative = _make_cost_color_image("negative")
+
+        first = tracker.extract(_make_dump(cost_text="5"), negative, engine)
+        second = tracker.extract(
+            _make_dump(timer_text="02:59.000", cost_text="5"),
+            _make_image(),
+            engine,
+        )
+
+        assert first.cost == -5
+        assert second.cost is None
+        evidence = tracker.last_field_diagnostics["cost"]
+        assert evidence["primary"]["issue"] == "cost_sign_transition_unverified"
+        assert evidence["fallback"] is None
+        assert evidence["selected_source"] == "missing"
+        assert tracker.prev_cost == -5
+        engine.detect_text.assert_not_called()
+        engine.recognize_crops.assert_not_called()
 
     def test_missing_current_label_without_visual_anchor_leaves_cost_missing(self):
         classifier = self._Classifier(7)
@@ -1095,6 +1142,37 @@ class TestClassifierOnlyCost:
 
 
 class TestBrightnessRecovery:
+    def test_opencv_brightness_matches_previous_numpy_calculation(self):
+        rng = np.random.default_rng(20260731)
+        image = rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8)
+        b = image[..., 0].astype(np.float32)
+        g = image[..., 1].astype(np.float32)
+        r = image[..., 2].astype(np.float32)
+        previous = float(np.mean((0.114 * b) + (0.587 * g) + (0.299 * r)))
+
+        actual = _mean_frame_brightness(image)
+
+        assert actual == pytest.approx(previous, abs=2e-5)
+
+    def test_supplied_brightness_skips_image_scan_but_updates_state(self):
+        tracker = RaidTracker()
+        image = np.full((32, 32, 3), 255, dtype=np.uint8)
+
+        with patch(
+            "kronos_analyzer.raid_tracker._mean_frame_brightness",
+            side_effect=AssertionError("brightness image scan must be skipped"),
+        ):
+            result = tracker.extract(
+                _make_dump(),
+                image,
+                _make_engine(),
+                frame_brightness=70.0,
+            )
+
+        assert result.frame_brightness == 70.0
+        assert result.brightness_state == "dark"
+        assert result.brightness_darkened_triggered is True
+
     def test_dark_then_bright_triggers_once(self):
         tracker = RaidTracker()
         engine = _make_engine()
@@ -1165,27 +1243,3 @@ class TestBrightnessRecovery:
         assert third.brightness_recovery_triggered is False
         assert fourth.brightness_recovery_triggered is False
         assert fifth.brightness_recovery_triggered is True
-
-
-class TestCropFromBox:
-    def test_crop_with_padding(self):
-        image = np.ones((100, 200, 3), dtype=np.uint8)
-        box = AxisAlignedBox(left=50, top=20, right=150, bottom=60)
-        crop = _crop_from_box(image, box)
-        assert crop is not None
-        # With 15px padding: top=5, bottom=75, left=35, right=165
-        assert crop.shape == (70, 130, 3)
-
-    def test_crop_clamped_to_bounds(self):
-        image = np.ones((100, 200, 3), dtype=np.uint8)
-        box = AxisAlignedBox(left=5, top=5, right=195, bottom=95)
-        crop = _crop_from_box(image, box)
-        assert crop is not None
-        assert crop.shape == (100, 200, 3)
-
-    def test_invalid_crop_returns_none(self):
-        image = np.ones((100, 200, 3), dtype=np.uint8)
-        # Box completely outside image bounds (after padding still invalid)
-        box = AxisAlignedBox(left=300, top=200, right=250, bottom=180)
-        crop = _crop_from_box(image, box)
-        assert crop is None

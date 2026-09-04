@@ -1,22 +1,36 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 from importlib import metadata
 import json
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Any, Literal, Mapping, Sequence
 
 
 PreferredProvider = Literal["tensorrt", "cuda", "cpu"]
+CudaDeviceSchedule = Literal["auto", "blocking"]
 ShapeMap = Mapping[str, Sequence[int]]
 logger = logging.getLogger(__name__)
+
+_CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC = 0x04
+_CUDA_DEVICE_SCHEDULE_MASK = 0x07
 
 _WINDOWS_DLL_DIRECTORY_HANDLES: list[Any] = []
 _WINDOWS_DLL_DIRECTORIES: set[str] = set()
 _WINDOWS_TENSORRT_DLL_HANDLES: list[Any] = []
+_GPU_DLL_PRELOAD_LOCK = threading.Lock()
+_GPU_DLL_PRELOAD_COMPLETE = False
+_TENSORRT_RUNTIME_LOCK = threading.Lock()
+_TENSORRT_RUNTIME_PREPARED = False
+_TENSORRT_LIBRARY_DISTRIBUTIONS: tuple[str, ...] = (
+    "tensorrt-cu13-libs",
+    "tensorrt-cu12-libs",
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +50,111 @@ class OrtRuntimeConfig:
         if self.cuda_device_id < 0:
             raise ValueError("cuda_device_id must be non-negative")
         object.__setattr__(self, "cache_root", Path(self.cache_root))
+
+
+def configure_cuda_device_schedule(
+    schedule: CudaDeviceSchedule,
+    *,
+    device_ids: Sequence[int] = (0,),
+) -> None:
+    """Select how host threads wait at CUDA synchronization points.
+
+    This must run before TorchCodec, PyTorch, ORT, or TensorRT creates CUDA
+    work. ``auto`` deliberately leaves the CUDA runtime default untouched.
+    """
+
+    if schedule not in ("auto", "blocking"):
+        raise ValueError(f"Unsupported CUDA device schedule: {schedule}")
+    if schedule == "auto":
+        logger.info("Using CUDA automatic device scheduling")
+        return
+
+    normalized_device_ids = tuple(dict.fromkeys(int(value) for value in device_ids))
+    if not normalized_device_ids or any(value < 0 for value in normalized_device_ids):
+        raise ValueError("CUDA schedule device IDs must be non-negative")
+
+    import ctypes
+
+    cudart = _load_packaged_cuda_runtime()
+    previous_device = ctypes.c_int()
+    _check_cuda_runtime_call(
+        cudart,
+        "cudaGetDevice",
+        ctypes.byref(previous_device),
+    )
+    try:
+        for device_id in normalized_device_ids:
+            _check_cuda_runtime_call(cudart, "cudaSetDevice", device_id)
+            _check_cuda_runtime_call(
+                cudart,
+                "cudaSetDeviceFlags",
+                _CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
+            )
+            active_flags = ctypes.c_uint()
+            _check_cuda_runtime_call(
+                cudart,
+                "cudaGetDeviceFlags",
+                ctypes.byref(active_flags),
+            )
+            if active_flags.value & _CUDA_DEVICE_SCHEDULE_MASK != (
+                _CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC
+            ):
+                raise RuntimeError(
+                    "CUDA rejected blocking synchronization for "
+                    f"device {device_id}: flags=0x{active_flags.value:x}"
+                )
+    finally:
+        _check_cuda_runtime_call(
+            cudart,
+            "cudaSetDevice",
+            previous_device.value,
+        )
+
+    logger.info(
+        "Enabled CUDA blocking synchronization devices=%s",
+        normalized_device_ids,
+    )
+
+
+def _load_packaged_cuda_runtime() -> Any:
+    """Load the CUDA runtime shipped beside the installed PyTorch wheel."""
+
+    import ctypes
+
+    _, torch = _lazy_tensor_runtime()
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    candidates = (
+        sorted(torch_lib.glob("cudart64_*.dll"))
+        if os.name == "nt"
+        else sorted(torch_lib.glob("libcudart.so*"))
+    )
+    if not candidates:
+        raise RuntimeError(f"Packaged CUDA runtime is missing from {torch_lib}")
+    cudart = ctypes.CDLL(str(candidates[-1]))
+    cudart.cudaGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    cudart.cudaGetDevice.restype = ctypes.c_int
+    cudart.cudaSetDevice.argtypes = [ctypes.c_int]
+    cudart.cudaSetDevice.restype = ctypes.c_int
+    cudart.cudaSetDeviceFlags.argtypes = [ctypes.c_uint]
+    cudart.cudaSetDeviceFlags.restype = ctypes.c_int
+    cudart.cudaGetDeviceFlags.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+    cudart.cudaGetDeviceFlags.restype = ctypes.c_int
+    cudart.cudaGetErrorString.argtypes = [ctypes.c_int]
+    cudart.cudaGetErrorString.restype = ctypes.c_char_p
+    return cudart
+
+
+def _check_cuda_runtime_call(cudart: Any, name: str, *args: Any) -> None:
+    status = int(getattr(cudart, name)(*args))
+    if status == 0:
+        return
+    raw_message = cudart.cudaGetErrorString(status)
+    message = (
+        raw_message.decode("utf-8", errors="replace")
+        if isinstance(raw_message, bytes)
+        else str(raw_message or "unknown CUDA error")
+    )
+    raise RuntimeError(f"{name} failed with CUDA status {status}: {message}")
 
 
 @dataclass(frozen=True)
@@ -95,6 +214,133 @@ class TensorRTShapeProfile:
         return _hash_json(payload)[:16]
 
 
+class OrtCudaOutputLease:
+    """Exclusive lifetime owner for CUDA-resident ORT outputs.
+
+    The returned output objects are deliberately opaque ``OrtValue`` instances.
+    Consumers may inspect or adapt them while this lease is alive, but must not
+    retain aliases after :meth:`release`.  A future Torch/DLPack adapter belongs
+    at this boundary once its ownership contract is verified against the pinned
+    ONNX Runtime and PyTorch versions.
+
+    The input tensor and I/O binding are retained because ORT's device buffers
+    and any aliases derived from them are only valid for the lease lifetime.
+    ``release`` is explicit and strict: double release and output access after
+    release raise ``RuntimeError``.  The lease can also be used as a context
+    manager.
+    """
+
+    def __init__(
+        self,
+        *,
+        outputs: Sequence[Any],
+        output_names: Sequence[str],
+        device_id: int,
+        input_tensor: Any,
+        binding: Any,
+        on_release: Any | None = None,
+    ) -> None:
+        self._outputs: tuple[Any, ...] | None = tuple(outputs)
+        self._input_tensor: Any | None = input_tensor
+        self._binding: Any | None = binding
+        self._on_release: Any | None = on_release
+        self.output_names = tuple(output_names)
+        self.device_id = int(device_id)
+        self.estimated_bytes = sum(_estimate_ort_value_bytes(value) for value in outputs)
+
+    @property
+    def released(self) -> bool:
+        return self._outputs is None
+
+    @property
+    def outputs(self) -> tuple[Any, ...]:
+        """Opaque CUDA ``OrtValue`` outputs, valid only until release."""
+        if self._outputs is None:
+            raise RuntimeError("CUDA output lease has been released")
+        return self._outputs
+
+    def release(self) -> None:
+        """Invalidate outputs and drop all objects that own their storage."""
+        if self._outputs is None:
+            raise RuntimeError("CUDA output lease has already been released")
+        self._outputs = None
+        self._binding = None
+        self._input_tensor = None
+        callback, self._on_release = self._on_release, None
+        if callback is not None:
+            callback()
+
+    def compact(self, compactor: Any) -> Any:
+        """Compact leased outputs and always release their full device buffers.
+
+        ``compactor`` is the deliberately narrow adaptation boundary.  It must
+        finish any device work and return storage independent of the leased ORT
+        outputs.  This keeps fake runtimes testable without claiming that their
+        opaque values can be zero-copy aliased by Torch.
+        """
+        if self._outputs is None:
+            raise RuntimeError("CUDA output lease has been released")
+        try:
+            return compactor(self.outputs, self.device_id)
+        finally:
+            self.release()
+
+    def __enter__(self) -> OrtCudaOutputLease:
+        if self.released:
+            raise RuntimeError("CUDA output lease has been released")
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
+        self.release()
+
+
+_ORT_ELEMENT_BYTES: dict[str, int] = {
+    "bool": 1,
+    "int8": 1,
+    "uint8": 1,
+    "float16": 2,
+    "bfloat16": 2,
+    "int16": 2,
+    "uint16": 2,
+    "float": 4,
+    "float32": 4,
+    "int32": 4,
+    "uint32": 4,
+    "double": 8,
+    "float64": 8,
+    "int64": 8,
+    "uint64": 8,
+    "complex64": 8,
+    "complex128": 16,
+}
+
+
+def _estimate_ort_value_bytes(value: Any) -> int:
+    """Estimate dense tensor storage without copying an OrtValue to the host."""
+    shape_member = getattr(value, "shape", None)
+    shape = shape_member() if callable(shape_member) else shape_member
+    type_member = getattr(value, "data_type", None)
+    data_type = type_member() if callable(type_member) else type_member
+    if shape is None or data_type is None:
+        return 0
+    normalized_type = str(data_type).strip().lower()
+    if normalized_type.startswith("tensor(") and normalized_type.endswith(")"):
+        normalized_type = normalized_type[7:-1]
+    element_bytes = _ORT_ELEMENT_BYTES.get(normalized_type)
+    if element_bytes is None:
+        return 0
+    elements = 1
+    try:
+        for dimension in shape:
+            dimension = int(dimension)
+            if dimension < 0:
+                return 0
+            elements *= dimension
+    except (TypeError, ValueError):
+        return 0
+    return elements * element_bytes
+
+
 @dataclass(frozen=True)
 class OrtSessionBinding:
     """An owned ORT session plus the resolved provider and cache diagnostics."""
@@ -105,6 +351,17 @@ class OrtSessionBinding:
     active_providers: tuple[str, ...]
     engine_cache_path: Path | None
     timing_cache_path: Path | None
+    _cuda_lease_state: list[bool] = field(
+        default_factory=lambda: [False], compare=False, repr=False
+    )
+    _cuda_lease_lock: Any = field(
+        default_factory=threading.Lock, compare=False, repr=False
+    )
+    _cuda_lease_semaphore: Any = field(
+        default_factory=lambda: threading.BoundedSemaphore(1),
+        compare=False,
+        repr=False,
+    )
 
     def warmup(
         self,
@@ -113,6 +370,146 @@ class OrtSessionBinding:
     ) -> list[Any]:
         """Run representative inputs once, allowing TensorRT to build its engine cache."""
         return list(self.session.run(output_names, dict(feeds)))
+
+    def run_torch_input(
+        self,
+        input_tensor: Any,
+        *,
+        input_name: str | None = None,
+        output_names: Sequence[str] | None = None,
+    ) -> list[Any]:
+        """Run one contiguous CUDA torch tensor without staging it through NumPy."""
+        np, torch = _lazy_tensor_runtime()
+
+        if not isinstance(input_tensor, torch.Tensor) or not input_tensor.is_cuda:
+            raise TypeError("run_torch_input requires a CUDA torch.Tensor")
+        if input_tensor.dtype is not torch.float32:
+            raise TypeError("ORT CUDA-bound input must have dtype torch.float32")
+        if not input_tensor.is_contiguous():
+            raise ValueError("ORT CUDA-bound input must be contiguous")
+
+        native_session = self.session
+        # OCR shape logging wraps the native session but deliberately proxies
+        # all ORT methods. Unwrap when available so fake/native IOBinding both
+        # see the real session object.
+        native_session = getattr(native_session, "_session", native_session)
+        inputs = list(native_session.get_inputs())
+        resolved_input_name = input_name or (
+            str(inputs[0].name) if len(inputs) == 1 else None
+        )
+        if not resolved_input_name:
+            raise ValueError("input_name is required for a multi-input ORT session")
+        resolved_outputs = list(output_names) if output_names is not None else [
+            str(output.name) for output in native_session.get_outputs()
+        ]
+
+        device_index = input_tensor.device.index
+        if device_index is None:
+            device_index = 0
+        # PyTorch preprocessing may have been enqueued on a non-ORT stream.
+        # Completing it before handing ORT the raw pointer makes ownership and
+        # readiness explicit; the tensor remains strongly referenced below.
+        torch.cuda.current_stream(input_tensor.device).synchronize()
+        binding = native_session.io_binding()
+        binding.bind_input(
+            name=resolved_input_name,
+            device_type="cuda",
+            device_id=device_index,
+            element_type=np.float32,
+            shape=tuple(input_tensor.shape),
+            buffer_ptr=input_tensor.data_ptr(),
+        )
+        for output_name in resolved_outputs:
+            binding.bind_output(output_name, "cpu")
+        binding.synchronize_inputs()
+        native_session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        # Detector postprocessing is NumPy/OpenCV based, so only outputs cross
+        # to host. `input_tensor` is still alive until the call completes.
+        return list(binding.copy_outputs_to_cpu())
+
+    def run_torch_input_cuda_outputs(
+        self,
+        input_tensor: Any,
+        *,
+        input_name: str | None = None,
+        output_names: Sequence[str] | None = None,
+        wait_for_output_lease: bool = False,
+    ) -> OrtCudaOutputLease:
+        """Run a CUDA tensor and lease CUDA-resident opaque ORT outputs.
+
+        This is additive to :meth:`run_torch_input`, whose host-copy behavior is
+        intentionally unchanged.  Callers must release the result (or use it as
+        a context manager) before discarding it.
+        """
+        np, torch = _lazy_tensor_runtime()
+
+        if not self._cuda_lease_semaphore.acquire(blocking=wait_for_output_lease):
+            raise RuntimeError(
+                "only one in-flight CUDA output lease is allowed per ORT session"
+            )
+        with self._cuda_lease_lock:
+            self._cuda_lease_state[0] = True
+
+        def release_slot() -> None:
+            with self._cuda_lease_lock:
+                self._cuda_lease_state[0] = False
+            self._cuda_lease_semaphore.release()
+
+        try:
+            if not isinstance(input_tensor, torch.Tensor) or not input_tensor.is_cuda:
+                raise TypeError("run_torch_input_cuda_outputs requires a CUDA torch.Tensor")
+            if input_tensor.dtype is not torch.float32:
+                raise TypeError("ORT CUDA-bound input must have dtype torch.float32")
+            if not input_tensor.is_contiguous():
+                raise ValueError("ORT CUDA-bound input must be contiguous")
+            if not any(
+                provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+                for provider in self.active_providers
+            ):
+                raise RuntimeError("CUDA-resident outputs require an active CUDA or TensorRT provider")
+
+            native_session = getattr(self.session, "_session", self.session)
+            inputs = list(native_session.get_inputs())
+            resolved_input_name = input_name or (
+                str(inputs[0].name) if len(inputs) == 1 else None
+            )
+            if not resolved_input_name:
+                raise ValueError("input_name is required for a multi-input ORT session")
+            resolved_outputs = list(output_names) if output_names is not None else [
+                str(output.name) for output in native_session.get_outputs()
+            ]
+
+            device_index = input_tensor.device.index
+            if device_index is None:
+                device_index = 0
+            torch.cuda.current_stream(input_tensor.device).synchronize()
+            binding = native_session.io_binding()
+            binding.bind_input(
+                name=resolved_input_name,
+                device_type="cuda",
+                device_id=device_index,
+                element_type=np.float32,
+                shape=tuple(input_tensor.shape),
+                buffer_ptr=input_tensor.data_ptr(),
+            )
+            for output_name in resolved_outputs:
+                binding.bind_output(output_name, "cuda", device_index)
+            binding.synchronize_inputs()
+            native_session.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            outputs = list(binding.get_outputs())
+            return OrtCudaOutputLease(
+                outputs=outputs,
+                output_names=resolved_outputs,
+                device_id=device_index,
+                input_tensor=input_tensor,
+                binding=binding,
+                on_release=release_slot,
+            )
+        except BaseException:
+            release_slot()
+            raise
 
 
 @dataclass(frozen=True)
@@ -143,6 +540,10 @@ def create_ort_session(
     """Create a new ORT session using the shared provider and cache policy."""
     resolved_path = _require_model_path(model_path)
     resolved_config = config or OrtRuntimeConfig()
+    if resolved_config.preferred_provider != "cpu":
+        # On Windows ORT documents that PyTorch must be imported before ORT so
+        # its CUDA/cuDNN DLLs are discoverable by CUDA and TensorRT EPs.
+        preload_onnxruntime_gpu_dlls()
     ort = _import_onnxruntime()
     providers, cache_paths, requested_tensorrt = _resolve_provider_configuration(
         resolved_path,
@@ -228,6 +629,7 @@ def bind_ort_session(
 
 def get_available_providers() -> list[str]:
     try:
+        preload_onnxruntime_gpu_dlls()
         ort = _import_onnxruntime()
     except ImportError:
         return []
@@ -266,20 +668,45 @@ def inspect_tensorrt_engine_cache(
 
 
 def preload_onnxruntime_gpu_dlls() -> None:
-    try:
-        ort = _import_onnxruntime()
-    except ImportError:
-        return
+    """Prepare the process-local GPU DLL search path before importing ORT.
 
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is None:
-        logger.info("onnxruntime.preload_dlls is unavailable; skipping packaged GPU DLL preload")
+    PyTorch's CUDA 13 wheels package CUDA, cuDNN, and other NVIDIA DLLs in
+    ``torch/lib``.  Windows does not discover those DLLs for ORT worker
+    processes automatically.  Keep the ``add_dll_directory`` handles alive
+    for the process rather than mutating ``PATH``; spawned workers run this
+    function independently before constructing an ORT session.
+    """
+    global _GPU_DLL_PRELOAD_COMPLETE
+    if _GPU_DLL_PRELOAD_COMPLETE:
         return
-    try:
-        preload(cuda=True, cudnn=True, msvc=True, directory="")
-        logger.info("Preloaded ONNX Runtime GPU DLLs from packaged dependencies")
-    except Exception as exc:
-        logger.warning("Failed to preload ONNX Runtime GPU DLLs: %s", exc)
+    with _GPU_DLL_PRELOAD_LOCK:
+        if _GPU_DLL_PRELOAD_COMPLETE:
+            return
+        if os.name == "nt":
+            try:
+                _prepare_windows_pytorch_dlls()
+            except RuntimeError as exc:
+                # Keep the CPU path usable in deliberately CPU-only installs. A
+                # GPU request will subsequently resolve to ORT's available
+                # providers and report its normal CUDA/CPU fallback.
+                logger.warning("Unable to prepare PyTorch GPU DLLs: %s", exc)
+        try:
+            ort = _import_onnxruntime()
+        except ImportError:
+            _GPU_DLL_PRELOAD_COMPLETE = True
+            return
+
+        preload = getattr(ort, "preload_dlls", None)
+        if preload is None:
+            logger.info("onnxruntime.preload_dlls is unavailable; skipping packaged GPU DLL preload")
+            _GPU_DLL_PRELOAD_COMPLETE = True
+            return
+        try:
+            preload(cuda=True, cudnn=True, msvc=True, directory="")
+            logger.info("Preloaded ONNX Runtime GPU DLLs from packaged dependencies")
+        except Exception as exc:
+            logger.warning("Failed to preload ONNX Runtime GPU DLLs: %s", exc)
+        _GPU_DLL_PRELOAD_COMPLETE = True
 
 
 def _resolve_provider_configuration(
@@ -389,8 +816,7 @@ def _resolve_tensorrt_cache_paths(
     model_sha256 = _sha256_file(model_path)
     runtime_payload = {
         "ort": _distribution_version("onnxruntime-gpu"),
-        "tensorrt": _distribution_version("tensorrt-cu12"),
-        "cuda_runtime": _distribution_version("nvidia-cuda-runtime-cu12"),
+        **_tensorrt_runtime_identity(),
         "device": config.cuda_device_id,
         "fp16": config.fp16,
     }
@@ -439,47 +865,128 @@ def _build_tensorrt_provider_options(
 
 
 def _prepare_tensorrt_runtime() -> None:
+    global _TENSORRT_RUNTIME_PREPARED
+    if _TENSORRT_RUNTIME_PREPARED:
+        return
+    with _TENSORRT_RUNTIME_LOCK:
+        if _TENSORRT_RUNTIME_PREPARED:
+            return
+        _prepare_tensorrt_runtime_once()
+        _TENSORRT_RUNTIME_PREPARED = True
+
+
+def _prepare_tensorrt_runtime_once() -> None:
     preload_onnxruntime_gpu_dlls()
     if os.name != "nt":
         return
 
-    try:
-        tensorrt_dist = metadata.distribution("tensorrt-cu12-libs")
-    except metadata.PackageNotFoundError as exc:
-        raise RuntimeError("tensorrt-cu12-libs is required for TensorRT inference") from exc
+    resolved_distribution = _find_tensorrt_library_distribution()
+    if resolved_distribution is None:
+        candidates = ", ".join(_TENSORRT_LIBRARY_DISTRIBUTIONS)
+        raise RuntimeError(
+            "A TensorRT library distribution is required for TensorRT inference; "
+            f"looked for: {candidates}"
+        )
+    distribution_name, tensorrt_dist = resolved_distribution
 
     site_packages = Path(tensorrt_dist.locate_file(""))
     tensorrt_libs = Path(tensorrt_dist.locate_file("tensorrt_libs"))
     dll_directories = [tensorrt_libs]
     nvidia_root = site_packages / "nvidia"
     if nvidia_root.is_dir():
-        dll_directories.extend(
-            path for path in sorted(nvidia_root.glob("*/bin")) if path.is_dir()
-        )
-
-    existing_path_entries = os.environ.get("PATH", "").split(os.pathsep)
-    new_path_entries = [
-        str(path) for path in dll_directories if str(path) not in existing_path_entries
-    ]
-    if new_path_entries:
-        os.environ["PATH"] = os.pathsep.join((*new_path_entries, *existing_path_entries))
-
-    add_dll_directory = getattr(os, "add_dll_directory", None)
-    if add_dll_directory is not None:
-        for path in dll_directories:
-            path_str = str(path)
-            if path_str in _WINDOWS_DLL_DIRECTORIES:
+        for bin_directory in sorted(nvidia_root.rglob("bin")):
+            if not bin_directory.is_dir():
                 continue
-            _WINDOWS_DLL_DIRECTORY_HANDLES.append(add_dll_directory(path_str))
-            _WINDOWS_DLL_DIRECTORIES.add(path_str)
+            dll_directories.append(bin_directory)
+            # CUDA 13's Windows wheel stores cudart in bin/x86_64.
+            dll_directories.extend(
+                path for path in sorted(bin_directory.iterdir()) if path.is_dir()
+            )
+    _add_windows_dll_directories(dll_directories)
+    logger.info(
+        "Prepared TensorRT Windows DLL directories distribution=%s directories=%s",
+        distribution_name,
+        [str(path) for path in dll_directories],
+    )
 
     import ctypes
 
     if not _WINDOWS_TENSORRT_DLL_HANDLES:
-        for dll_name in ("nvinfer_10.dll", "nvinfer_plugin_10.dll", "nvonnxparser_10.dll"):
+        dll_names = [
+            "nvinfer_10.dll",
+            "nvinfer_plugin_10.dll",
+            "nvonnxparser_10.dll",
+            *(
+                path.name
+                for path in sorted(tensorrt_libs.glob("nvinfer_builder_resource_*.dll"))
+            ),
+        ]
+        for dll_name in dll_names:
             dll_path = tensorrt_libs / dll_name
             if dll_path.is_file():
                 _WINDOWS_TENSORRT_DLL_HANDLES.append(ctypes.WinDLL(str(dll_path)))
+
+
+def _prepare_windows_pytorch_dlls() -> None:
+    """Load PyTorch first and register its bundled CUDA 13 DLL directory."""
+    try:
+        _, torch = _lazy_tensor_runtime()
+    except Exception as exc:
+        raise RuntimeError(
+            "PyTorch must be importable before ONNX Runtime GPU initialization on Windows"
+        ) from exc
+
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    if not torch_lib.is_dir():
+        raise RuntimeError(f"PyTorch DLL directory is missing: {torch_lib}")
+    _add_windows_dll_directories([torch_lib])
+
+
+def _add_windows_dll_directories(directories: Sequence[Path]) -> None:
+    """Register existing DLL directories and retain their Windows handles."""
+    add_dll_directory = getattr(os, "add_dll_directory", None)
+    if add_dll_directory is None:
+        return
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        directory_str = str(directory.resolve())
+        if directory_str in _WINDOWS_DLL_DIRECTORIES:
+            continue
+        _WINDOWS_DLL_DIRECTORY_HANDLES.append(add_dll_directory(directory_str))
+        _WINDOWS_DLL_DIRECTORIES.add(directory_str)
+
+
+def _find_tensorrt_library_distribution() -> tuple[str, Any] | None:
+    """Return the installed TensorRT CUDA library package, preferring CUDA 13."""
+    for distribution_name in _TENSORRT_LIBRARY_DISTRIBUTIONS:
+        try:
+            return distribution_name, metadata.distribution(distribution_name)
+        except metadata.PackageNotFoundError:
+            continue
+    return None
+
+
+def _tensorrt_runtime_identity() -> dict[str, str]:
+    """Include the actual installed TensorRT CUDA package in cache identities."""
+    resolved_distribution = _find_tensorrt_library_distribution()
+    if resolved_distribution is None:
+        return {
+            "tensorrt_distribution": "unknown",
+            "tensorrt": "unknown",
+            "cuda_runtime": "unknown",
+        }
+    distribution_name, distribution = resolved_distribution
+    return {
+        "tensorrt_distribution": distribution_name,
+        "tensorrt": distribution.version,
+        "torch": _distribution_version("torch"),
+        "cuda_runtime": _distribution_version(
+            "nvidia-cuda-runtime-cu13"
+            if "cu13" in distribution_name
+            else "nvidia-cuda-runtime-cu12"
+        ),
+    }
 
 
 def _normalize_shape_map(value: ShapeMap, field_name: str) -> dict[str, tuple[int, ...]]:
@@ -537,7 +1044,18 @@ def _import_onnxruntime() -> Any:
     return ort
 
 
+@lru_cache(maxsize=1)
+def _lazy_tensor_runtime() -> tuple[Any, Any]:
+    """Import NumPy and Torch once for process-local tensor interoperability."""
+
+    import numpy as np
+    import torch
+
+    return np, torch
+
+
 __all__ = [
+    "OrtCudaOutputLease",
     "OrtRuntimeConfig",
     "OrtSessionBinding",
     "TensorRTEngineCacheStatus",

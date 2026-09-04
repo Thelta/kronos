@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from dataclasses import asdict
-from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -21,54 +20,67 @@ from kronos_analyzer.character_select import StudentResult  # noqa: E402
 from kronos_analyzer.analysis_reader import load_video_analysis  # noqa: E402
 from kronos_analyzer.config import RaidSkillConfig  # noqa: E402
 from kronos_analyzer.cli import detect_scene_details, format_scene_detection_reason, handle_analyze_video  # noqa: E402
-from kronos_analyzer.ocr_engine import OCRRun  # noqa: E402
+from kronos_analyzer.ocr_engine import OCRFrameTensor, OCRRun  # noqa: E402
 from kronos_analyzer.raid import RaidResult, RaidSkillResult  # noqa: E402
 from kronos_analyzer.result import ResultSceneResult  # noqa: E402
 from kronos_analyzer.schemas import OCRDump, OCRLine  # noqa: E402
 from kronos_analyzer.session_aggregator import SceneObservation, SessionSummary, TeamSegmentSummary  # noqa: E402
 from kronos_analyzer.skill_viewer import VideoAnalysisDatabase, _diagnostic_regions  # noqa: E402
 from kronos_analyzer.video import (  # noqa: E402
+    ANALYSIS_FRAME_SIZE,
     ANALYSIS_FRAME_INTERVAL_MS,
-    PyAVVideoSource,
+    TorchCodecVideoSource,
     VideoAnalysisEvent,
     VideoAnalysisResult,
     VideoFrame,
     analyze_video,
     build_video_analysis_event,
     build_scene_observation,
+    _resize_video_frame_tensor,
 )
 
 
-class FakeFrame:
-    def __init__(self, *, pts, time_base, array):
-        self.pts = pts
-        self.time_base = time_base
+class FakeTorchTensor:
+    def __init__(self, array: np.ndarray):
         self._array = array
-        self.to_ndarray_calls = 0
+        self.detach_calls = 0
 
-    def to_ndarray(self, format: str):
-        if format != "bgr24":
-            raise AssertionError(f"Unexpected format: {format}")
-        self.to_ndarray_calls += 1
-        return self._array
-
-
-class FakeContainer:
-    def __init__(self, *, frames, average_rate=30, has_video_stream=True):
-        self._frames = frames
-        video_streams = [SimpleNamespace(average_rate=average_rate)] if has_video_stream else []
-        self.streams = SimpleNamespace(video=video_streams)
-
-    def __enter__(self):
+    def detach(self):
+        self.detach_calls += 1
         return self
 
-    def __exit__(self, exc_type, exc, tb):
-        return False
+    def cpu(self):
+        return self
 
-    def decode(self, video: int):
-        if video != 0:
-            raise AssertionError(f"Unexpected video stream index: {video}")
-        yield from self._frames
+    def numpy(self):
+        return self._array
+
+    @property
+    def shape(self):
+        return self._array.shape
+
+
+class FakeTorchCodecBatch:
+    def __init__(self, arrays: list[np.ndarray], pts_seconds: list[float]):
+        self.data = [FakeTorchTensor(array) for array in arrays]
+        self.pts_seconds = pts_seconds
+
+    def __len__(self):
+        return len(self.data)
+
+
+class FakeTorchCodecDecoder:
+    def __init__(self, arrays: list[np.ndarray], pts_seconds: list[float]):
+        self._arrays = arrays
+        self._pts_seconds = pts_seconds
+        self.ranges: list[tuple[int, int]] = []
+
+    def __len__(self):
+        return len(self._arrays)
+
+    def get_frames_in_range(self, start: int, stop: int):
+        self.ranges.append((start, stop))
+        return FakeTorchCodecBatch(self._arrays[start:stop], self._pts_seconds[start:stop])
 
 
 class FakeEngine:
@@ -176,12 +188,23 @@ class VideoPipelineTests(unittest.TestCase):
             ],
         )
 
-    def test_pyav_iter_frames_uses_pts_and_time_base(self) -> None:
-        frames = [
-            FakeFrame(pts=0, time_base=Fraction(1, 1000), array=np.zeros((2, 2, 3), dtype=np.uint8)),
-            FakeFrame(pts=40, time_base=Fraction(1, 1000), array=np.ones((2, 2, 3), dtype=np.uint8)),
+    def test_torchcodec_iter_frames_preserves_pts_and_lazily_converts_rgb_to_bgr(self) -> None:
+        arrays = [
+            np.array([[[10, 20, 30]]], dtype=np.uint8),
+            np.array([[[40, 50, 60]]], dtype=np.uint8),
         ]
-        source = PyAVVideoSource(opener=lambda path: FakeContainer(frames=frames))
+        decoder = FakeTorchCodecDecoder(arrays, [0.0, 0.04])
+        calls: list[tuple[object, dict[str, object]]] = []
+
+        def decoder_factory(source, **kwargs):
+            calls.append((source, kwargs))
+            return decoder
+
+        source = TorchCodecVideoSource(
+            decoder_factory,
+            decode_batch_size=1,
+            target_size=(1, 1),
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             video_path = Path(temp_dir) / "sample.mp4"
@@ -191,45 +214,150 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual([frame.frame_index for frame in decoded], [0, 1])
         self.assertEqual([frame.video_time_ms for frame in decoded], [0, 40])
         self.assertEqual(decoded[0].image_name, "sample.frame_000000.png")
-        self.assertEqual([frame.to_ndarray_calls for frame in frames], [0, 0])
-        np.testing.assert_array_equal(decoded[0].materialize_image(), frames[0]._array)
-        self.assertEqual([frame.to_ndarray_calls for frame in frames], [1, 0])
+        self.assertEqual(decoder.ranges, [(0, 1), (1, 2)])
+        self.assertEqual(calls, [
+            (video_path, {
+                "dimension_order": "NHWC",
+                "device": "cpu",
+                "num_ffmpeg_threads": 0,
+                "seek_mode": "exact",
+            }),
+        ])
+        np.testing.assert_array_equal(
+            decoded[0].materialize_image(),
+            np.array([[[30, 20, 10]]], dtype=np.uint8),
+        )
 
-    def test_pyav_iter_frames_falls_back_when_later_pts_missing(self) -> None:
-        frames = [
-            FakeFrame(pts=0, time_base=Fraction(1, 1000), array=np.zeros((2, 2, 3), dtype=np.uint8)),
-            FakeFrame(pts=None, time_base=Fraction(1, 1000), array=np.ones((2, 2, 3), dtype=np.uint8)),
-        ]
-        source = PyAVVideoSource(opener=lambda path: FakeContainer(frames=frames, average_rate=25))
+    def test_video_frame_detector_input_does_not_materialize_tensor_frame(self) -> None:
+        rgb_tensor = object()
+        materialized: list[bool] = []
+        frame = VideoFrame(
+            frame_index=0,
+            video_time_ms=0,
+            image_name="sample.frame_000000.png",
+            rgb_tensor=rgb_tensor,
+            _image_loader=lambda: materialized.append(True),
+        )
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            video_path = Path(temp_dir) / "sample.mp4"
-            video_path.write_bytes(b"video")
-            decoded = list(source.iter_frames(video_path))
+        detector_input = frame.detector_input()
 
-        self.assertEqual([frame.video_time_ms for frame in decoded], [0, 40])
+        self.assertEqual(
+            detector_input,
+            OCRFrameTensor(rgb_tensor, channel_order="rgb"),
+        )
+        self.assertEqual(materialized, [])
 
-    def test_pyav_iter_frames_raises_without_recoverable_pts_fallback(self) -> None:
-        frames = [
-            FakeFrame(pts=0, time_base=Fraction(1, 1000), array=np.zeros((2, 2, 3), dtype=np.uint8)),
-            FakeFrame(pts=None, time_base=Fraction(1, 1000), array=np.ones((2, 2, 3), dtype=np.uint8)),
-        ]
-        source = PyAVVideoSource(opener=lambda path: FakeContainer(frames=frames, average_rate=None))
+    def test_video_frame_resize_preserves_hwc_uint8_on_cpu(self) -> None:
+        import torch
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            video_path = Path(temp_dir) / "sample.mp4"
-            video_path.write_bytes(b"video")
-            with self.assertRaises(ValueError):
-                list(source.iter_frames(video_path))
+        source = torch.arange(2 * 4 * 3, dtype=torch.uint8).reshape(2, 4, 3)
+        resized = _resize_video_frame_tensor(source, (4, 8))
 
-    def test_pyav_iter_frames_raises_when_no_video_stream_exists(self) -> None:
-        source = PyAVVideoSource(opener=lambda path: FakeContainer(frames=[], has_video_stream=False))
+        self.assertEqual(tuple(resized.shape), (4, 8, 3))
+        self.assertEqual(resized.dtype, torch.uint8)
+        self.assertEqual(resized.device.type, "cpu")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            video_path = Path(temp_dir) / "sample.mp4"
-            video_path.write_bytes(b"video")
-            with self.assertRaises(ValueError):
-                list(source.iter_frames(video_path))
+    def test_torchcodec_iter_frames_rejects_invalid_configuration(self) -> None:
+        with self.assertRaisesRegex(ValueError, "decode_batch_size"):
+            TorchCodecVideoSource(decode_batch_size=0)
+        with self.assertRaisesRegex(ValueError, "num_ffmpeg_threads"):
+            TorchCodecVideoSource(num_ffmpeg_threads=-1)
+        with self.assertRaisesRegex(ValueError, "target_size"):
+            TorchCodecVideoSource(target_size=(1080, 0))
+
+    def test_torchcodec_cuda_uses_ffmpeg_backend(self) -> None:
+        calls: list[tuple[str, object]] = []
+        decoder = object()
+
+        class BackendContext:
+            def __enter__(self):
+                calls.append(("enter", None))
+
+            def __exit__(self, exc_type, exc, traceback):
+                calls.append(("exit", None))
+
+        def set_cuda_backend(name):
+            calls.append(("backend", name))
+            return BackendContext()
+
+        def video_decoder(path, **options):
+            calls.append(("decoder", (path, options)))
+            return decoder
+
+        fake_decoders = SimpleNamespace(
+            VideoDecoder=video_decoder,
+            set_cuda_backend=set_cuda_backend,
+        )
+        resize_calls: list[tuple[int, int]] = []
+
+        class Resize:
+            def __init__(self, size):
+                resize_calls.append(tuple(size))
+
+        fake_transforms = SimpleNamespace(Resize=Resize)
+        fake_torchcodec = SimpleNamespace(decoders=fake_decoders)
+        with patch.dict(
+            sys.modules,
+            {
+                "torchcodec": fake_torchcodec,
+                "torchcodec.decoders": fake_decoders,
+                "torchcodec.transforms": fake_transforms,
+            },
+        ):
+            created = TorchCodecVideoSource(device="cuda")._create_decoder(
+                Path("video.webm")
+            )
+
+        self.assertIs(created, decoder)
+        self.assertEqual(
+            calls,
+            [
+                ("backend", "ffmpeg"),
+                ("enter", None),
+                (
+                    "decoder",
+                    (
+                        Path("video.webm"),
+                        {
+                            "dimension_order": "NHWC",
+                            "device": "cuda",
+                            "num_ffmpeg_threads": 0,
+                            "seek_mode": "exact",
+                        },
+                    ),
+                ),
+                ("exit", None),
+            ],
+        )
+        self.assertEqual(resize_calls, [])
+
+    def test_torchcodec_cpu_uses_decoder_resize(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        def video_decoder(_path, **options):
+            calls.append(options)
+            return object()
+
+        class Resize:
+            def __init__(self, size):
+                self.size = tuple(size)
+
+        fake_decoders = SimpleNamespace(
+            VideoDecoder=video_decoder,
+            set_cuda_backend=None,
+        )
+        fake_transforms = SimpleNamespace(Resize=Resize)
+        with patch.dict(
+            sys.modules,
+            {
+                "torchcodec.decoders": fake_decoders,
+                "torchcodec.transforms": fake_transforms,
+            },
+        ):
+            TorchCodecVideoSource(device="cpu")._create_decoder(Path("video.webm"))
+
+        transform = calls[0]["transforms"][0]
+        self.assertEqual(transform.size, ANALYSIS_FRAME_SIZE)
 
     def test_build_scene_observation_for_supported_scenes(self) -> None:
         image = np.zeros((40, 40, 3), dtype=np.uint8)
@@ -422,7 +550,7 @@ class VideoPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             video_path = Path(temp_dir) / "raid.webm"
             video_path.write_bytes(b"video")
-            with self.assertLogs("kronos_analyzer.video", level="INFO") as captured:
+            with self.assertLogs("kronos_analyzer.video", level="DEBUG") as captured:
                 with patch(
                     "kronos_analyzer.cli.detect_scene_details",
                     side_effect=[
@@ -617,7 +745,10 @@ class VideoPipelineTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result.sampled_frame_count, 2)
+        # Mobile OCR, model preparation, and ordered reduction share one
+        # bounded in-flight frame; skipped sampled frames are never materialized.
         self.assertEqual(materialized_frames, [0, 2])
+        self.assertNotIn(1, materialized_frames)
 
     def test_analyze_video_persists_defeat_result_payload(self) -> None:
         frames = [
@@ -720,7 +851,7 @@ class VideoPipelineTests(unittest.TestCase):
                 battle_cost_model=temp_path / "battle-cost.onnx",
                 battle_cost_provider="cpu",
                 battle_cost_device_id=0,
-                battle_cost_source="classifier",
+                mobile_ocr_batch_size=8,
                 battle_cost_known_threshold=0.95,
                 battle_cost_unknown_threshold=0.95,
                 battle_cost_min_value=-5,
@@ -758,6 +889,11 @@ class VideoPipelineTests(unittest.TestCase):
                         skill_detection_count=0,
                     ),
                 ) as analyze_video_mock,
+                patch(
+                    "kronos_analyzer.cli.time.perf_counter",
+                    side_effect=[10.0, 13.4567],
+                ),
+                patch("kronos_analyzer.cli.logger.info") as log_info,
             ):
                 exit_code = handle_analyze_video(args)
 
@@ -767,11 +903,21 @@ class VideoPipelineTests(unittest.TestCase):
                 ["prepare_ocr", "create_ocr", "create_raid", "create_cost"],
             )
             self.assertEqual(
-                analyze_video_mock.call_args.kwargs["battle_cost_source"], "classifier"
+                analyze_video_mock.call_args.kwargs["mobile_ocr_batch_size"], 8
+            )
+            self.assertNotIn(
+                "battle_cost_source",
+                analyze_video_mock.call_args.kwargs,
             )
             self.assertFalse((output_dir / "raid.session.json").exists())
             self.assertFalse((output_dir / "raid.events.json").exists())
             self.assertFalse((output_dir / "raid_01.json").exists())
+            completion_log = next(
+                call
+                for call in log_info.call_args_list
+                if "total_elapsed_seconds=%.3f" in call.args[0]
+            )
+            self.assertAlmostEqual(completion_log.args[-1], 3.4567)
 
     def test_build_video_analysis_event_includes_raid_cost(self) -> None:
         observation = SceneObservation(
