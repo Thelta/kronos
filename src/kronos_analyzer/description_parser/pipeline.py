@@ -32,8 +32,8 @@ FieldClass = Literal[
 ValueSource = Literal["exact", "interpreted"]
 REPAIR_THINKING_MIN_MAX_TOKENS = 32768
 
-PARSER_VERSION = "line_hybrid_v3"
-LINE_CLASSIFIER_PROMPT_VERSION = "line-labeler-v3"
+PARSER_VERSION = "line_hybrid_v4"
+LINE_CLASSIFIER_PROMPT_VERSION = "line-labeler-v4"
 MEMBER_REPAIR_PROMPT_VERSION = "member-repair-v2"
 LINE_CLASSIFIER_SHAPE_RULES = """
 JSON shape rules:
@@ -562,7 +562,7 @@ Assign one label to each line from a Blue Archive raid video description.
 {LINE_CLASSIFIER_SHAPE_RULES}
 
 Allowed label values:
-- team_begin: line begins a team block, such as 1凸目, 2部隊目, Team 3, timestamp + team label.
+- team_begin: line introduces an actual roster of member rows, such as 1凸目, 2部隊目, or Team 3. A roster header may also contain a timestamp.
 - member_start: line starts an actual team member row.
 - member_continuation: line provides additional information about the immediately previous member.
 - irrelevant: commentary, URLs, tags, credits, score notes, explanations, or empty/non-team text.
@@ -571,6 +571,10 @@ Rules:
 - Return exactly one line item for every input line_id.
 - Every line item must use the field name "label" for the assigned label value.
 - team_hint is the 1-based team index. Use a positive integer only when the team index is known; otherwise use null. team_hint is null for irrelevant lines and unknown cases. Do not use 0.
+- Use surrounding context to distinguish roster headers from chapter/timestamp references. A timestamp or team number alone is insufficient evidence for team_begin.
+- Chapter entries such as "TEAM 1 - 3:45" and "TEAM 2 - 8:33" that point to video sections are irrelevant, with team_hint null. They do not establish roster boundaries or supply team indices to later member rows.
+- If chapter references appear earlier and "TEAM 1" later introduces the actual member list, only the later roster header is team_begin.
+- A timestamped header such as "TEAM 1 - 3:45" that itself introduces actual member rows is team_begin with team_hint 1. Do not reject a roster header merely because it contains a timestamp.
 - Student names in commentary are irrelevant unless the line functions as a team member row.
 - Rotation/timeline/action-order lines are irrelevant, not member rows. Examples: cost or time followed by skill users, arrows (A→B), ns/NS notes, activation notes, © markers, 〆, or timing notes such as "3:00までに".
 - Lines like "6 コタマ", "9.9 ネル", "キサキ→コタマ→リオ", and "ネル(ns後)" are rotation lines unless they also contain roster build evidence such as Lv, 星, 固有, UE, equipment tiers, WB, or 絆.
@@ -582,7 +586,7 @@ Rules:
 - member_continuation surface form is not fixed; do not require a particular layout.
 - A member row usually has nearby build evidence: Lv, 星, 固有, UE, skill string, equipment, WB, 絆, HP, 攻撃, 治癒.
 - A line that starts with a plausible student-name span and has any build token is member_start, even if it only has 固有, skills, or bonus stats.
-- Be cautious before the first team_begin. Do not mark early standalone lines as member_start unless they are clearly part of a team list, not intro text, score notes, references, or comments.
+- Be cautious before the first actual roster header (team_begin). Chapter/timestamp references do not end this caution. Do not mark early standalone lines as member_start unless they are clearly part of a team list, not intro text, score notes, references, or comments.
 - If there is no team_begin nearby, require stronger evidence for member_start: a name-like prefix plus multiple build/stat tokens, or several adjacent member-like rows.
 - Assist/borrowed characters may appear as roster member rows with little or no build stats. This does not apply inside rotation/timeline/action-order blocks.
 - Skill strings include MMMM, 5MMM, M777, MM1M, 4714, and similar four-character skill builds.

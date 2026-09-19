@@ -46,6 +46,16 @@ def store():
     connection.close()
 
 
+def test_status_advances_past_restored_history(store):
+    store.execute(
+        "INSERT INTO video_status VALUES (2, 'keep', 'disabled', 'other', 'test', now())")
+    seq = set_video_status(store, video_id="keep", status="enabled")
+    assert seq == 3
+    assert current_video_status(store)["keep"].status == "enabled"
+    assert store.execute(
+        "SELECT seq FROM video_status ORDER BY seq").fetchall() == [(2,), (3,)]
+
+
 def test_an_undecided_video_is_enabled(store):
     """Absence of a row must mean enabled, never excluded.
 

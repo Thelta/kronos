@@ -1,0 +1,9 @@
+{
+  "texture": "Ingame_Auto_Off",
+  "native_size": [256, 128],
+  "sha256": "2517d52954c98e34c826536ac3392911370bb4c1dc0b060f55908a83cb581518",
+  "client_revision": "r95_1pjjwb27x4peoufj5iyn",
+  "source": "Existing extracted outputs/cost_gauge_native_probe/auto_native.png",
+  "geometry_reference": "docs/cost_gauge_native_geometry.md",
+  "usage": "OCR-guided local AUTO registration during experimental gauge acquisition"
+}

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import html
 import json
+import tempfile
 import threading
 import urllib.parse
 from dataclasses import dataclass
@@ -42,6 +43,12 @@ from .evidence_wrong import (
 )
 from .join import StudentJoin
 from .media import content_type_for, parse_range, read_slice
+from .raid_graph import (
+    RaidGraphError,
+    compute_graph,
+    render_document,
+    render_message,
+)
 from .schema import connect
 from .stars import (
     STAR_STATES,
@@ -56,6 +63,7 @@ from .slots import (
     OrderDiscrepancy,
     SlotOrder,
     assign_slots,
+    assign_role_slots,
     order_discrepancy,
     resolve_slot_order,
     signal_positions,
@@ -154,6 +162,21 @@ label.ew input { margin: 0; }
 label.ew input:checked + span { color: #e55; font-weight: 600; }
 .abstain-note { font-size: .72rem; color: #8a8a8a; margin: .4rem 0 0;
                 font-style: italic; }
+
+/* The HP/cost graph is a whole standalone document in an iframe -- see
+   .raid_graph for why -- so the space it will occupy is reserved from the first
+   paint and the "computing" note is laid over it. Sizing the frame on load
+   instead would shove the segments below it down several hundred pixels a few
+   seconds after the reviewer started reading them. */
+.raid-graph { border: 1px solid #8884; border-radius: 6px; margin: 1.2rem 0;
+              overflow: hidden; }
+.raid-graph > h2 { font-size: .92rem; margin: 0; padding: .5rem .8rem;
+                   background: #8881; font-weight: 600; }
+.raid-graph .frame { position: relative; }
+.raid-graph iframe { display: block; width: 100%; height: 39rem; border: 0; }
+.raid-graph .waiting { position: absolute; inset: 0; margin: 0; display: flex;
+                       align-items: center; justify-content: center;
+                       background: Canvas; color: #8a8a8a; font-size: .85rem; }
 
 /* Portraits are the primary recognition cue, so they get real size in the
    verdict form and a smaller badge in the dense signal columns. */
@@ -319,6 +342,17 @@ function flash(form, text) {
 // mutation so the two can never disagree.
 function sync(form) {
   const sids = new Set(rosterSids(form));
+  const roster = form.querySelector('.roster');
+  if (roster) {
+    const children = [...roster.children];
+    const roleOf = el => {
+      const sid = el.querySelector('input[name=sid]')?.value;
+      return STUDENTS.find(s => s[0] === sid)?.[4];
+    };
+    children.sort((a,b) => ({striker:0,special:1}[roleOf(a)] ?? 2)
+                         - ({striker:0,special:1}[roleOf(b)] ?? 2));
+    children.forEach(el => roster.appendChild(el));
+  }
   const seg = form.closest('.seg');
   if (seg) {
     seg.querySelectorAll('button.claim').forEach(b => {
@@ -388,6 +422,11 @@ function addMember(form, sid) {
   }
   const s = STUDENTS.find(x => x[0] === sid);
   if (!s) return false;
+  const roleLimit = {striker:4, special:2}[s[4]];
+  if (roleLimit && rosterSids(form).filter(id => STUDENTS.find(x => x[0] === id)?.[4] === s[4]).length >= roleLimit) {
+    flash(form, 'At most ' + roleLimit + ' ' + s[4] + ' units fit in this team');
+    return false;
+  }
   const box = form.querySelector('.roster');
   const el = document.createElement('span');
   el.className = 'member';
@@ -396,6 +435,10 @@ function addMember(form, sid) {
     + '<input type="hidden" name="sid" value="' + sid + '">'
     + '<button type="button" title="remove">x</button>';
   el.querySelector('span').appendChild(starRow(form, sid));
+  const roleLabel = document.createElement('span');
+  roleLabel.className = 'hint';
+  roleLabel.textContent = ' · ' + (s[4] || 'role unknown');
+  el.querySelector('span').appendChild(roleLabel);
   el.querySelector('button').onclick = () => removeMember(el);
   box.appendChild(el);
   sync(form);
@@ -1191,11 +1234,16 @@ def _render_truth_form(
     # stable and unique per segment rather than generated.
     form_id = f"tf-{start}-{end}"
     stars = stars or {}
+    positioned = _role_assignments(data.join, prefill, order, reject_overflow=False)
+    positions = {item.sid: item.slot_index for item in positioned}
+    prefill = [item.sid for item in positioned]
 
     members = "".join(
         f'<span class="member">{_portrait_img(sid)}'
         f'<span>{_e(data.join.name(sid))}<br>'
         f'<span class="en">{_e(data.join.name_en(sid))}</span>'
+        f'<span class="hint"> · {_e(data.join.role(sid) or "role unknown")} '
+        f'{_e(positions.get(sid))}</span>'
         f'<span class="star-row">{_star_select(sid, stars.get(sid))}</span>'
         f'</span>'
         f'<input type="hidden" name="sid" value="{_e(sid)}">'
@@ -1213,7 +1261,7 @@ def _render_truth_form(
     # reviewer is not left to infer it from the store afterwards.
     if order is None:
         slot_note = ('<span class="hint"> · no signal has a slot order; '
-                     'positions will be entry order</span>')
+                     'positions assigned within striker/special groups</span>')
     else:
         slot_note = (f'<span class="hint"> · slot order from '
                      f'{_e(order.signal)}</span>')
@@ -1295,6 +1343,51 @@ def _render_truth_form(
         '</div></form></div>')
 
 
+def _role_assignments(join: StudentJoin, sids: list[str], order: SlotOrder | None,
+                      *, reject_overflow: bool = True):
+    assignments = assign_slots(sids, order)
+    resolved = assign_role_slots(assignments, {sid: join.role(sid) for sid in sids})
+    if resolved.issues:
+        if reject_overflow and any("overflow" in issue for issue in resolved.issues):
+            raise ValueError("A roster can contain at most four strikers and two specials")
+        # Unknown catalog roles can be reviewed; publication explicitly excludes
+        # them until resolved. Never discard the saved roster on a catalog gap.
+        return assignments
+    return resolved.assignments
+
+
+def _render_sequence_form(video_id: str, segment: dict[str, Any], override: Any) -> str:
+    sequence_id = override.sequence_id if override else f'attempt:{segment["attempt_seen"]}'
+    kind = override.sequence_kind if override else "main"
+    options = "".join(f'<option value="{value}"{" selected" if value == kind else ""}>{label}</option>'
+                      for value, label in (("main", "Main attempt"), ("showcase", "Showcase"), ("other", "Other sequence")))
+    return ('<details><summary>Attempt sequence</summary>'
+            '<p class="hint">Teams with the same sequence name belong together. '
+            'Give an inserted showcase a different name; later teams can resume the original name.</p>'
+            '<form class="status-form" method="post" action="/sequence">'
+            f'<input type="hidden" name="video_id" value="{_e(video_id)}">'
+            f'<input type="hidden" name="start_frame" value="{_e(segment["start_frame"])}">'
+            f'<input type="hidden" name="end_frame" value="{_e(segment["end_frame"])}">'
+            f'<label>Sequence <input name="sequence_id" required maxlength="120" value="{_e(sequence_id)}"></label>'
+            f'<label>Kind <select name="sequence_kind">{options}</select></label>'
+            f'<label>Note <input name="note" value="{_e(override.note if override else "")}"></label>'
+            '<button type="submit">Save sequence</button></form></details>')
+
+
+def _submit_sequence(data: ReviewData, form: dict[str, list[str]]) -> tuple[str, int, int]:
+    from .sequences import set_sequence_override
+    video_id = (form.get("video_id") or [""])[0]
+    start, end = int((form.get("start_frame") or [""])[0]), int((form.get("end_frame") or [""])[0])
+    sequence_id = (form.get("sequence_id") or [""])[0].strip()
+    if len(sequence_id) > 120:
+        raise ValueError("Sequence name must be at most 120 characters")
+    with data.lock:
+        set_sequence_override(data.connection, video_id=video_id, start_frame=start, end_frame=end,
+                              sequence_id=sequence_id, sequence_kind=(form.get("sequence_kind") or ["main"])[0],
+                              note=(form.get("note") or [""])[0])
+    return video_id, start, end
+
+
 def _enable_form(video_id: str, *, back: str, label: str = "re-enable") -> str:
     """One-click undo. A mis-drop must be as cheap to reverse as it was to make."""
     return (
@@ -1318,6 +1411,49 @@ def _disable_form(video_id: str, *, back: str) -> str:
         f'<select name="reason">{options}</select>'
         '<input type="text" name="note" placeholder="note (required for other)">'
         '<button type="submit" class="danger">drop this video</button></form>')
+
+
+RAID_GRAPH_SCRIPT = """
+document.querySelectorAll('.raid-graph iframe').forEach(function (frame) {
+  frame.addEventListener('load', function () {
+    var waiting = frame.parentNode.querySelector('.waiting');
+    if (waiting) waiting.remove();
+    try {
+      // Same-origin, so the rendered height is readable. The clamp keeps a
+      // one-line "no graph for this video" page from leaving 39rem of blank
+      // space behind it, and keeps a runaway document from eating the page.
+      var height = frame.contentDocument.documentElement.scrollHeight;
+      frame.style.height = Math.max(80, Math.min(1200, height)) + 'px';
+    } catch (error) {
+      // Height stays at the CSS default, which is a working graph either way.
+    }
+  });
+});
+"""
+
+
+def _raid_graph_section(video_id: str) -> str:
+    """The HP/cost graph slot: reserved space now, the graph itself later.
+
+    An iframe rather than markup spliced into this page, for two reasons. The
+    graph template is a complete document that styles ``body``, ``main``, ``h1``
+    and bare SVG ``text``; inlining it would restyle the review page around it.
+    And the normalizer behind it takes seconds (3.5s typical, 8.4s worst case
+    over this corpus), so the graph has to arrive *after* the page -- a
+    subresource does that with no fetch plumbing and no partial-render state to
+    manage. The iframe carries HTML only, so a page load still transfers zero
+    video or thumbnail bytes.
+    """
+    source = f"/raid-graph?video={urllib.parse.quote(video_id)}"
+    return (
+        '<section class="raid-graph"><h2>HP and cost timeline '
+        '<span class="muted">— informational only; recomputed from the '
+        'analysis artifact on every open, so it takes a few seconds</span>'
+        '</h2><div class="frame">'
+        f'<iframe src="{_e(source)}" loading="eager" '
+        f'title="{_e(video_id)} remaining HP and cost"></iframe>'
+        '<p class="waiting">running the raid normalizer…</p></div>'
+        f"<script>{RAID_GRAPH_SCRIPT}</script></section>")
 
 
 def render_video(data: ReviewData, video_id: str) -> str:
@@ -1346,6 +1482,14 @@ def render_video(data: ReviewData, video_id: str) -> str:
         video_signals = sorted(
             {row["signal"] for row in scans if row["start_frame"] is None})
         verdicts = current_truth(connection, video_id)
+        from .sequences import current_sequence_overrides
+        sequences = current_sequence_overrides(connection, video_id)
+        for segment in segments:
+            key = (int(segment["start_frame"]), int(segment["end_frame"]))
+            if key not in sequences and segment.get("reattach_decision") == "reattached":
+                parent = (segment.get("reattach_from_start"), segment.get("reattach_from_end"))
+                if parent in sequences:
+                    sequences[key] = sequences[parent]
         status = current_video_status(connection).get(video_id)
         marks = _fetch(
             connection,
@@ -1403,6 +1547,11 @@ def render_video(data: ReviewData, video_id: str) -> str:
         parts.append(f'<div class="dropped" style="background:none;'
                      f'border-color:#8884">{_disable_form(video_id, back=back)}'
                      "</div>")
+
+    # Above every segment and outside the dropped-body dimming: one graph for
+    # the whole video, and it is just as informative for a video that was
+    # dropped as for one that was kept.
+    parts.append(_raid_graph_section(video_id))
 
     if dropped:
         parts.append('<div class="dropped-body">')
@@ -1485,6 +1634,7 @@ def render_video(data: ReviewData, video_id: str) -> str:
             }, ensure_ascii=False, indent=1))
             + "</pre></details>"
             + _render_order_clash(data.join, clash)
+            + _render_sequence_form(video_id, segment, sequences.get((int(start), int(segment["end_frame"]))))
             + _render_truth_form(
                 data, video_id, segment, prefill, basis, verdict, slot_order,
                 _star_proposals(segment_claims, verdict))
@@ -1509,7 +1659,7 @@ def _picker_script(join: StudentJoin) -> str:
     colliding = {sid for sids in join.name_collisions.values() for sid in sids}
     students = [
         [sid, student.name, student.name_en,
-         student.path_name if sid in colliding else ""]
+         student.path_name if sid in colliding else "", student.role]
         for sid, student in sorted(join.students.items(), key=lambda i: int(i[0]))
     ]
     return PICKER_SCRIPT % (
@@ -1636,6 +1786,12 @@ def render_index(data: ReviewData) -> str:
             + (f' <span class="muted">+ {disabled} dropped</span>'
                if disabled else "")
             + "</h1></header>"
+            + '<form id="export-form" method="post" action="/export"><label>Season '
+              f'<input name="season" required maxlength="80" value="{_e(data.store.stem)}">'
+              '</label> <button type="submit">Download reviewed export</button>'
+              '<p class="hint">ZIP containing the season database, JSON, CSV tables, and HTML report. '
+              'Only settled reviewed teams are published.</p></form>'
+            + _EXPORT_PROGRESS_SCRIPT
             + "<h3>dataset</h3><ul>"
             + f'<li>{len(rows) - disabled} enabled · {disabled} dropped'
             + (f' <span class="sid">({_e(reasons)})</span>' if reasons else "")
@@ -1717,7 +1873,7 @@ def _submit_truth(data: ReviewData, form: dict[str, list[str]]) -> tuple[str, in
                             slot_index=assignment.slot_index,
                             star=submitted_stars.get(assignment.sid),
                             slot_source=assignment.slot_source)
-                for assignment in assign_slots(submitted, order)
+                for assignment in _role_assignments(data.join, submitted, order)
             ]
         write_truth(
             connection, video_id=video_id, start_frame=start, end_frame=end,
@@ -1801,19 +1957,74 @@ def _ms(value: Any) -> str:
     return f"{minutes:d}:{seconds:02d}.{milliseconds // 100}"
 
 
+
+_EXPORT_PROGRESS_SCRIPT = r"""
+<p id="export-progress" role="status" aria-live="polite"></p>
+<script>
+(() => {
+ const form = document.getElementById('export-form');
+ const status = document.getElementById('export-progress');
+ form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = form.querySelector('button'); button.disabled = true;
+  const started = Date.now(); let active = true;
+  status.textContent = 'Starting export';
+  const timer = setInterval(async () => {
+   try {
+    const response = await fetch('/export-status', {cache: 'no-store'});
+    const update = await response.json();
+    if (active) status.textContent = update.message + ' — ' + Math.floor((Date.now()-started)/1000) + 's elapsed';
+   } catch (_) { if (active) status.textContent = 'Waiting for server status'; }
+  }, 1500);
+  try {
+   const response = await fetch('/export', {method: 'POST', body: new URLSearchParams(new FormData(form))});
+   if (!response.ok) {
+    const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+    throw new Error(doc.body.textContent.trim());
+   }
+   const url = URL.createObjectURL(await response.blob());
+   const link = document.createElement('a'); link.href = url; link.download = 'reviewed-export.zip'; link.click();
+   setTimeout(() => URL.revokeObjectURL(url), 60000);
+   status.textContent = 'Export complete. Download started.';
+  } catch (error) { status.textContent = 'Export failed: ' + error.message; }
+  finally { active = false; clearInterval(timer); button.disabled = false; }
+ });
+})();
+</script>
+"""
+
 def serve(*, store: str | Path, join: StudentJoin,
           host: str = "127.0.0.1", port: int = 8731) -> None:
     # Writable, because the review page is now also the write path.
     data = ReviewData(Path(store), join, connect(store), threading.Lock())
+    export_slot = threading.BoundedSemaphore(1)
+    export_status = {"message": "No export running"}
+    status_lock = threading.Lock()
+
+    def report_export(message):
+        with status_lock:
+            export_status["message"] = message
+        print(f"Export: {message}", flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - http.server API
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path == "/":
+            if parsed.path == "/export-status":
+                with status_lock:
+                    payload = json.dumps(export_status).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            elif parsed.path == "/":
                 self._html(render_index(data))
             elif parsed.path.startswith("/video/"):
                 self._html(render_video(
                     data, urllib.parse.unquote(parsed.path[len("/video/"):])))
+            elif parsed.path == "/raid-graph":
+                self._raid_graph(urllib.parse.parse_qs(parsed.query))
             elif parsed.path == "/media":
                 self._media(urllib.parse.parse_qs(parsed.query))
             else:
@@ -1821,14 +2032,21 @@ def serve(*, store: str | Path, join: StudentJoin,
 
         def do_POST(self) -> None:  # noqa: N802 - http.server API
             path = urllib.parse.urlparse(self.path).path
-            if path not in ("/truth", "/video-status"):
+            if path not in ("/truth", "/video-status", "/sequence", "/export"):
                 self.send_error(404)
                 return
             length = int(self.headers.get("Content-Length") or 0)
             form = urllib.parse.parse_qs(
                 self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
             try:
-                if path == "/truth":
+                if path == "/export":
+                    self._export(form)
+                    return
+                if path == "/sequence":
+                    video_id, start, end = _submit_sequence(data, form)
+                    location = (f"/video/{urllib.parse.quote(video_id)}"
+                                f"#seg-{start}-{end}")
+                elif path == "/truth":
                     video_id, start, end = _submit_truth(data, form)
                     location = (f"/video/{urllib.parse.quote(video_id)}"
                                 f"#seg-{start}-{end}")
@@ -1850,6 +2068,86 @@ def serve(*, store: str | Path, join: StudentJoin,
             self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _export(self, form: dict[str, list[str]]) -> None:
+            from .export import create_review_bundle
+            if not export_slot.acquire(blocking=False):
+                self.send_error(429, "An export is already running; try again when it finishes")
+                return
+            try:
+                with tempfile.TemporaryDirectory(prefix="kronos-download-") as directory:
+                    output = Path(directory) / "reviewed-export.zip"
+                    create_review_bundle(data, (form.get("season") or [""])[0], output, progress=report_export)
+                    report_export("Export ready; downloading")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", 'attachment; filename="reviewed-export.zip"')
+                    self.send_header("Content-Length", str(output.stat().st_size))
+                    self.end_headers()
+                    try:
+                        with output.open("rb") as handle:
+                            while chunk := handle.read(1024 * 1024):
+                                self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+            finally:
+                export_slot.release()
+
+        def _raid_graph(self, query: dict[str, list[str]]) -> None:
+            """Serve one video's HP/cost graph as a standalone document.
+
+            The store lookup is the only thing that touches the review
+            connection, and it is a single indexed row. Everything after it runs
+            on the analysis artifact's own read-only connection, deliberately
+            outside ``data.lock``: holding that lock for the seconds the
+            normalizer takes would stall every verdict save on the page.
+            """
+            video_id = (query.get("video") or [""])[0]
+            if not video_id:
+                self.send_error(404)
+                return
+            with data.lock:
+                rows = _fetch(
+                    data.connection,
+                    "SELECT source_path, raid_boss FROM video WHERE video_id = ?",
+                    [video_id])
+                from .export import reviewed_graph_context
+                reviewed_rosters, sequences = reviewed_graph_context(data.connection, video_id, data.join)
+            if not rows or not rows[0]["source_path"]:
+                self.send_error(404)
+                return
+            try:
+                graph = compute_graph(
+                    rows[0]["source_path"], video_id=video_id,
+                    raid_boss=rows[0]["raid_boss"], reviewed_rosters=reviewed_rosters,
+                    sequences=sequences)
+                document = render_document(graph)
+            except RaidGraphError as error:
+                document = render_message(video_id, str(error))
+            except Exception as error:  # noqa: BLE001
+                # The graph is informational, so nothing about it is worth a
+                # broken frame or a dead page: whatever went wrong is shown in
+                # the slot the graph would have filled.
+                document = render_message(
+                    video_id, f"{type(error).__name__}: {error}")
+            self._document(document)
+
+        def _document(self, document: str) -> None:
+            payload = document.encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                # The graph is recomputed on every open by design, so it must
+                # not be answered from the browser's cache either.
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # The reviewer navigated away while the normalizer was still
+                # running. The work is finished and discarded; that is the whole
+                # cost of an abandoned graph, and it is not an error.
+                return
 
         def _media_path(self, query: dict[str, list[str]]) -> Path | None:
             """Resolve ``?video=<id>&kind=`` to a file, by lookup only.

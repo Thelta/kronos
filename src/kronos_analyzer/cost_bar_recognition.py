@@ -7,13 +7,13 @@ from the repeated segment boundaries before any fill colour is interpreted.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 from typing import Any, Literal
 
 
 CostBarColorState = Literal["negative", "nonnegative", "unknown"]
-CostBarSignSource = Literal["bar_orange", "bar_blue", "washed_fill", "none"]
+CostBarSignSource = Literal["bar_orange", "bar_blue", "luminance_nonnegative", "none"]
 
 
 @dataclass(frozen=True)
@@ -27,13 +27,10 @@ class CostBarConfig:
     max_bar_height_ratio: float = 0.72
     separator_window_ratio: float = 0.07
     pitch_step: float = 0.5
-    min_geometry_score: float = 0.70
+    min_geometry_score: float = 0.60
     min_capacity_margin: float = 0.004
     blue_hue_range: tuple[int, int] = (85, 125)
     orange_hue_range: tuple[int, int] = (5, 30)
-    min_body_saturation: int = 125
-    min_body_value: int = 30
-    min_color_saturation: int = 90
     min_color_value: int = 105
     max_navy_value: int = 145
     min_bright_dark_delta: float = 22.0
@@ -59,11 +56,8 @@ class CostBarConfig:
             if not 0 <= low <= high <= 179:
                 raise ValueError(f"{name} must be within OpenCV's 0..179 range")
         for name, value in (
-            ("min_color_saturation", self.min_color_saturation),
             ("min_color_value", self.min_color_value),
             ("max_navy_value", self.max_navy_value),
-            ("min_body_saturation", self.min_body_saturation),
-            ("min_body_value", self.min_body_value),
         ):
             if not 0 <= value <= 255:
                 raise ValueError(f"{name} must be between 0 and 255")
@@ -73,7 +67,12 @@ class CostBarConfig:
 
 @dataclass(frozen=True)
 class CostBarDetection:
-    """Structured result, including useful evidence when recognition is rejected."""
+    """Crop-local geometry and evidence; confidence scores are heuristic, not probabilities.
+
+    ``luminance_nonnegative`` denotes an assumed sign with weak or absent color
+    evidence. ``color_confidence`` reports that uncertainty independently of the
+    geometry and fill fit. ``issue`` is the failure reason for a rejected crop.
+    """
 
     accepted: bool
     value: float | None
@@ -89,6 +88,7 @@ class CostBarDetection:
     geometry_score: float
     capacity_margin: float
     fill_confidence: float
+    color_confidence: float
     confidence: float
     issue: str | None
 
@@ -115,6 +115,7 @@ class _FillFit:
     sign_source: CostBarSignSource
     front_x: float
     threshold: float
+    color_confidence: float
     confidence: float
 
 
@@ -157,6 +158,27 @@ def detect_cost_bar(
     if geometry.capacity_margin < cfg.min_capacity_margin:
         return _rejected("ambiguous_capacity", geometry=geometry, quad=quad)
 
+    return read_cost_bar_geometry(image, geometry, cfg)
+
+
+def geometry_from_detection(result: CostBarDetection) -> _GeometryFit:
+    if not result.accepted or result.bar_quad_xy is None:
+        raise ValueError("An accepted bar detection is required")
+    left, top = result.bar_quad_xy[0]
+    right, bottom = result.bar_quad_xy[2]
+    return _GeometryFit(result.capacity, result.segment_pitch, left, int(top), right,
+                        int(bottom), result.geometry_score, result.capacity_margin)
+
+
+def read_cost_bar_geometry(image: Any, geometry: _GeometryFit,
+                           config: CostBarConfig | None = None) -> CostBarDetection:
+    """Measure fill using supplied crop-local geometry; no geometry search."""
+    cfg = config or CostBarConfig()
+    if not (0 <= geometry.left < geometry.right <= image.shape[1]
+            and 0 <= geometry.top < geometry.bottom <= image.shape[0]):
+        return _rejected("cached_geometry_out_of_frame")
+    quad = ((geometry.left, float(geometry.top)), (geometry.right, float(geometry.top)),
+            (geometry.right, float(geometry.bottom)), (geometry.left, float(geometry.bottom)))
     fill = _fit_fill(image, geometry, cfg)
     if fill is None:
         return _rejected("fill_unresolved", geometry=geometry, quad=quad)
@@ -188,6 +210,7 @@ def detect_cost_bar(
         geometry_score=geometry.score,
         capacity_margin=geometry.capacity_margin,
         fill_confidence=fill.confidence,
+        color_confidence=fill.color_confidence,
         confidence=confidence,
         issue=None,
     )
@@ -214,6 +237,7 @@ def _rejected(
         geometry_score=0.0 if geometry is None else geometry.score,
         capacity_margin=0.0 if geometry is None else geometry.capacity_margin,
         fill_confidence=0.0,
+        color_confidence=0.0,
         confidence=0.0,
         issue=issue,
     )
@@ -223,22 +247,29 @@ def _fit_geometry(image: Any, config: CostBarConfig) -> _GeometryFit | None:
     import cv2
     import numpy as np
 
-    height, width = image.shape[:2]
-    color_fit = _fit_colored_bar_geometry(image, config)
-    if color_fit is not None:
-        return color_fit
-
+    _, width = image.shape[:2]
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     horizontal_change = np.linalg.norm(np.diff(lab, axis=1), axis=2)
     horizontal_change = cv2.GaussianBlur(horizontal_change, (3, 1), 0.65)
+    # Normalize locally so bright artwork cannot drown out navy separators.
+    local_scale = cv2.GaussianBlur(
+        horizontal_change, (0, 0), width / max(config.allowed_capacities) * 0.22, sigmaY=0.01
+    )
+    horizontal_change = horizontal_change / (local_scale + 1.0)
     gradient_scale = max(1.0, float(np.percentile(horizontal_change, 98)))
 
     bands = _candidate_vertical_bands(horizontal_change, config)
     raw_fits: list[_GeometryFit] = []
     for top, bottom in bands:
         profile = horizontal_change[top:bottom].mean(axis=0)
-        raw_fits.extend(_fit_separator_grid(profile, width, top, bottom, config))
+        # Segment interiors stay coherent vertically; card artwork usually does not.
+        variation = float(np.median(np.linalg.norm(lab[top:bottom].std(axis=0), axis=1)))
+        coherence = math.exp(-variation / 18.0)
+        raw_fits.extend(
+            replace(fit, score=fit.score * (0.25 + 0.75 * coherence))
+            for fit in _fit_separator_grid(profile, width, top, bottom, config)
+        )
 
     fits: list[_GeometryFit] = []
     for capacity in config.allowed_capacities:
@@ -248,6 +279,7 @@ def _fit_geometry(image: Any, config: CostBarConfig) -> _GeometryFit | None:
             reverse=True,
         )[:24]
         for fit in capacity_fits:
+            fit = _refine_lattice(horizontal_change, fit, width)
             endpoint = _right_endpoint_evidence(
                 image,
                 horizontal_change,
@@ -255,6 +287,8 @@ def _fit_geometry(image: Any, config: CostBarConfig) -> _GeometryFit | None:
                 lab,
                 gradient_scale,
             )
+            profile = horizontal_change[fit.top:fit.bottom].mean(axis=0)
+            left_endpoint = _left_endpoint_evidence(lab, profile, fit.left, fit.top, fit.bottom, fit.pitch)
             body = _bar_body_evidence(image, fit, config, hsv)
             fits.append(
                 _GeometryFit(
@@ -264,7 +298,7 @@ def _fit_geometry(image: Any, config: CostBarConfig) -> _GeometryFit | None:
                     top=fit.top,
                     right=fit.right,
                     bottom=fit.bottom,
-                    score=0.68 * fit.score + 0.20 * endpoint + 0.12 * body,
+                    score=0.60 * fit.score + 0.16 * endpoint + 0.16 * left_endpoint + 0.08 * body,
                     capacity_margin=0.0,
                 )
             )
@@ -291,168 +325,36 @@ def _fit_geometry(image: Any, config: CostBarConfig) -> _GeometryFit | None:
     )
 
 
-def _fit_colored_bar_geometry(image: Any, config: CostBarConfig) -> _GeometryFit | None:
-    """Locate an ordinary cyan/orange + navy bar as one colour component."""
-
-    import cv2
+def _refine_lattice(change: Any, fit: _GeometryFit, width: int) -> _GeometryFit:
+    """Refine every lattice candidate against the same local separator evidence."""
     import numpy as np
 
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    hue, saturation, value = (hsv[..., index] for index in range(3))
-    blue_body = (
-        (hue >= config.blue_hue_range[0])
-        & (hue <= config.blue_hue_range[1])
-        & (saturation >= config.min_body_saturation)
-        & (value >= config.min_body_value)
-    )
-    orange_body = (
-        (hue >= config.orange_hue_range[0])
-        & (hue <= config.orange_hue_range[1])
-        & (saturation >= config.min_body_saturation)
-        & (value >= config.min_body_value)
-    )
-    body_mask = blue_body | orange_body
-    _, image_width = body_mask.shape
-    close_width = _odd_integer(round(image_width * 0.006))
-    closed = cv2.morphologyEx(
-        body_mask.astype(np.uint8),
-        cv2.MORPH_CLOSE,
-        np.ones((3, close_width), dtype=np.uint8),
-    )
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
-    candidates: list[_GeometryFit] = []
-    minimum_capacity = min(config.allowed_capacities)
-
-    for label_id in range(1, count):
-        x, y, width, height, _ = (int(item) for item in stats[label_id])
-        if width < minimum_capacity * config.min_segment_pitch or height < 3:
-            continue
-        component = labels[y : y + height, x : x + width] == label_id
-        original = body_mask[y : y + height, x : x + width] & component
-        row_support = original.sum(axis=1)
-        if not row_support.any():
-            continue
-        strong_rows = row_support >= max(3.0, float(row_support.max()) * 0.45)
-        row_run = _longest_true_run(strong_rows)
-        if row_run is None:
-            continue
-        row_start, row_end = row_run
-        if row_end - row_start < 3:
-            continue
-        core = original[row_start:row_end]
-        supported_columns = np.flatnonzero(core.mean(axis=0) >= 0.18)
-        if supported_columns.size < 2:
-            continue
-        left = x + int(supported_columns[0])
-        right = x + int(supported_columns[-1]) + 1
-        top = y + row_start
-        bottom = y + row_end
-        bar_width = right - left
-        bar_height = bottom - top
-        if bar_width < image_width * config.min_bar_width_ratio:
-            continue
-        if bar_width / max(1, bar_height) < 6.0:
-            continue
-
-        fit = _fit_from_right_endpoint(image, right, top, bottom, config)
-        if fit is None:
-            continue
-        if left <= 1 and fit.left <= fit.pitch * 0.20:
-            fit = _GeometryFit(
-                capacity=fit.capacity,
-                pitch=right / fit.capacity,
-                left=0.0,
-                top=fit.top,
-                right=fit.right,
-                bottom=fit.bottom,
-                score=fit.score,
-                capacity_margin=fit.capacity_margin,
-            )
-        candidates.append(
-            _GeometryFit(
-                capacity=fit.capacity,
-                pitch=fit.pitch,
-                left=fit.left,
-                top=fit.top,
-                right=fit.right,
-                bottom=fit.bottom,
-                score=fit.score,
-                capacity_margin=fit.capacity_margin,
-            )
+    profile = change[fit.top:fit.bottom].mean(axis=0)
+    indices = np.arange(1, int(math.ceil(fit.capacity)), dtype=float)
+    observed: list[float] = []
+    supported: list[bool] = []
+    radius = max(1, int(round(fit.pitch * 0.14)))
+    for index in indices:
+        center = int(round(fit.left + index * fit.pitch))
+        lo, hi = max(0, center - radius), min(profile.size, center + radius + 1)
+        weights = np.maximum(0, profile[lo:hi] - np.percentile(profile[lo:hi], 30))
+        support = float(weights.sum())
+        supported.append(support > 0.5)
+        observed.append(
+            float(np.sum((np.arange(lo, hi) + 0.5) * weights) / support)
+            if support else float(center)
         )
-    if not candidates:
-        return None
-    return max(candidates, key=lambda fit: (fit.score, fit.capacity_margin, fit.right - fit.left))
-
-
-def _fit_from_right_endpoint(
-    image: Any,
-    right: int,
-    top: int,
-    bottom: int,
-    config: CostBarConfig,
-) -> _GeometryFit | None:
-    """Fit the segment lattice backward from a color component's right end."""
-
-    import cv2
-    import numpy as np
-
-    profile = _horizontal_gradient_profile(image[top:bottom, :right])
-    if profile.size < 2:
-        return None
-    baseline = float(np.percentile(profile, 45))
-    scale = max(1.0, float(np.percentile(profile, 90)) - baseline)
-    normalized = np.clip((profile - baseline) / scale, 0.0, 1.5)
-    radius = max(1, int(round((right / max(config.allowed_capacities)) * config.separator_window_ratio)))
-    broadened = cv2.dilate(normalized.reshape(1, -1), np.ones((1, radius * 2 + 1), np.uint8))[0]
-
-    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
-    best_by_capacity: dict[float, list[_GeometryFit]] = {}
-    for capacity in config.allowed_capacities:
-        min_pitch = max(config.min_segment_pitch, image.shape[1] * config.min_bar_width_ratio / capacity)
-        max_pitch = (right - 1.0) / capacity
-        if max_pitch < min_pitch:
-            continue
-        best: _GeometryFit | None = None
-        for pitch in np.arange(min_pitch, max_pitch + config.pitch_step * 0.25, config.pitch_step):
-            left = right - capacity * float(pitch)
-            internal_count = int(math.floor(capacity - 1e-6))
-            positions = left + np.arange(1, internal_count + 1) * pitch
-            indices = np.clip(np.rint(positions).astype(np.int32) - 1, 0, broadened.size - 1)
-            responses = broadened[indices]
-            lattice = 0.72 * float(responses.mean()) + 0.28 * float(np.percentile(responses, 20))
-            endpoint = _left_endpoint_evidence(lab, normalized, left, top, bottom, pitch)
-            score = 0.80 * lattice + 0.20 * endpoint
-            if best is None or score > best.score:
-                best = _GeometryFit(
-                    capacity=capacity,
-                    pitch=float(pitch),
-                    left=float(left),
-                    top=top,
-                    right=float(right),
-                    bottom=bottom,
-                    score=score,
-                    capacity_margin=0.0,
-                )
-        if best is not None:
-            best_by_capacity[capacity] = best
-    if not best_by_capacity:
-        return None
-
-    winner = max(best_by_capacity.values(), key=lambda fit: fit.score)
-    alternatives = [fit.score for capacity, fit in best_by_capacity.items() if capacity != winner.capacity]
-    margin = winner.score - max(alternatives, default=0.0)
-    if winner.score < 0.28:
-        return None
-    return _GeometryFit(
-        capacity=winner.capacity,
-        pitch=winner.pitch,
-        left=winner.left,
-        top=winner.top,
-        right=winner.right,
-        bottom=winner.bottom,
-        score=float(np.clip(0.52 + 0.34 * min(1.0, winner.score), 0.0, 1.0)),
-        capacity_margin=max(0.0, margin),
+    pitch, left = np.polyfit(indices, observed, 1)
+    if left < 0 or left + fit.capacity * pitch > width:
+        return fit
+    residual = float(np.sqrt(np.mean((np.asarray(observed) - (left + indices * pitch)) ** 2)))
+    return replace(
+        fit,
+        left=float(left),
+        pitch=float(pitch),
+        right=float(left + fit.capacity * pitch),
+        score=fit.score * (sum(supported) / len(supported)) ** 3
+        * math.exp(-0.5 * (residual / (pitch * 0.10)) ** 2),
     )
 
 
@@ -494,22 +396,12 @@ def _left_endpoint_evidence(
                 np.median(outside.reshape(-1, 3), axis=0)
                 - np.median(inside.reshape(-1, 3), axis=0)
             )
-            / 45.0,
+            / 18.0,
             0.0,
             1.0,
         )
     )
     return 0.80 * contrast + 0.20 * edge_score
-
-
-def _horizontal_gradient_profile(roi: Any) -> Any:
-    import cv2
-    import numpy as np
-
-    differences = np.linalg.norm(np.diff(roi.astype(np.float32), axis=1), axis=2)
-    profile = differences.mean(axis=0)
-    sigma = max(0.6, roi.shape[1] / 800.0)
-    return cv2.GaussianBlur(profile.reshape(1, -1), (0, 0), sigma).reshape(-1)
 
 
 def _candidate_vertical_bands(horizontal_change: Any, config: CostBarConfig) -> list[tuple[int, int]]:
@@ -518,8 +410,8 @@ def _candidate_vertical_bands(horizontal_change: Any, config: CostBarConfig) -> 
     height, width_minus_one = horizontal_change.shape
     min_height = max(6, int(round(height * config.min_bar_height_ratio)))
     max_height = max(min_height, int(round(height * config.max_bar_height_ratio)))
-    height_step = max(2, height // 16)
-    top_step = max(1, height // 30)
+    height_step = max(2, height // 8)
+    top_step = max(1, height // 16)
     cumulative = np.vstack(
         [np.zeros((1, width_minus_one), dtype=np.float64), np.cumsum(horizontal_change, axis=0)]
     )
@@ -533,7 +425,7 @@ def _candidate_vertical_bands(horizontal_change: Any, config: CostBarConfig) -> 
             peaks = float(np.percentile(profile, 96))
             ranked.append((max(0.0, peaks - baseline), top, bottom))
         ranked.sort(reverse=True)
-        ranked_by_height.append(ranked[:2])
+        ranked_by_height.append(ranked)
 
     ranked = sorted((item for group in ranked_by_height for item in group), reverse=True)
     selected: list[tuple[int, int]] = []
@@ -547,8 +439,6 @@ def _candidate_vertical_bands(horizontal_change: Any, config: CostBarConfig) -> 
         ):
             continue
         selected.append((top, bottom))
-        if len(selected) >= 24:
-            break
     return selected
 
 
@@ -573,7 +463,7 @@ def _fit_separator_grid(
     radius = max(1, int(round(average_pitch * config.separator_window_ratio)))
     broadened = cv2.dilate(normalized.reshape(1, -1), np.ones((1, radius * 2 + 1), np.uint8))[0]
 
-    best_by_capacity: dict[float, _GeometryFit] = {}
+    best_by_capacity: dict[float, list[_GeometryFit]] = {}
     for capacity in config.allowed_capacities:
         min_pitch = max(config.min_segment_pitch, crop_width * config.min_bar_width_ratio / capacity)
         max_pitch = (crop_width - 1.0) / capacity
@@ -674,8 +564,8 @@ def _right_endpoint_evidence(
     outside_left = min(image.shape[1], right + max(1, strip // 3))
     outside_right = min(image.shape[1], right + strip * 2)
     if outside_right - outside_left < 2:
-        # The crop is allowed to end exactly at the complete bar endpoint.
-        return 1.0 if geometry.right >= image.shape[1] - geometry.pitch * 0.04 else 0.35 * edge_score
+        # A crop edge permits an endpoint but does not prove one is present.
+        return 0.15 + 0.35 * edge_score
 
     if lab is None:
         lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -685,7 +575,7 @@ def _right_endpoint_evidence(
         return 0.35 * edge_score
     inside_median = np.median(inside.reshape(-1, 3), axis=0)
     outside_median = np.median(outside.reshape(-1, 3), axis=0)
-    contrast = float(np.clip(np.linalg.norm(inside_median - outside_median) / 45.0, 0.0, 1.0))
+    contrast = float(np.clip(np.linalg.norm(inside_median - outside_median) / 18.0, 0.0, 1.0))
     # A separator has a strong edge too; what makes the bar endpoint different
     # is that bar material does not continue beyond it.
     return 0.85 * contrast + 0.15 * edge_score
@@ -744,20 +634,16 @@ def _fit_fill(image: Any, geometry: _GeometryFit, config: CostBarConfig) -> _Fil
         core = roi
     hsv = cv2.cvtColor(core, cv2.COLOR_BGR2HSV)
     hue, saturation, value = (hsv[..., index] for index in range(3))
-    blue_pixels = (
-        (hue >= config.blue_hue_range[0])
-        & (hue <= config.blue_hue_range[1])
-        & (saturation >= config.min_color_saturation)
-        & (value >= config.min_color_value)
-    )
-    orange_pixels = (
-        (hue >= config.orange_hue_range[0])
-        & (hue <= config.orange_hue_range[1])
-        & (saturation >= config.min_color_saturation)
-        & (value >= config.min_color_value)
-    )
-    blue_fraction = blue_pixels.mean(axis=0).astype(np.float32)
-    orange_fraction = orange_pixels.mean(axis=0).astype(np.float32)
+    # Chroma is a continuous reliability weight, including for washed pixels.
+    chroma = saturation.astype(np.float32) / 255.0
+    bright = np.clip((value.astype(np.float32) - config.min_color_value) / 80.0, 0.0, 1.0)
+    blue_hue = (hue >= config.blue_hue_range[0]) & (hue <= config.blue_hue_range[1])
+    orange_hue = (hue >= config.orange_hue_range[0]) & (hue <= config.orange_hue_range[1])
+    blue_fraction = (blue_hue * chroma * bright).mean(axis=0)
+    orange_fraction = (orange_hue * chroma * bright).mean(axis=0)
+    navy_fraction = (blue_hue * chroma * np.clip(
+        (config.max_navy_value - value.astype(np.float32)) / 75.0, 0.0, 1.0
+    )).mean(axis=0)
     column_value = np.median(value, axis=0).astype(np.float32)
 
     usable = np.ones(roi.shape[1], dtype=bool)
@@ -769,76 +655,55 @@ def _fit_fill(image: Any, geometry: _GeometryFit, config: CostBarConfig) -> _Fil
     usable[:edge_inset] = False
     usable[-edge_inset:] = False
 
-    orange_support = float(orange_fraction[usable].mean()) if usable.any() else 0.0
-    blue_support = float(blue_fraction[usable].mean()) if usable.any() else 0.0
-    prefix_width = max(1, int(round(min(geometry.pitch * 2.0, roi.shape[1]))))
-    prefix_orange = float(orange_fraction[:prefix_width].mean())
-    prefix_blue = float(blue_fraction[:prefix_width].mean())
-
-    if orange_support >= 0.055 and prefix_orange >= 0.07:
-        color_state: CostBarColorState = "negative"
-        sign_source: CostBarSignSource = "bar_orange"
-        direct_fill = orange_fraction
-    else:
-        color_state = "nonnegative"
-        sign_source = "bar_blue" if blue_support >= 0.045 and prefix_blue >= 0.05 else "washed_fill"
-        direct_fill = blue_fraction
-
     usable_values = column_value[usable]
     if usable_values.size < 4:
         return None
-    low = float(np.percentile(usable_values, 15))
-    high = float(np.percentile(usable_values, 85))
+    low = float(np.percentile(usable_values, 10))
+    high = float(np.percentile(usable_values, 90))
     delta = high - low
-    if delta >= config.min_bright_dark_delta:
-        brightness_fill = np.clip((column_value - low) / max(1.0, delta), 0.0, 1.0)
-    else:
-        brightness_fill = np.zeros_like(column_value, dtype=np.float32)
-
-    if color_state == "negative" or sign_source == "bar_blue":
-        # Once the game fill colour is present, brightness is mostly bloom and
-        # should not be allowed to extend the measured prefix.
-        fill_probability = direct_fill
-    else:
-        fill_probability = brightness_fill
-    fill_probability = cv2.GaussianBlur(fill_probability.reshape(1, -1), (0, 0), 1.2)[0]
-
-    if max(orange_support, blue_support) < 0.02 and delta < config.min_bright_dark_delta:
-        if high <= config.max_navy_value:
-            return _FillFit(
-                magnitude=0.0,
-                color_state="nonnegative",
-                sign_source="washed_fill",
-                front_x=float(left),
-                threshold=(low + high) / 2,
-                confidence=0.72,
-            )
-        return None
+    contrast_weight = delta / (delta + max(1.0, config.min_bright_dark_delta))
+    relative_light = np.clip((column_value - low) / max(1.0, delta), 0.0, 1.0)
+    absolute_light = np.clip((column_value - config.max_navy_value) / 70.0, 0.0, 1.0)
+    light = contrast_weight * relative_light + (1.0 - contrast_weight) * absolute_light
+    # One evidence model and one prefix fit for every crop. Navy opposes fill;
+    # weak chroma reduces its influence continuously without changing methods.
+    color_fill = blue_fraction + orange_fraction
+    fill_probability = np.clip(
+        (color_fill + 0.85 * light) / (color_fill + navy_fraction + 0.85), 0.0, 1.0
+    )
+    fill_probability = cv2.GaussianBlur(
+        fill_probability.reshape(1, -1), (0, 0), max(0.5, geometry.pitch * 0.025)
+    )[0]
 
     front, transition_quality = _monotonic_front(fill_probability, usable)
     if front is None:
         return None
-    front = _refine_front_from_luminance(column_value, front, geometry.pitch, delta)
-    magnitude = float(np.clip(front / geometry.pitch, 0.0, geometry.capacity))
+    if 0 < front < usable.size:
+        front = _refine_front_from_luminance(column_value, front, geometry.pitch, delta)
+    magnitude = float(np.clip((left + front - geometry.left) / geometry.pitch, 0.0, geometry.capacity))
+    if front == usable.size:
+        magnitude = geometry.capacity
     if magnitude < 0.06:
         magnitude = 0.0
-        color_state = "nonnegative"
-        sign_source = "washed_fill"
-    confidence = float(
-        np.clip(
-            0.45 * transition_quality
-            + 0.30 * min(1.0, delta / 70.0)
-            + 0.25 * min(1.0, max(orange_support, blue_support) / 0.25),
-            0.0,
-            1.0,
-        )
+    filled_columns = usable & (np.arange(usable.size) < front)
+    blue_support = float(blue_fraction[filled_columns].mean()) if filled_columns.any() else 0.0
+    orange_support = float(orange_fraction[filled_columns].mean()) if filled_columns.any() else 0.0
+    color_confidence = float(abs(blue_support - orange_support))
+    negative = orange_support > blue_support and magnitude > 0
+    color_state: CostBarColorState = "negative" if negative else "nonnegative"
+    sign_source: CostBarSignSource = (
+        "bar_orange" if negative else "bar_blue" if blue_support > 0.025 else "luminance_nonnegative"
     )
+    confidence = float(np.clip(
+        0.65 * transition_quality + 0.20 * contrast_weight + 0.15 * color_confidence, 0.0, 1.0
+    ))
     return _FillFit(
         magnitude=magnitude,
         color_state=color_state,
         sign_source=sign_source,
         front_x=float(left) + front,
         threshold=(low + high) / 2,
+        color_confidence=color_confidence,
         confidence=confidence,
     )
 
@@ -869,7 +734,7 @@ def _refine_front_from_luminance(
         for run in _true_runs(falling > threshold)
         if run[1] > start
         and run[0] < end
-        and run[1] - run[0] >= max(9, int(math.ceil(pitch * 0.18)))
+        and run[1] - run[0] >= max(2, int(math.ceil(pitch * 0.18)))
     ]
     if not broad_runs:
         return approximate_front
@@ -895,7 +760,12 @@ def _monotonic_front(fill_probability: Any, usable: Any) -> tuple[float | None, 
     prefix_filled = np.concatenate(([0.0], np.cumsum(probability * weight)))
     prefix_empty = np.concatenate(([0.0], np.cumsum((1.0 - probability) * weight)))
     scores = prefix_filled + prefix_empty[-1] - prefix_empty
-    front: float = float(np.argmax(scores))
+    best_indices = np.flatnonzero(np.isclose(scores, scores.max(), atol=1e-8, rtol=0))
+    front: float = float((best_indices[0] + best_indices[-1]) / 2)
+    if best_indices[0] == 0:
+        front = 0.0
+    elif best_indices[-1] == probability.size:
+        front = float(probability.size)
 
     best = float(scores[int(front)])
     no_transition = max(float(scores[0]), float(scores[-1]))
@@ -911,11 +781,6 @@ def _monotonic_front(fill_probability: Any, usable: Any) -> tuple[float | None, 
     return front, float(quality)
 
 
-def _longest_true_run(values: Any) -> tuple[int, int] | None:
-    runs = _true_runs(values)
-    return max(runs, key=lambda run: run[1] - run[0]) if runs else None
-
-
 def _true_runs(values: Any) -> list[tuple[int, int]]:
     runs: list[tuple[int, int]] = []
     start: int | None = None
@@ -928,8 +793,3 @@ def _true_runs(values: Any) -> list[tuple[int, int]]:
     if start is not None:
         runs.append((start, len(values)))
     return runs
-
-
-def _odd_integer(value: int) -> int:
-    value = max(1, int(value))
-    return value if value % 2 else value + 1

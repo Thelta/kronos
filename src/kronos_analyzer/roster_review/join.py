@@ -49,6 +49,7 @@ class Student:
     name_en: str     # EN display name -- presentation only, never matched on
     dev_name: str
     path_name: str
+    role: str | None = None  # striker | special, from SchaleDB SquadType
 
     @property
     def label(self) -> str:
@@ -113,6 +114,11 @@ class StudentJoin:
         student = self.students.get(str(sid)) if sid is not None else None
         return student.path_name if student is not None else ""
 
+    def role(self, sid: str | None) -> str | None:
+        """Canonical team role from SchaleDB, when the catalog supplied it."""
+        student = self.students.get(str(sid)) if sid is not None else None
+        return student.role if student is not None else None
+
     def shares_name_with(self, sid: str | None) -> tuple[str, ...]:
         """Every student sharing this one's folded display name, including it.
 
@@ -168,7 +174,11 @@ def _load_resource(name: str) -> object:
     )
 
 
-def load_join(*, portraits_path: str | Path | None = None) -> StudentJoin:
+def load_join(
+    *,
+    portraits_path: str | Path | None = None,
+    students_path: str | Path | None = None,
+) -> StudentJoin:
     """Load the committed identity join.
 
     Names come from the generated resource, not from ``.cache/schaledb`` --
@@ -186,6 +196,22 @@ def load_join(*, portraits_path: str | Path | None = None) -> StudentJoin:
             "skill_portrait_students.json is stale; regenerate it with "
             "tools/build_portrait_student_join.py")
     portrait_payload: dict = payload["portraits"]
+    catalog: dict[str, object] = {}
+    if students_path is not None:
+        loaded_catalog = json.loads(Path(students_path).read_text(encoding="utf-8"))
+        if not isinstance(loaded_catalog, dict):
+            raise ValueError("SchaleDB students catalog must be a JSON object")
+        catalog = {str(key): value for key, value in loaded_catalog.items()}
+
+    def role_for(sid: str, row: Mapping[str, object]) -> str | None:
+        catalog_row = catalog.get(sid)
+        source = catalog_row if isinstance(catalog_row, dict) else row
+        value = source.get("SquadType", source.get("squad_type", source.get("role")))
+        if value in {"Main", "striker"}:
+            return "striker"
+        if value in {"Support", "special"}:
+            return "special"
+        return None
 
     students = {
         sid: Student(
@@ -194,6 +220,7 @@ def load_join(*, portraits_path: str | Path | None = None) -> StudentJoin:
             name_en=str(row.get("en") or "").strip(),
             dev_name=str(row.get("dev") or "").strip(),
             path_name=str(row.get("path") or "").strip(),
+            role=role_for(str(sid), row),
         )
         for sid, row in payload["students"].items()
     }

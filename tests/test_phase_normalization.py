@@ -31,6 +31,7 @@ def evidenced_raid(
     total: int,
     selected_source: str,
     primary_issue: str | None = None,
+    primary_total: int | None = None,
 ) -> SceneObservation:
     return SceneObservation(
         frame,
@@ -40,7 +41,7 @@ def evidenced_raid(
         raid_field_evidence={
             "boss_hp": RaidFieldEvidence(
                 primary=RaidFieldCandidateEvidence(
-                    value=[primary_hp, total],
+                    value=[primary_hp, total if primary_total is None else primary_total],
                     confidence=0.95,
                     issue=primary_issue,
                 ),
@@ -125,6 +126,90 @@ class PhaseNormalizationTests(unittest.TestCase):
         tick = summary.teams[0].raid_timeline[-1]
         self.assertEqual(tick.boss_remaining_hp, 500)
         self.assertEqual(tick.hp_evidence_status, "accepted_primary")
+
+    def test_invalid_total_evidence_cannot_create_a_false_terminal_drop(self) -> None:
+        observations = [
+            evidenced_raid(
+                1,
+                "02:42.000",
+                emitted_hp=102_192_706,
+                primary_hp=102_192_706,
+                total=240_000_000,
+                selected_source="primary",
+            ),
+            evidenced_raid(
+                2,
+                "02:41.300",
+                emitted_hp=102_192_706,
+                primary_hp=4_188_886,
+                primary_total=6_000_000,
+                total=240_000_000,
+                selected_source="held_last_valid",
+                primary_issue="total_hp_changed",
+            ),
+            evidenced_raid(
+                3,
+                "02:34.266",
+                emitted_hp=32_428,
+                primary_hp=32_428,
+                primary_total=2_400_000_001,
+                total=240_000_000,
+                selected_source="primary",
+            ),
+        ]
+
+        team = aggregate_observations(observations)[0].teams[0]
+
+        self.assertEqual(
+            [tick.boss_remaining_hp for tick in team.raid_timeline],
+            [102_192_706, 102_192_706, 102_192_706],
+        )
+        self.assertEqual(
+            [tick.hp_evidence_status for tick in team.raid_timeline[1:]],
+            ["rejected_invalid_evidence", "rejected_invalid_evidence"],
+        )
+        self.assertEqual(team.damage, 0)
+
+    def test_large_matching_total_drop_is_preserved(self) -> None:
+        observations = [
+            evidenced_raid(
+                1,
+                "02:42.000",
+                emitted_hp=110_000_000,
+                primary_hp=110_000_000,
+                total=240_000_000,
+                selected_source="primary",
+            ),
+            evidenced_raid(
+                2,
+                "02:41.800",
+                emitted_hp=20_000_000,
+                primary_hp=20_000_000,
+                total=240_000_000,
+                selected_source="primary",
+            ),
+            evidenced_raid(
+                3,
+                "02:41.600",
+                emitted_hp=19_900_000,
+                primary_hp=19_900_000,
+                total=240_000_000,
+                selected_source="primary",
+            ),
+            evidenced_raid(
+                4,
+                "02:41.400",
+                emitted_hp=19_800_000,
+                primary_hp=19_800_000,
+                total=240_000_000,
+                selected_source="primary",
+            ),
+        ]
+
+        team = aggregate_observations(observations)[0].teams[0]
+
+        self.assertEqual(team.exit_hp, 19_800_000)
+        self.assertEqual(team.damage, 90_200_000)
 
     def test_increase_inside_team_does_not_create_phase(self) -> None:
         summary = aggregate_observations([

@@ -82,3 +82,26 @@ def test_generate_graph_requires_video_id_when_database_has_multiple(tmp_path: P
 
     with pytest.raises(GraphGenerationError, match="--video-id.*raid_01, raid_02"):
         generate_graph(database)
+
+
+def test_reviewed_v3_graph_keeps_float_cost_and_provenance(tmp_path: Path) -> None:
+    database = tmp_path / "reviewed.duckdb"
+    _make_database(database)
+    with duckdb.connect(str(database)) as connection:
+        connection.execute("UPDATE season_metadata SET schema_version=3")
+        connection.execute("ALTER TABLE timeline_ticks RENAME attempt_index TO source_attempt_index")
+        connection.execute("ALTER TABLE timeline_ticks RENAME team_index TO source_team_index")
+        connection.execute("ALTER TABLE timeline_ticks RENAME cost TO resolved_cost")
+        connection.execute("ALTER TABLE timeline_ticks ALTER resolved_cost TYPE DOUBLE")
+        connection.execute("ALTER TABLE timeline_ticks ADD raw_gauge_cost DOUBLE")
+        connection.execute("ALTER TABLE timeline_ticks ADD cost_source VARCHAR")
+        connection.execute("ALTER TABLE timeline_ticks ADD cost_correction_reason VARCHAR")
+        connection.execute("ALTER TABLE timeline_ticks ADD raw_badge_cost DOUBLE")
+        connection.execute("ALTER TABLE timeline_ticks ADD sequence_id VARCHAR")
+        connection.execute("UPDATE timeline_ticks SET resolved_cost=3.125,raw_gauge_cost=-4.4,"
+                           "cost_source='temporal_repair',cost_correction_reason='flash',raw_badge_cost=3,"
+                           "sequence_id='showcase'")
+    output, _, count = generate_graph(database)
+    document = output.read_text(encoding="utf-8")
+    assert count == 1
+    assert '3.125' in document and 'temporal_repair' in document and 'showcase' in document

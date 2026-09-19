@@ -1,5 +1,5 @@
 {
- "schema_version": 2,
+ "schema_version": 3,
  "portraits": {
   "Skill_Portrait_Airi": {
    "sid": "23000",
@@ -2327,1603 +2327,1870 @@
    "jp": "アル",
    "en": "Aru",
    "dev": "Aru",
-   "path": "aru"
+   "path": "aru",
+   "role": "striker"
   },
   "10001": {
    "jp": "エイミ",
    "en": "Eimi",
    "dev": "Eimi",
-   "path": "eimi"
+   "path": "eimi",
+   "role": "striker"
   },
   "10002": {
    "jp": "ハルナ",
    "en": "Haruna",
    "dev": "Haruna",
-   "path": "haruna"
+   "path": "haruna",
+   "role": "striker"
   },
   "10003": {
    "jp": "ヒフミ",
    "en": "Hifumi",
    "dev": "Hihumi",
-   "path": "hifumi"
+   "path": "hifumi",
+   "role": "striker"
   },
   "10004": {
    "jp": "ヒナ",
    "en": "Hina",
    "dev": "Hina",
-   "path": "hina"
+   "path": "hina",
+   "role": "striker"
   },
   "10005": {
    "jp": "ホシノ",
    "en": "Hoshino",
    "dev": "Hoshino",
-   "path": "hoshino"
+   "path": "hoshino",
+   "role": "striker"
   },
   "10006": {
    "jp": "イオリ",
    "en": "Iori",
    "dev": "Iori",
-   "path": "iori"
+   "path": "iori",
+   "role": "striker"
   },
   "10007": {
    "jp": "マキ",
    "en": "Maki",
    "dev": "Maki",
-   "path": "maki"
+   "path": "maki",
+   "role": "striker"
   },
   "10008": {
    "jp": "ネル",
    "en": "Neru",
    "dev": "Neru",
-   "path": "neru"
+   "path": "neru",
+   "role": "striker"
   },
   "10009": {
    "jp": "イズミ",
    "en": "Izumi",
    "dev": "Izumi",
-   "path": "izumi"
+   "path": "izumi",
+   "role": "striker"
   },
   "10010": {
    "jp": "シロコ",
    "en": "Shiroko",
    "dev": "Shiroko",
-   "path": "shiroko"
+   "path": "shiroko",
+   "role": "striker"
   },
   "10011": {
    "jp": "シュン",
    "en": "Shun",
    "dev": "Shun",
-   "path": "shun"
+   "path": "shun",
+   "role": "striker"
   },
   "10012": {
    "jp": "スミレ",
    "en": "Sumire",
    "dev": "Sumire",
-   "path": "sumire"
+   "path": "sumire",
+   "role": "striker"
   },
   "10013": {
    "jp": "ツルギ",
    "en": "Tsurugi",
    "dev": "Tsurugi",
-   "path": "tsurugi"
+   "path": "tsurugi",
+   "role": "striker"
   },
   "10014": {
    "jp": "イズナ",
    "en": "Izuna",
    "dev": "Izuna",
-   "path": "izuna"
+   "path": "izuna",
+   "role": "striker"
   },
   "10015": {
    "jp": "アリス",
    "en": "Aris",
    "dev": "Aris",
-   "path": "aris"
+   "path": "aris",
+   "role": "striker"
   },
   "10016": {
    "jp": "ミドリ",
    "en": "Midori",
    "dev": "Midori",
-   "path": "midori"
+   "path": "midori",
+   "role": "striker"
   },
   "10017": {
    "jp": "チェリノ",
    "en": "Cherino",
    "dev": "Cherino",
-   "path": "cherino"
+   "path": "cherino",
+   "role": "striker"
   },
   "10018": {
    "jp": "ユズ",
    "en": "Yuzu",
    "dev": "Yuzu",
-   "path": "yuzu"
+   "path": "yuzu",
+   "role": "striker"
   },
   "10019": {
    "jp": "アズサ",
    "en": "Azusa",
    "dev": "CH0056",
-   "path": "azusa"
+   "path": "azusa",
+   "role": "striker"
   },
   "10020": {
    "jp": "コハル",
    "en": "Koharu",
    "dev": "CH0057",
-   "path": "koharu"
+   "path": "koharu",
+   "role": "striker"
   },
   "10021": {
    "jp": "アズサ（水着）",
    "en": "Azusa (Swimsuit)",
    "dev": "CH0059",
-   "path": "azusa_swimsuit"
+   "path": "azusa_swimsuit",
+   "role": "striker"
   },
   "10022": {
    "jp": "ヒナ（水着）",
    "en": "Hina (Swimsuit)",
    "dev": "CH0063",
-   "path": "hina_swimsuit"
+   "path": "hina_swimsuit",
+   "role": "striker"
   },
   "10023": {
    "jp": "イオリ（水着）",
    "en": "Iori (Swimsuit)",
    "dev": "CH0064",
-   "path": "iori_swimsuit"
+   "path": "iori_swimsuit",
+   "role": "striker"
   },
   "10024": {
    "jp": "シロコ（ライディング）",
    "en": "Shiroko (Cycling)",
    "dev": "CH0065",
-   "path": "shiroko_cycling"
+   "path": "shiroko_cycling",
+   "role": "striker"
   },
   "10025": {
    "jp": "シュン（幼女）",
    "en": "Shun (Small)",
    "dev": "CH0066",
-   "path": "shun_small"
+   "path": "shun_small",
+   "role": "striker"
   },
   "10026": {
    "jp": "ネル（バニーガール）",
    "en": "Neru (Bunny)",
    "dev": "CH0101",
-   "path": "neru_bunnygirl"
+   "path": "neru_bunnygirl",
+   "role": "striker"
   },
   "10027": {
    "jp": "カリン（バニーガール）",
    "en": "Karin (Bunny)",
    "dev": "CH0100",
-   "path": "karin_bunnygirl"
+   "path": "karin_bunnygirl",
+   "role": "striker"
   },
   "10028": {
    "jp": "アスナ（バニーガール）",
    "en": "Asuna (Bunny)",
    "dev": "CH0098",
-   "path": "asuna_bunnygirl"
+   "path": "asuna_bunnygirl",
+   "role": "striker"
   },
   "10029": {
    "jp": "ナツ",
    "en": "Natsu",
    "dev": "CH0155",
-   "path": "natsu"
+   "path": "natsu",
+   "role": "striker"
   },
   "10030": {
    "jp": "チナツ（温泉）",
    "en": "Chinatsu (Hot Spring)",
    "dev": "CH0163",
-   "path": "chinatsu_onsen"
+   "path": "chinatsu_onsen",
+   "role": "striker"
   },
   "10031": {
    "jp": "アル（正月）",
    "en": "Aru (New Year)",
    "dev": "CH0084",
-   "path": "aru_newyear"
+   "path": "aru_newyear",
+   "role": "striker"
   },
   "10032": {
    "jp": "ムツキ（正月）",
    "en": "Mutsuki (New Year)",
    "dev": "CH0085",
-   "path": "mutsuki_newyear"
+   "path": "mutsuki_newyear",
+   "role": "striker"
   },
   "10033": {
    "jp": "ワカモ",
    "en": "Wakamo",
    "dev": "CH0111",
-   "path": "wakamo"
+   "path": "wakamo",
+   "role": "striker"
   },
   "10034": {
    "jp": "ミモリ",
    "en": "Mimori",
    "dev": "CH0115",
-   "path": "mimori"
+   "path": "mimori",
+   "role": "striker"
   },
   "10035": {
    "jp": "ウイ",
    "en": "Ui",
    "dev": "CH0169",
-   "path": "ui"
+   "path": "ui",
+   "role": "striker"
   },
   "10036": {
    "jp": "ヒナタ",
    "en": "Hinata",
    "dev": "CH0073",
-   "path": "hinata"
+   "path": "hinata",
+   "role": "striker"
   },
   "10037": {
    "jp": "マリナ",
    "en": "Marina",
    "dev": "CH0119",
-   "path": "marina"
+   "path": "marina",
+   "role": "striker"
   },
   "10038": {
    "jp": "ミヤコ",
    "en": "Miyako",
    "dev": "CH0142",
-   "path": "miyako"
+   "path": "miyako",
+   "role": "striker"
   },
   "10039": {
    "jp": "ミユ",
    "en": "Miyu",
    "dev": "CH0145",
-   "path": "miyu"
+   "path": "miyu",
+   "role": "striker"
   },
   "10040": {
    "jp": "ツクヨ",
    "en": "Tsukuyo",
    "dev": "CH0114",
-   "path": "tsukuyo"
+   "path": "tsukuyo",
+   "role": "striker"
   },
   "10041": {
    "jp": "ミサキ",
    "en": "Misaki",
    "dev": "CH0105",
-   "path": "misaki"
+   "path": "misaki",
+   "role": "striker"
   },
   "10042": {
    "jp": "アツコ",
    "en": "Atsuko",
    "dev": "CH0104",
-   "path": "atsuko"
+   "path": "atsuko",
+   "role": "striker"
   },
   "10043": {
    "jp": "ワカモ（水着）",
    "en": "Wakamo (Swimsuit)",
    "dev": "CH0175",
-   "path": "wakamo_swimsuit"
+   "path": "wakamo_swimsuit",
+   "role": "striker"
   },
   "10044": {
    "jp": "ノノミ（水着）",
    "en": "Nonomi (Swimsuit)",
    "dev": "CH0092",
-   "path": "nonomi_swimsuit"
+   "path": "nonomi_swimsuit",
+   "role": "striker"
   },
   "10045": {
    "jp": "ホシノ（水着）",
    "en": "Hoshino (Swimsuit)",
    "dev": "CH0091",
-   "path": "hoshino_swimsuit"
+   "path": "hoshino_swimsuit",
+   "role": "striker"
   },
   "10046": {
    "jp": "イズナ（水着）",
    "en": "Izuna (Swimsuit)",
    "dev": "CH0179",
-   "path": "izuna_swimsuit"
+   "path": "izuna_swimsuit",
+   "role": "striker"
   },
   "10047": {
    "jp": "チセ（水着）",
    "en": "Chise (Swimsuit)",
    "dev": "CH0178",
-   "path": "chise_swimsuit"
+   "path": "chise_swimsuit",
+   "role": "striker"
   },
   "10048": {
    "jp": "サオリ",
    "en": "Saori",
    "dev": "CH0103",
-   "path": "saori"
+   "path": "saori",
+   "role": "striker"
   },
   "10049": {
    "jp": "カズサ",
    "en": "Kazusa",
    "dev": "CH0075",
-   "path": "kazusa"
+   "path": "kazusa",
+   "role": "striker"
   },
   "10050": {
    "jp": "ココナ",
    "en": "Kokona",
    "dev": "CH0137",
-   "path": "kokona"
+   "path": "kokona",
+   "role": "striker"
   },
   "10051": {
    "jp": "ウタハ（応援団）",
    "en": "Utaha (Cheer Squad)",
    "dev": "CH0182",
-   "path": "utaha_cheerleader"
+   "path": "utaha_cheerleader",
+   "role": "striker"
   },
   "10052": {
    "jp": "ノア",
    "en": "Noa",
    "dev": "CH0095",
-   "path": "noa"
+   "path": "noa",
+   "role": "striker"
   },
   "10053": {
    "jp": "ユウカ（体操服）",
    "en": "Yuuka (Track)",
    "dev": "CH0184",
-   "path": "yuuka_track"
+   "path": "yuuka_track",
+   "role": "striker"
   },
   "10054": {
    "jp": "マリー（体操服）",
    "en": "Mari (Track)",
    "dev": "CH0186",
-   "path": "mari_track"
+   "path": "mari_track",
+   "role": "striker"
   },
   "10055": {
    "jp": "シグレ",
    "en": "Shigure",
    "dev": "CH0122",
-   "path": "shigure"
+   "path": "shigure",
+   "role": "striker"
   },
   "10056": {
    "jp": "セリナ（クリスマス）",
    "en": "Serina (Christmas)",
    "dev": "CH0194",
-   "path": "serina_christmas"
+   "path": "serina_christmas",
+   "role": "striker"
   },
   "10057": {
    "jp": "ハルナ（正月）",
    "en": "Haruna (New Year)",
    "dev": "CH0191",
-   "path": "haruna_newyear"
+   "path": "haruna_newyear",
+   "role": "striker"
   },
   "10058": {
    "jp": "ミネ",
    "en": "Mine",
    "dev": "CH0152",
-   "path": "mine"
+   "path": "mine",
+   "role": "striker"
   },
   "10059": {
    "jp": "ミカ",
    "en": "Mika",
    "dev": "CH0069",
-   "path": "mika"
+   "path": "mika",
+   "role": "striker"
   },
   "10060": {
    "jp": "メグ",
    "en": "Megu",
    "dev": "CH0088",
-   "path": "megu"
+   "path": "megu",
+   "role": "striker"
   },
   "10061": {
    "jp": "サクラコ",
    "en": "Sakurako",
    "dev": "CH0067",
-   "path": "sakurako"
+   "path": "sakurako",
+   "role": "striker"
   },
   "10062": {
    "jp": "トキ",
    "en": "Toki",
    "dev": "CH0187",
-   "path": "toki"
+   "path": "toki",
+   "role": "striker"
   },
   "10063": {
    "jp": "コユキ",
    "en": "Koyuki",
    "dev": "CH0198",
-   "path": "koyuki"
+   "path": "koyuki",
+   "role": "striker"
   },
   "10064": {
    "jp": "カヨコ（正月）",
    "en": "Kayoko (New Year)",
    "dev": "CH0086",
-   "path": "kayoko_newyear"
+   "path": "kayoko_newyear",
+   "role": "striker"
   },
   "10065": {
    "jp": "カホ",
    "en": "Kaho",
    "dev": "CH0107",
-   "path": "kaho"
+   "path": "kaho",
+   "role": "striker"
   },
   "10066": {
    "jp": "アリス（メイド）",
    "en": "Aris (Maid)",
    "dev": "CH0200",
-   "path": "aris_maid"
+   "path": "aris_maid",
+   "role": "striker"
   },
   "10067": {
    "jp": "トキ（バニーガール）",
    "en": "Toki (Bunny)",
    "dev": "CH0211",
-   "path": "toki_bunnygirl"
+   "path": "toki_bunnygirl",
+   "role": "striker"
   },
   "10068": {
    "jp": "レイサ",
    "en": "Reisa",
    "dev": "CH0167",
-   "path": "reisa"
+   "path": "reisa",
+   "role": "striker"
   },
   "10069": {
    "jp": "ルミ",
    "en": "Rumi",
    "dev": "CH0135",
-   "path": "rumi"
+   "path": "rumi",
+   "role": "striker"
   },
   "10070": {
    "jp": "ミナ",
    "en": "Mina",
    "dev": "CH0138",
-   "path": "mina"
+   "path": "mina",
+   "role": "striker"
   },
   "10071": {
    "jp": "ミヤコ（水着）",
    "en": "Miyako (Swimsuit)",
    "dev": "CH0215",
-   "path": "miyako_swimsuit"
+   "path": "miyako_swimsuit",
+   "role": "striker"
   },
   "10072": {
    "jp": "サキ（水着）",
    "en": "Saki (Swimsuit)",
    "dev": "CH0217",
-   "path": "saki_swimsuit"
+   "path": "saki_swimsuit",
+   "role": "striker"
   },
   "10073": {
    "jp": "ウイ（水着）",
    "en": "Ui (Swimsuit)",
    "dev": "CH0204",
-   "path": "ui_swimsuit"
+   "path": "ui_swimsuit",
+   "role": "striker"
   },
   "10074": {
    "jp": "ハナコ（水着）",
    "en": "Hanako (Swimsuit)",
    "dev": "CH0209",
-   "path": "hanako_swimsuit"
+   "path": "hanako_swimsuit",
+   "role": "striker"
   },
   "10075": {
    "jp": "メル",
    "en": "Meru",
    "dev": "CH0124",
-   "path": "meru"
+   "path": "meru",
+   "role": "striker"
   },
   "10076": {
    "jp": "コトリ（応援団）",
    "en": "Kotori (Cheer Squad)",
    "dev": "CH0185",
-   "path": "kotori_cheerleader"
+   "path": "kotori_cheerleader",
+   "role": "striker"
   },
   "10077": {
    "jp": "イチカ",
    "en": "Ichika",
    "dev": "CH0071",
-   "path": "ichika"
+   "path": "ichika",
+   "role": "striker"
   },
   "10078": {
    "jp": "カスミ",
    "en": "Kasumi",
    "dev": "CH0089",
-   "path": "kasumi"
+   "path": "kasumi",
+   "role": "striker"
   },
   "10079": {
    "jp": "御坂美琴",
    "en": "Misaka Mikoto",
    "dev": "CH9998",
-   "path": "misaka_mikoto"
+   "path": "misaka_mikoto",
+   "role": "striker"
   },
   "10080": {
    "jp": "食蜂操祈",
    "en": "Shokuhou Misaki",
    "dev": "CH9997",
-   "path": "shokuhou_misaki"
+   "path": "shokuhou_misaki",
+   "role": "striker"
   },
   "10081": {
    "jp": "ユカリ",
    "en": "Yukari",
    "dev": "CH0161",
-   "path": "yukari"
+   "path": "yukari",
+   "role": "striker"
   },
   "10082": {
    "jp": "レンゲ",
    "en": "Renge",
    "dev": "CH0224",
-   "path": "renge"
+   "path": "renge",
+   "role": "striker"
   },
   "10083": {
    "jp": "キキョウ",
    "en": "Kikyou",
    "dev": "CH0225",
-   "path": "kikyou"
+   "path": "kikyou",
+   "role": "striker"
   },
   "10084": {
    "jp": "コタマ（キャンプ）",
    "en": "Kotama (Camp)",
    "dev": "CH0232",
-   "path": "kotama_camp"
+   "path": "kotama_camp",
+   "role": "striker"
   },
   "10085": {
    "jp": "ハレ（キャンプ）",
    "en": "Hare (Camp)",
    "dev": "CH0233",
-   "path": "hare_camp"
+   "path": "hare_camp",
+   "role": "striker"
   },
   "10086": {
    "jp": "ヒナ（ドレス）",
    "en": "Hina (Dress)",
    "dev": "CH0230",
-   "path": "hina_dress"
+   "path": "hina_dress",
+   "role": "striker"
   },
   "10087": {
    "jp": "アコ（ドレス）",
    "en": "Ako (Dress)",
    "dev": "CH0231",
-   "path": "ako_dress"
+   "path": "ako_dress",
+   "role": "striker"
   },
   "10088": {
    "jp": "カヨコ（ドレス）",
    "en": "Kayoko (Dress)",
    "dev": "CH0239",
-   "path": "kayoko_dress"
+   "path": "kayoko_dress",
+   "role": "striker"
   },
   "10089": {
    "jp": "アル（ドレス）",
    "en": "Aru (Dress)",
    "dev": "CH0240",
-   "path": "aru_dress"
+   "path": "aru_dress",
+   "role": "striker"
   },
   "10090": {
    "jp": "ウミカ",
    "en": "Umika",
    "dev": "CH0110",
-   "path": "umika"
+   "path": "umika",
+   "role": "striker"
   },
   "10091": {
    "jp": "カズサ（バンド）",
    "en": "Kazusa (Band)",
    "dev": "CH0250",
-   "path": "kazusa_band"
+   "path": "kazusa_band",
+   "role": "striker"
   },
   "10092": {
    "jp": "ヨシミ（バンド）",
    "en": "Yoshimi (Band)",
    "dev": "CH0220",
-   "path": "yoshimi_band"
+   "path": "yoshimi_band",
+   "role": "striker"
   },
   "10093": {
    "jp": "キララ",
    "en": "Kirara",
    "dev": "CH0136",
-   "path": "kirara"
+   "path": "kirara",
+   "role": "striker"
   },
   "10094": {
    "jp": "モモイ（メイド）",
    "en": "Momoi (Maid)",
    "dev": "CH0201",
-   "path": "momoi_maid"
+   "path": "momoi_maid",
+   "role": "striker"
   },
   "10095": {
    "jp": "ミドリ（メイド）",
    "en": "Midori (Maid)",
    "dev": "CH0202",
-   "path": "midori_maid"
+   "path": "midori_maid",
+   "role": "striker"
   },
   "10096": {
    "jp": "カンナ（水着）",
    "en": "Kanna (Swimsuit)",
    "dev": "CH0260",
-   "path": "kanna_swimsuit"
+   "path": "kanna_swimsuit",
+   "role": "striker"
   },
   "10097": {
    "jp": "モエ（水着）",
    "en": "Moe (Swimsuit)",
    "dev": "CH0216",
-   "path": "moe_swimsuit"
+   "path": "moe_swimsuit",
+   "role": "striker"
   },
   "10098": {
    "jp": "ホシノ（臨戦）",
    "en": "Hoshino (Armed)",
    "dev": "CH0258_02",
-   "path": "hoshino_battle_tank"
+   "path": "hoshino_battle_tank",
+   "role": "striker"
   },
   "10099": {
    "jp": "ホシノ（臨戦）",
    "en": "Hoshino (Armed)",
    "dev": "CH0258_01",
-   "path": "hoshino_battle_dealer"
+   "path": "hoshino_battle_dealer",
+   "role": "striker"
   },
   "10100": {
    "jp": "シロコ＊テラー",
    "en": "Shiroko*Terror",
    "dev": "CH0263",
-   "path": "shiroko_terror"
+   "path": "shiroko_terror",
+   "role": "striker"
   },
   "10101": {
    "jp": "サオリ（水着）",
    "en": "Saori (Swimsuit)",
    "dev": "CH0266",
-   "path": "saori_swimsuit"
+   "path": "saori_swimsuit",
+   "role": "striker"
   },
   "10102": {
    "jp": "ヒヨリ（水着）",
    "en": "Hiyori (Swimsuit)",
    "dev": "CH0269",
-   "path": "hiyori_swimsuit"
+   "path": "hiyori_swimsuit",
+   "role": "striker"
   },
   "10103": {
    "jp": "マリナ（チーパオ）",
    "en": "Marina (Qipao)",
    "dev": "CH0270",
-   "path": "marina_qipao"
+   "path": "marina_qipao",
+   "role": "striker"
   },
   "10104": {
    "jp": "レイジョ",
    "en": "Reijo",
    "dev": "CH0134",
-   "path": "reijo"
+   "path": "reijo",
+   "role": "striker"
   },
   "10105": {
    "jp": "マリー（アイドル）",
    "en": "Mari (Pop Idol)",
    "dev": "CH0273",
-   "path": "mari_idol"
+   "path": "mari_idol",
+   "role": "striker"
   },
   "10106": {
    "jp": "サクラコ（アイドル）",
    "en": "Sakurako (Pop Idol)",
    "dev": "CH0274",
-   "path": "sakurako_idol"
+   "path": "sakurako_idol",
+   "role": "striker"
   },
   "10107": {
    "jp": "チアキ",
    "en": "Chiaki",
    "dev": "CH0238",
-   "path": "chiaki"
+   "path": "chiaki",
+   "role": "striker"
   },
   "10108": {
    "jp": "ユウカ（パジャマ）",
    "en": "Yuuka (Pajamas)",
    "dev": "CH0284",
-   "path": "yuuka_pajama"
+   "path": "yuuka_pajama",
+   "role": "striker"
   },
   "10109": {
    "jp": "ノア（パジャマ）",
    "en": "Noa (Pajamas)",
    "dev": "CH0285",
-   "path": "noa_pajama"
+   "path": "noa_pajama",
+   "role": "striker"
   },
   "10110": {
    "jp": "セイア",
    "en": "Seia",
    "dev": "CH0070",
-   "path": "seia"
+   "path": "seia",
+   "role": "striker"
   },
   "10111": {
    "jp": "ネル（制服）",
    "en": "Neru (School)",
    "dev": "CH0280",
-   "path": "neru_uniform"
+   "path": "neru_uniform",
+   "role": "striker"
   },
   "10112": {
    "jp": "アスナ（制服）",
    "en": "Asuna (School)",
    "dev": "CH0281",
-   "path": "asuna_uniform"
+   "path": "asuna_uniform",
+   "role": "striker"
   },
   "10113": {
    "jp": "セナ（私服）",
    "en": "Sena (Casual)",
    "dev": "CH0082",
-   "path": "sena_casual"
+   "path": "sena_casual",
+   "role": "striker"
   },
   "10114": {
    "jp": "ジュリ（アルバイト）",
    "en": "Juri (Part-Timer)",
    "dev": "CH0286",
-   "path": "juri_parttime"
+   "path": "juri_parttime",
+   "role": "striker"
   },
   "10115": {
    "jp": "レイ",
    "en": "Rei",
    "dev": "CH0245",
-   "path": "rei"
+   "path": "rei",
+   "role": "striker"
   },
   "10116": {
    "jp": "サオリ（ドレス）",
    "en": "Saori (Dress)",
    "dev": "CH0259",
-   "path": "saori_dress"
+   "path": "saori_dress",
+   "role": "striker"
   },
   "10117": {
    "jp": "ヒカリ",
    "en": "Hikari",
    "dev": "CH0242",
-   "path": "hikari"
+   "path": "hikari",
+   "role": "striker"
   },
   "10118": {
    "jp": "ノゾミ",
    "en": "Nozomi",
    "dev": "CH0243",
-   "path": "nozomi"
+   "path": "nozomi",
+   "role": "striker"
   },
   "10119": {
    "jp": "ナグサ",
    "en": "Nagusa",
    "dev": "CH0222",
-   "path": "nagusa"
+   "path": "nagusa",
+   "role": "striker"
   },
   "10120": {
    "jp": "ナツ（バンド）",
    "en": "Natsu (Band)",
    "dev": "CH0221",
-   "path": "natsu_band"
+   "path": "natsu_band",
+   "role": "striker"
   },
   "10121": {
    "jp": "ユカリ（水着）",
    "en": "Yukari (Swimsuit)",
    "dev": "CH0301",
-   "path": "yukari_swimsuit"
+   "path": "yukari_swimsuit",
+   "role": "striker"
   },
   "10122": {
    "jp": "ミカ（水着）",
    "en": "Mika (Swimsuit)",
    "dev": "CH0294",
-   "path": "mika_swimsuit"
+   "path": "mika_swimsuit",
+   "role": "striker"
   },
   "10123": {
    "jp": "セイア（水着）",
    "en": "Seia (Swimsuit)",
    "dev": "CH0295",
-   "path": "seia_swimsuit"
+   "path": "seia_swimsuit",
+   "role": "striker"
   },
   "10124": {
    "jp": "ハスミ（水着）",
    "en": "Hasumi (Swimsuit)",
    "dev": "CH0291",
-   "path": "hasumi_swimsuit"
+   "path": "hasumi_swimsuit",
+   "role": "striker"
   },
   "10125": {
    "jp": "エリ",
    "en": "Eri",
    "dev": "CH0304",
-   "path": "eri"
+   "path": "eri",
+   "role": "striker"
   },
   "10126": {
    "jp": "カノエ",
    "en": "Kanoe",
    "dev": "CH0306",
-   "path": "kanoe"
+   "path": "kanoe",
+   "role": "striker"
   },
   "10127": {
    "jp": "ミヨ",
    "en": "Miyo",
    "dev": "CH0317",
-   "path": "miyo"
+   "path": "miyo",
+   "role": "striker"
   },
   "10128": {
    "jp": "フユ",
    "en": "Fuyu",
    "dev": "CH0318",
-   "path": "fuyu"
+   "path": "fuyu",
+   "role": "striker"
   },
   "10129": {
    "jp": "スズミ（マジカル）",
    "en": "Suzumi (Magical)",
    "dev": "CH0325",
-   "path": "suzumi_magical"
+   "path": "suzumi_magical",
+   "role": "striker"
   },
   "10130": {
    "jp": "スバル",
    "en": "Subaru",
    "dev": "CH0309",
-   "path": "subaru"
+   "path": "subaru",
+   "role": "striker"
   },
   "10131": {
    "jp": "タカネ",
    "en": "Takane",
    "dev": "CH0229",
-   "path": "takane"
+   "path": "takane",
+   "role": "striker"
   },
   "10132": {
    "jp": "ツクヨ（ドレス）",
    "en": "Tsukuyo (Dress)",
    "dev": "CH0297",
-   "path": "tsukuyo_dress"
+   "path": "tsukuyo_dress",
+   "role": "striker"
   },
   "10133": {
    "jp": "リオ（臨戦）",
    "en": "Rio (Armed)",
    "dev": "CH0331",
-   "path": "rio_battle"
+   "path": "rio_battle",
+   "role": "striker"
   },
   "10134": {
    "jp": "アリス（臨戦）",
    "en": "Aris (Armed)",
    "dev": "CH0334",
-   "path": "aris_battle"
+   "path": "aris_battle",
+   "role": "striker"
   },
   "10135": {
    "jp": "ケイ",
    "en": "Kei",
    "dev": "CH0335",
-   "path": "kei"
+   "path": "kei",
+   "role": "striker"
   },
   "10136": {
    "jp": "エイミ（臨戦）",
    "en": "Eimi (Armed)",
    "dev": "CH0337",
-   "path": "eimi_battle"
+   "path": "eimi_battle",
+   "role": "striker"
   },
   "10137": {
    "jp": "コノカ",
    "en": "Konoka",
    "dev": "CH0264",
-   "path": "konoka"
+   "path": "konoka",
+   "role": "striker"
   },
   "10138": {
    "jp": "レナ",
    "en": "Rena",
    "dev": "CH0305",
-   "path": "rena"
+   "path": "rena",
+   "role": "striker"
   },
   "10139": {
    "jp": "ニコ",
    "en": "Niko",
    "dev": "CH0172",
-   "path": "niko"
+   "path": "niko",
+   "role": "striker"
   },
   "10140": {
    "jp": "クルミ",
    "en": "Kurumi",
    "dev": "CH0173",
-   "path": "kurumi"
+   "path": "kurumi",
+   "role": "striker"
   },
   "10141": {
    "jp": "ハルカ（ドレス）",
    "en": "Haruka (Dress)",
    "dev": "CH0247",
-   "path": "haruka_dress"
+   "path": "haruka_dress",
+   "role": "striker"
   },
   "10142": {
    "jp": "ナグサ（水着）",
    "en": "Nagusa (Swimsuit)",
    "dev": "CH0303",
-   "path": "nagusa_swimsuit"
+   "path": "nagusa_swimsuit",
+   "role": "striker"
   },
   "10143": {
    "jp": "シュン（水着）",
    "en": "Shun (Swimsuit)",
    "dev": "CH0355_01",
-   "path": "shun_swimsuit"
+   "path": "shun_swimsuit",
+   "role": "striker"
   },
   "10144": {
    "jp": "シュン（水着）",
    "en": "Shun (Swimsuit)",
    "dev": "CH0355_02",
-   "path": "shunling_swimsuit"
+   "path": "shunling_swimsuit",
+   "role": "striker"
   },
   "10145": {
    "jp": "キサキ（水着）",
    "en": "Kisaki (Swimsuit)",
    "dev": "CH0356",
-   "path": "kisaki_swimsuit"
+   "path": "kisaki_swimsuit",
+   "role": "striker"
   },
   "13000": {
    "jp": "アカネ",
    "en": "Akane",
    "dev": "Akane",
-   "path": "akane"
+   "path": "akane",
+   "role": "striker"
   },
   "13001": {
    "jp": "チセ",
    "en": "Chise",
    "dev": "Chise",
-   "path": "chise"
+   "path": "chise",
+   "role": "striker"
   },
   "13002": {
    "jp": "アカリ",
    "en": "Akari",
    "dev": "Akari",
-   "path": "akari"
+   "path": "akari",
+   "role": "striker"
   },
   "13003": {
    "jp": "ハスミ",
    "en": "Hasumi",
    "dev": "Hasumi",
-   "path": "hasumi"
+   "path": "hasumi",
+   "role": "striker"
   },
   "13004": {
    "jp": "ノノミ",
    "en": "Nonomi",
    "dev": "Nonomi",
-   "path": "nonomi"
+   "path": "nonomi",
+   "role": "striker"
   },
   "13005": {
    "jp": "カヨコ",
    "en": "Kayoko",
    "dev": "Kayoko",
-   "path": "kayoko"
+   "path": "kayoko",
+   "role": "striker"
   },
   "13006": {
    "jp": "ムツキ",
    "en": "Mutsuki",
    "dev": "Mutsuki",
-   "path": "mutsuki"
+   "path": "mutsuki",
+   "role": "striker"
   },
   "13007": {
    "jp": "ジュンコ",
    "en": "Junko",
    "dev": "Zunko",
-   "path": "junko"
+   "path": "junko",
+   "role": "striker"
   },
   "13008": {
    "jp": "セリカ",
    "en": "Serika",
    "dev": "Serika",
-   "path": "serika"
+   "path": "serika",
+   "role": "striker"
   },
   "13009": {
    "jp": "ツバキ",
    "en": "Tsubaki",
    "dev": "Tsubaki",
-   "path": "tsubaki"
+   "path": "tsubaki",
+   "role": "striker"
   },
   "13010": {
    "jp": "ユウカ",
    "en": "Yuuka",
    "dev": "Yuuka",
-   "path": "yuuka"
+   "path": "yuuka",
+   "role": "striker"
   },
   "13011": {
    "jp": "モモイ",
    "en": "Momoi",
    "dev": "Momoi",
-   "path": "momoi"
+   "path": "momoi",
+   "role": "striker"
   },
   "13012": {
    "jp": "キリノ",
    "en": "Kirino",
    "dev": "CH0140",
-   "path": "kirino"
+   "path": "kirino",
+   "role": "striker"
   },
   "13013": {
    "jp": "モミジ",
    "en": "Momiji",
    "dev": "CH0126",
-   "path": "momiji"
+   "path": "momiji",
+   "role": "striker"
   },
   "13014": {
    "jp": "レンゲ（水着）",
    "en": "Renge (Swimsuit)",
    "dev": "CH0302",
-   "path": "renge_swimsuit"
+   "path": "renge_swimsuit",
+   "role": "striker"
   },
   "16000": {
    "jp": "ハルカ",
    "en": "Haruka",
    "dev": "Haruka",
-   "path": "haruka"
+   "path": "haruka",
+   "role": "striker"
   },
   "16001": {
    "jp": "アスナ",
    "en": "Asuna",
    "dev": "Asuna",
-   "path": "asuna"
+   "path": "asuna",
+   "role": "striker"
   },
   "16002": {
    "jp": "コトリ",
    "en": "Kotori",
    "dev": "Kotori",
-   "path": "kotori"
+   "path": "kotori",
+   "role": "striker"
   },
   "16003": {
    "jp": "スズミ",
    "en": "Suzumi",
    "dev": "Suzumi",
-   "path": "suzumi"
+   "path": "suzumi",
+   "role": "striker"
   },
   "16004": {
    "jp": "フィーナ",
    "en": "Pina",
    "dev": "Pina",
-   "path": "pina"
+   "path": "pina",
+   "role": "striker"
   },
   "16005": {
    "jp": "ツルギ（水着）",
    "en": "Tsurugi (Swimsuit)",
    "dev": "CH0060",
-   "path": "tsurugi_swimsuit"
+   "path": "tsurugi_swimsuit",
+   "role": "striker"
   },
   "16006": {
    "jp": "イズミ（水着）",
    "en": "Izumi (Swimsuit)",
    "dev": "CH0062",
-   "path": "izumi_swimsuit"
+   "path": "izumi_swimsuit",
+   "role": "striker"
   },
   "16007": {
    "jp": "トモエ",
    "en": "Tomoe",
    "dev": "CH0120",
-   "path": "tomoe"
+   "path": "tomoe",
+   "role": "striker"
   },
   "16008": {
    "jp": "フブキ",
    "en": "Fubuki",
    "dev": "CH0141",
-   "path": "fubuki"
+   "path": "fubuki",
+   "role": "striker"
   },
   "16009": {
    "jp": "ミチル",
    "en": "Michiru",
    "dev": "CH0113",
-   "path": "michiru"
+   "path": "michiru",
+   "role": "striker"
   },
   "16010": {
    "jp": "ヒビキ（応援団）",
    "en": "Hibiki (Cheer Squad)",
    "dev": "CH0181",
-   "path": "hibiki_cheerleader"
+   "path": "hibiki_cheerleader",
+   "role": "striker"
   },
   "16011": {
    "jp": "ハスミ（体操服）",
    "en": "Hasumi (Track)",
    "dev": "CH0190",
-   "path": "hasumi_track"
+   "path": "hasumi_track",
+   "role": "striker"
   },
   "16012": {
    "jp": "ジュンコ（正月）",
    "en": "Junko (New Year)",
    "dev": "CH0192",
-   "path": "junko_newyear"
+   "path": "junko_newyear",
+   "role": "striker"
   },
   "16013": {
    "jp": "コハル（水着）",
    "en": "Koharu (Swimsuit)",
    "dev": "CH0205",
-   "path": "koharu_swimsuit"
+   "path": "koharu_swimsuit",
+   "role": "striker"
   },
   "16014": {
    "jp": "イブキ",
    "en": "Ibuki",
    "dev": "CH0077",
-   "path": "ibuki"
+   "path": "ibuki",
+   "role": "striker"
   },
   "16015": {
    "jp": "アイリ（バンド）",
    "en": "Airi (Band)",
    "dev": "CH0251",
-   "path": "airi_band"
+   "path": "airi_band",
+   "role": "striker"
   },
   "16016": {
    "jp": "ミネ（アイドル）",
    "en": "Mine (Pop Idol)",
    "dev": "CH0275",
-   "path": "mine_idol"
+   "path": "mine_idol",
+   "role": "striker"
   },
   "16017": {
    "jp": "アオバ",
    "en": "Aoba",
    "dev": "CH0288",
-   "path": "aoba"
+   "path": "aoba",
+   "role": "striker"
   },
   "16018": {
    "jp": "ラブ",
    "en": "Rabu",
    "dev": "CH0166",
-   "path": "rabu"
+   "path": "rabu",
+   "role": "striker"
   },
   "16019": {
    "jp": "トキ（臨戦）",
    "en": "Toki (Armed)",
    "dev": "CH0333",
-   "path": "toki_battle"
+   "path": "toki_battle",
+   "role": "striker"
   },
   "16020": {
    "jp": "オトギ",
    "en": "Otogi",
    "dev": "CH0174",
-   "path": "otogi"
+   "path": "otogi",
+   "role": "striker"
   },
   "20000": {
    "jp": "ヒビキ",
    "en": "Hibiki",
    "dev": "Hibiki",
-   "path": "hibiki"
+   "path": "hibiki",
+   "role": "special"
   },
   "20001": {
    "jp": "カリン",
    "en": "Karin",
    "dev": "Karin",
-   "path": "karin"
+   "path": "karin",
+   "role": "special"
   },
   "20002": {
    "jp": "サヤ",
    "en": "Saya",
    "dev": "Saya",
-   "path": "saya"
+   "path": "saya",
+   "role": "special"
   },
   "20003": {
    "jp": "マシロ",
    "en": "Mashiro",
    "dev": "Mashiro",
-   "path": "mashiro"
+   "path": "mashiro",
+   "role": "special"
   },
   "20004": {
    "jp": "マシロ（水着）",
    "en": "Mashiro (Swimsuit)",
    "dev": "CH0061",
-   "path": "mashiro_swimsuit"
+   "path": "mashiro_swimsuit",
+   "role": "special"
   },
   "20005": {
    "jp": "ヒフミ（水着）",
    "en": "Hifumi (Swimsuit)",
    "dev": "CH0058",
-   "path": "hifumi_swimsuit"
+   "path": "hifumi_swimsuit",
+   "role": "special"
   },
   "20006": {
    "jp": "サヤ（私服）",
    "en": "Saya (Casual)",
    "dev": "CH0133",
-   "path": "saya_casual"
+   "path": "saya_casual",
+   "role": "special"
   },
   "20007": {
    "jp": "初音ミク",
    "en": "Hatsune Miku",
    "dev": "CH9999",
-   "path": "hatsune_miku"
+   "path": "hatsune_miku",
+   "role": "special"
   },
   "20008": {
    "jp": "アコ",
    "en": "Ako",
    "dev": "CH0083",
-   "path": "ako"
+   "path": "ako",
+   "role": "special"
   },
   "20009": {
    "jp": "チェリノ（温泉）",
    "en": "Cherino (Hot Spring)",
    "dev": "CH0164",
-   "path": "cherino_onsen"
+   "path": "cherino_onsen",
+   "role": "special"
   },
   "20010": {
    "jp": "ノドカ（温泉）",
    "en": "Nodoka (Hot Spring)",
    "dev": "CH0165",
-   "path": "nodoka_onsen"
+   "path": "nodoka_onsen",
+   "role": "special"
   },
   "20011": {
    "jp": "セリカ（正月）",
    "en": "Serika (New Year)",
    "dev": "CH0090",
-   "path": "serika_newyear"
+   "path": "serika_newyear",
+   "role": "special"
   },
   "20012": {
    "jp": "セナ",
    "en": "Sena",
    "dev": "CH0081",
-   "path": "sena"
+   "path": "sena",
+   "role": "special"
   },
   "20013": {
    "jp": "チヒロ",
    "en": "Chihiro",
    "dev": "CH0160",
-   "path": "chihiro"
+   "path": "chihiro",
+   "role": "special"
   },
   "20014": {
    "jp": "サキ",
    "en": "Saki",
    "dev": "CH0144",
-   "path": "saki"
+   "path": "saki",
+   "role": "special"
   },
   "20015": {
    "jp": "カエデ",
    "en": "Kaede",
    "dev": "CH0116",
-   "path": "kaede"
+   "path": "kaede",
+   "role": "special"
   },
   "20016": {
    "jp": "イロハ",
    "en": "Iroha",
    "dev": "CH0156",
-   "path": "iroha"
+   "path": "iroha",
+   "role": "special"
   },
   "20017": {
    "jp": "ヒヨリ",
    "en": "Hiyori",
    "dev": "CH0106",
-   "path": "hiyori"
+   "path": "hiyori",
+   "role": "special"
   },
   "20018": {
    "jp": "モエ",
    "en": "Moe",
    "dev": "CH0143",
-   "path": "moe"
+   "path": "moe",
+   "role": "special"
   },
   "20019": {
    "jp": "アカネ（バニーガール）",
    "en": "Akane (Bunny)",
    "dev": "CH0099",
-   "path": "akane_bunnygirl"
+   "path": "akane_bunnygirl",
+   "role": "special"
   },
   "20020": {
    "jp": "ヒマリ",
    "en": "Himari",
    "dev": "CH0159",
-   "path": "himari"
+   "path": "himari",
+   "role": "special"
   },
   "20021": {
    "jp": "ハナエ（クリスマス）",
    "en": "Hanae (Christmas)",
    "dev": "CH0195",
-   "path": "hanae_christmas"
+   "path": "hanae_christmas",
+   "role": "special"
   },
   "20022": {
    "jp": "フウカ（正月）",
    "en": "Fuuka (New Year)",
    "dev": "CH0177",
-   "path": "fuuka_newyear"
+   "path": "fuuka_newyear",
+   "role": "special"
   },
   "20023": {
    "jp": "カンナ",
    "en": "Kanna",
    "dev": "CH0170",
-   "path": "kanna"
+   "path": "kanna",
+   "role": "special"
   },
   "20024": {
    "jp": "ナギサ",
    "en": "Nagisa",
    "dev": "CH0068",
-   "path": "nagisa"
+   "path": "nagisa",
+   "role": "special"
   },
   "20025": {
    "jp": "ハルカ（正月）",
    "en": "Haruka (New Year)",
    "dev": "CH0087",
-   "path": "haruka_newyear"
+   "path": "haruka_newyear",
+   "role": "special"
   },
   "20026": {
    "jp": "ミノリ",
    "en": "Minori",
    "dev": "CH0214",
-   "path": "minori"
+   "path": "minori",
+   "role": "special"
   },
   "20027": {
    "jp": "シロコ（水着）",
    "en": "Shiroko (Swimsuit)",
    "dev": "CH0188",
-   "path": "shiroko_swimsuit"
+   "path": "shiroko_swimsuit",
+   "role": "special"
   },
   "20028": {
    "jp": "ヒナタ（水着）",
    "en": "Hinata (Swimsuit)",
    "dev": "CH0210",
-   "path": "hinata_swimsuit"
+   "path": "hinata_swimsuit",
+   "role": "special"
   },
   "20029": {
    "jp": "ミモリ（水着）",
    "en": "Mimori (Swimsuit)",
    "dev": "CH0183",
-   "path": "mimori_swimsuit"
+   "path": "mimori_swimsuit",
+   "role": "special"
   },
   "20030": {
    "jp": "ハルナ（体操服）",
    "en": "Haruna (Track)",
    "dev": "CH0193",
-   "path": "haruna_track"
+   "path": "haruna_track",
+   "role": "special"
   },
   "20031": {
    "jp": "シグレ（温泉）",
    "en": "Shigure (Hot Spring)",
    "dev": "CH0123",
-   "path": "shigure_onsen"
+   "path": "shigure_onsen",
+   "role": "special"
   },
   "20032": {
    "jp": "エイミ（水着）",
    "en": "Eimi (Swimsuit)",
    "dev": "CH0219",
-   "path": "eimi_swimsuit"
+   "path": "eimi_swimsuit",
+   "role": "special"
   },
   "20033": {
    "jp": "マコト",
    "en": "Makoto",
    "dev": "CH0079",
-   "path": "makoto"
+   "path": "makoto",
+   "role": "special"
   },
   "20034": {
    "jp": "アカリ（正月）",
    "en": "Akari (New Year)",
    "dev": "CH0196",
-   "path": "akari_newyear"
+   "path": "akari_newyear",
+   "role": "special"
   },
   "20035": {
    "jp": "ツバキ（ガイド）",
    "en": "Tsubaki (Guide)",
    "dev": "CH0255",
-   "path": "tsubaki_guide"
+   "path": "tsubaki_guide",
+   "role": "special"
   },
   "20036": {
    "jp": "セリカ（水着）",
    "en": "Serika (Swimsuit)",
    "dev": "CH0189",
-   "path": "serika_swimsuit"
+   "path": "serika_swimsuit",
+   "role": "special"
   },
   "20037": {
    "jp": "フブキ（水着）",
    "en": "Fubuki (Swimsuit)",
    "dev": "CH0261",
-   "path": "fubuki_swimsuit"
+   "path": "fubuki_swimsuit",
+   "role": "special"
   },
   "20038": {
    "jp": "トモエ（チーパオ）",
    "en": "Tomoe (Qipao)",
    "dev": "CH0271",
-   "path": "tomoe_qipao"
+   "path": "tomoe_qipao",
+   "role": "special"
   },
   "20039": {
    "jp": "キサキ",
    "en": "Kisaki",
    "dev": "CH0139",
-   "path": "kisaki"
+   "path": "kisaki",
+   "role": "special"
   },
   "20040": {
    "jp": "サツキ",
    "en": "Satsuki",
    "dev": "CH0080",
-   "path": "satsuki"
+   "path": "satsuki",
+   "role": "special"
   },
   "20041": {
    "jp": "リオ",
    "en": "Rio",
    "dev": "CH0158",
-   "path": "rio"
+   "path": "rio",
+   "role": "special"
   },
   "20042": {
    "jp": "マキ（キャンプ）",
    "en": "Maki (Camp)",
    "dev": "CH0235",
-   "path": "maki_camp"
+   "path": "maki_camp",
+   "role": "special"
   },
   "20043": {
    "jp": "イズミ（正月）",
    "en": "Izumi (New Year)",
    "dev": "CH0197",
-   "path": "izumi_newyear"
+   "path": "izumi_newyear",
+   "role": "special"
   },
   "20044": {
    "jp": "スミレ（アルバイト）",
    "en": "Sumire (Part-Timer)",
    "dev": "CH0287",
-   "path": "sumire_parttime"
+   "path": "sumire_parttime",
+   "role": "special"
   },
   "20045": {
    "jp": "フィーナ（ガイド）",
    "en": "Pina (Guide)",
    "dev": "CH0257",
-   "path": "pina_guide"
+   "path": "pina_guide",
+   "role": "special"
   },
   "20046": {
    "jp": "ニヤ",
    "en": "Niya",
    "dev": "CH0109",
-   "path": "niya"
+   "path": "niya",
+   "role": "special"
   },
   "20047": {
    "jp": "キキョウ（水着）",
    "en": "Kikyou (Swimsuit)",
    "dev": "CH0300",
-   "path": "kikyou_swimsuit"
+   "path": "kikyou_swimsuit",
+   "role": "special"
   },
   "20048": {
    "jp": "ナギサ（水着）",
    "en": "Nagisa (Swimsuit)",
    "dev": "CH0293",
-   "path": "nagisa_swimsuit"
+   "path": "nagisa_swimsuit",
+   "role": "special"
   },
   "20049": {
    "jp": "ミサキ（水着）",
    "en": "Misaki (Swimsuit)",
    "dev": "CH0268",
-   "path": "misaki_swimsuit"
+   "path": "misaki_swimsuit",
+   "role": "special"
   },
   "20050": {
    "jp": "リツ",
    "en": "Ritsu",
    "dev": "CH0319",
-   "path": "ritsu"
+   "path": "ritsu",
+   "role": "special"
   },
   "20051": {
    "jp": "レイサ（マジカル）",
    "en": "Reisa (Magical)",
    "dev": "CH0326",
-   "path": "reisa_magical"
+   "path": "reisa_magical",
+   "role": "special"
   },
   "20052": {
    "jp": "ヤクモ",
    "en": "Yakumo",
    "dev": "CH0228",
-   "path": "yakumo"
+   "path": "yakumo",
+   "role": "special"
   },
   "20053": {
    "jp": "ミチル（ドレス）",
    "en": "Michiru (Dress)",
    "dev": "CH0296",
-   "path": "michiru_dress"
+   "path": "michiru_dress",
+   "role": "special"
   },
   "20054": {
    "jp": "ヒマリ（臨戦）",
    "en": "Himari (Armed)",
    "dev": "CH0332",
-   "path": "himari_battle"
+   "path": "himari_battle",
+   "role": "special"
   },
   "20055": {
    "jp": "ユズ（臨戦）",
    "en": "Yuzu (Armed)",
    "dev": "CH0336",
-   "path": "yuzu_battle"
+   "path": "yuzu_battle",
+   "role": "special"
   },
   "20056": {
    "jp": "コユキ（パジャマ）",
    "en": "Koyuki (Pajamas)",
    "dev": "CH0310",
-   "path": "koyuki_pajama"
+   "path": "koyuki_pajama",
+   "role": "special"
   },
   "20057": {
    "jp": "アカネ（制服）",
    "en": "Akane (School)",
    "dev": "CH0307",
-   "path": "akane_uniform"
+   "path": "akane_uniform",
+   "role": "special"
   },
   "20058": {
    "jp": "エリカ",
    "en": "Erika",
    "dev": "CH0076",
-   "path": "erika"
+   "path": "erika",
+   "role": "special"
   },
   "20059": {
    "jp": "ムツキ（ドレス）",
    "en": "Mutsuki (Dress)",
    "dev": "CH0246",
-   "path": "mutsuki_dress"
+   "path": "mutsuki_dress",
+   "role": "special"
   },
   "23000": {
    "jp": "アイリ",
    "en": "Airi",
    "dev": "Airi",
-   "path": "airi"
+   "path": "airi",
+   "role": "special"
   },
   "23001": {
    "jp": "フウカ",
    "en": "Fuuka",
    "dev": "Fuuka",
-   "path": "fuuka"
+   "path": "fuuka",
+   "role": "special"
   },
   "23002": {
    "jp": "ハナエ",
    "en": "Hanae",
    "dev": "Hanae",
-   "path": "hanae"
+   "path": "hanae",
+   "role": "special"
   },
   "23003": {
    "jp": "ハレ",
    "en": "Hare",
    "dev": "Hare",
-   "path": "hare"
+   "path": "hare",
+   "role": "special"
   },
   "23004": {
    "jp": "ウタハ",
    "en": "Utaha",
    "dev": "Utaha",
-   "path": "utaha"
+   "path": "utaha",
+   "role": "special"
   },
   "23005": {
    "jp": "アヤネ",
    "en": "Ayane",
    "dev": "Ayane",
-   "path": "ayane"
+   "path": "ayane",
+   "role": "special"
   },
   "23006": {
    "jp": "シズコ",
    "en": "Shizuko",
    "dev": "Shizuko",
-   "path": "shizuko"
+   "path": "shizuko",
+   "role": "special"
   },
   "23007": {
    "jp": "ハナコ",
    "en": "Hanako",
    "dev": "CH0055",
-   "path": "hanako"
+   "path": "hanako",
+   "role": "special"
   },
   "23008": {
    "jp": "マリー",
    "en": "Mari",
    "dev": "CH0072",
-   "path": "mari"
+   "path": "mari",
+   "role": "special"
   },
   "26000": {
    "jp": "チナツ",
    "en": "Chinatsu",
    "dev": "Chinatsu",
-   "path": "chinatsu"
+   "path": "chinatsu",
+   "role": "special"
   },
   "26001": {
    "jp": "コタマ",
    "en": "Kotama",
    "dev": "Kotama",
-   "path": "kotama"
+   "path": "kotama",
+   "role": "special"
   },
   "26002": {
    "jp": "ジュリ",
    "en": "Juri",
    "dev": "Juri",
-   "path": "juri"
+   "path": "juri",
+   "role": "special"
   },
   "26003": {
    "jp": "セリナ",
    "en": "Serina",
    "dev": "Serina",
-   "path": "serina"
+   "path": "serina",
+   "role": "special"
   },
   "26004": {
    "jp": "シミコ",
    "en": "Shimiko",
    "dev": "Shimiko",
-   "path": "shimiko"
+   "path": "shimiko",
+   "role": "special"
   },
   "26005": {
    "jp": "ヨシミ",
    "en": "Yoshimi",
    "dev": "Yoshimi",
-   "path": "yoshimi"
+   "path": "yoshimi",
+   "role": "special"
   },
   "26006": {
    "jp": "ノドカ",
    "en": "Nodoka",
    "dev": "Nodoka",
-   "path": "nodoka"
+   "path": "nodoka",
+   "role": "special"
   },
   "26007": {
    "jp": "アヤネ（水着）",
    "en": "Ayane (Swimsuit)",
    "dev": "CH0176",
-   "path": "ayane_swimsuit"
+   "path": "ayane_swimsuit",
+   "role": "special"
   },
   "26008": {
    "jp": "シズコ（水着）",
    "en": "Shizuko (Swimsuit)",
    "dev": "CH0180",
-   "path": "shizuko_swimsuit"
+   "path": "shizuko_swimsuit",
+   "role": "special"
   },
   "26009": {
    "jp": "ユズ（メイド）",
    "en": "Yuzu (Maid)",
    "dev": "CH0203",
-   "path": "yuzu_maid"
+   "path": "yuzu_maid",
+   "role": "special"
   },
   "26010": {
    "jp": "ミユ（水着）",
    "en": "Miyu (Swimsuit)",
    "dev": "CH0218",
-   "path": "miyu_swimsuit"
+   "path": "miyu_swimsuit",
+   "role": "special"
   },
   "26011": {
    "jp": "佐天涙子",
    "en": "Saten Ruiko",
    "dev": "CH9996",
-   "path": "saten_ruiko"
+   "path": "saten_ruiko",
+   "role": "special"
   },
   "26012": {
    "jp": "キリノ（水着）",
    "en": "Kirino (Swimsuit)",
    "dev": "CH0262",
-   "path": "kirino_swimsuit"
+   "path": "kirino_swimsuit",
+   "role": "special"
   },
   "26013": {
    "jp": "アツコ（水着）",
    "en": "Atsuko (Swimsuit)",
    "dev": "CH0267",
-   "path": "atsuko_swimsuit"
+   "path": "atsuko_swimsuit",
+   "role": "special"
   },
   "26014": {
    "jp": "カリン（制服）",
    "en": "Karin (School)",
    "dev": "CH0282",
-   "path": "karin_uniform"
+   "path": "karin_uniform",
+   "role": "special"
   },
   "26015": {
    "jp": "イチカ（水着）",
    "en": "Ichika (Swimsuit)",
    "dev": "CH0292",
-   "path": "ichika_swimsuit"
+   "path": "ichika_swimsuit",
+   "role": "special"
   }
  }
 }

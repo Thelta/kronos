@@ -134,7 +134,14 @@ def write_truth(
             f"a team is at most {MAX_ROSTER_SIZE} students; "
             f"{len(members)} were submitted")
 
+    # Restored/imported verdicts can be ahead of the persisted sequence. Keep
+    # using nextval (rather than MAX + 1) but advance it beyond all history,
+    # including gaps, so the new verdict is also the latest one.
+    latest = int(connection.execute(
+        "SELECT coalesce(max(seq), 0) FROM truth").fetchone()[0])
     seq = int(connection.execute("SELECT nextval('truth_seq')").fetchone()[0])
+    while seq <= latest:
+        seq = int(connection.execute("SELECT nextval('truth_seq')").fetchone()[0])
     connection.execute(
         "INSERT INTO truth VALUES (?, ?, ?, ?, ?, now(), ?, ?)",
         [seq, video_id, start_frame, end_frame, status, reviewer, note],

@@ -50,6 +50,7 @@ class RaidResult:
     brightness_darkened_triggered: bool = False
     brightness_recovery_triggered: bool = False
     skills: list[RaidSkillResult] = field(default_factory=list)
+    cost_gauge_raw: float | None = None
 
 
 def extract_raid_fields(dump: OCRDump) -> RaidResult:

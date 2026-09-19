@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -78,6 +79,35 @@ def arcface_metadata(kind: str, image_size: int = 2) -> dict[str, str]:
 
 
 class ModelLayerTests(unittest.TestCase):
+    def test_claimed_runtime_rejects_inference_and_release_from_other_thread(self) -> None:
+        session = FakeSession(
+            input_shape=("batch", 3, 2, 2),
+            output_names=(
+                "embedding",
+                "identity_logits",
+                "empty_logits",
+                "star_state_logits",
+                "assist_logits",
+            ),
+            metadata=arcface_metadata("character"),
+            run_result=lambda output_names, feeds: [np.zeros((1, 2), dtype=np.float32)],
+        )
+        layer = CharacterArcFaceLayer(
+            ArcFaceModelConfig(Path("character.onnx")),
+            binding=binding(session),
+        )
+        layer.claim_runtime_owner()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            inference_error = executor.submit(
+                layer.embed,
+                np.zeros((2, 2, 3), dtype=np.uint8),
+            ).exception()
+            release_error = executor.submit(layer.release_runtime_session).exception()
+        for error in (inference_error, release_error):
+            self.assertIsInstance(error, RuntimeError)
+            self.assertIn("owned by a different thread", str(error))
+        layer.release_runtime_session()
+
     def test_ocr_model_layer_owns_engine_and_predicts(self) -> None:
         expected = object()
 

@@ -44,15 +44,54 @@ def build_season_database(
     *,
     output_path: Path | str | None = None,
     skill_use_config: SkillCardUseInferenceConfig | None = None,
+    review_store: Path | str | None = None,
+    student_join=None,
+    progress=None,
+    discovery_path: Path | str | None = None,
 ) -> SeasonBuildResult:
     """Import new analysis artifacts atomically (for a new database)."""
     normalized_season = _validate_season(season)
-    output = Path(output_path or Path("outputs") / "plana-stats" / f"{normalized_season}.duckdb").expanduser().resolve()
+    default_output = (
+        Path("outputs") / "plana-stats" / normalized_season / "season.duckdb"
+        if review_store is not None else
+        Path("outputs") / "plana-stats" / f"{normalized_season}.duckdb"
+    )
+    output = Path(output_path or default_output).expanduser().resolve()
     inputs = tuple(videos)
     effective_skill_use_config = skill_use_config or SkillCardUseInferenceConfig()
     video_ids = [item.youtube_video_id for item in inputs]
     if len(set(video_ids)) != len(video_ids):
         raise ValueError("Each supplied season video must have a unique YouTube video ID")
+
+    if review_store is not None:
+        if student_join is None:
+            raise ValueError("student_join is required for a reviewed season export")
+        protected = [Path(review_store), *(Path(item.analysis_path) for item in inputs)]
+        conflict = next((path for path in protected if _same_path(output, path)), None)
+        if conflict is not None:
+            raise ValueError(
+                f"reviewed season output must not overwrite an input database: {conflict}"
+            )
+        available_inputs = []
+        missing_inputs: dict[str, str] = {}
+        for item in inputs:
+            path = Path(item.analysis_path).expanduser().resolve()
+            if path.is_file():
+                available_inputs.append(item)
+            else:
+                missing_inputs[item.youtube_video_id] = str(path)
+        prepared = _iter_prepared_inputs(available_inputs, effective_skill_use_config, infer_uses=False, progress=progress)
+        from .reviewed_export import build_reviewed_season_database
+        imported, attempts, uses = build_reviewed_season_database(
+            normalized_season, prepared, output_path=output,
+            review_store=review_store, student_join=student_join,
+            skill_use_config=effective_skill_use_config,
+            missing_inputs=missing_inputs, progress=progress, total_inputs=len(available_inputs), discovery_path=discovery_path,
+        )
+        return SeasonBuildResult(
+            output_path=output, imported_video_ids=imported, skipped_video_ids=(),
+            attempt_count=attempts, skill_card_use_count=uses,
+        )
 
     import duckdb
 
@@ -118,21 +157,32 @@ def build_season_database(
 
 def _prepare_inputs(
     inputs: Iterable[SeasonVideoInput], config: SkillCardUseInferenceConfig,
+    *, infer_uses: bool = True, progress=None,
 ):
-    prepared = []
-    for item in inputs:
+    return list(_iter_prepared_inputs(inputs, config, infer_uses=infer_uses, progress=progress))
+
+
+def _iter_prepared_inputs(inputs, config, *, infer_uses=True, progress=None):
+    inputs = tuple(inputs)
+    for index, item in enumerate(inputs, 1):
+        if progress:
+            progress(f"Reading and normalizing video {index}/{len(inputs)}: {item.youtube_video_id}")
         if not item.youtube_video_id.strip():
             raise ValueError("YouTube video ID must not be empty")
         path = Path(item.analysis_path).expanduser().resolve()
         loaded = load_video_analysis(path)  # validates schema before any write
-        if loaded.schema_version != 9 or loaded.raid_boss is None or loaded.raid_timer_max_ms is None:
+        if loaded.schema_version not in {9, 10} or loaded.raid_boss is None or loaded.raid_timer_max_ms is None:
             raise ValueError(
                 f"Season schema v2 requires normalized analysis schema v9 with raid-boss metadata: {path}"
             )
-        summaries = aggregate_video_attempts(path)
-        uses = infer_video_skill_card_uses(path, config=config)
-        prepared.append((item, loaded, summaries, uses, hashlib.sha256(path.read_bytes()).hexdigest()))
-    return prepared
+        summaries = aggregate_video_attempts(path, loaded=loaded)
+        uses = (
+            infer_video_skill_card_uses(path, config=config, cost_policy="legacy_badge")
+            if infer_uses else ()
+        )
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        yield item, loaded, summaries, uses, digest
 
 
 def _validate_prepared_bosses(prepared) -> tuple[str, int]:
@@ -362,6 +412,20 @@ def _validate_event_time(time_ms: int | None) -> int | None:
     if time_ms < 0:
         raise ValueError("Persisted video_time_ms must not be negative")
     return time_ms
+
+
+def _same_path(left: Path | str, right: Path | str) -> bool:
+    """Resolve symlink/case aliases, and hardlinks when both paths exist."""
+    left_path = Path(left).expanduser().resolve()
+    right_path = Path(right).expanduser().resolve()
+    if os.path.normcase(str(left_path)) == os.path.normcase(str(right_path)):
+        return True
+    if left_path.exists() and right_path.exists():
+        try:
+            return os.path.samefile(left_path, right_path)
+        except OSError:
+            return False
+    return False
 
 
 _REQUIRED_V2_COLUMNS: dict[str, frozenset[str]] = {

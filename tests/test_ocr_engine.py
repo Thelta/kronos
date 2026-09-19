@@ -395,6 +395,24 @@ class OCREngineTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1], ["a.png", "b.png"])
 
+    def test_on_demand_engine_forwards_profiler_before_lazy_build(self) -> None:
+        configured = []
+
+        class BuiltEngine:
+            def configure_profiler(self, profiler):
+                configured.append(profiler)
+
+            def run_batch(self, _images, _image_names):
+                return ()
+
+        profiler = object()
+        engine = OnDemandOCREngine(engine_builder=lambda _config: BuiltEngine())
+        engine.configure_profiler(profiler)
+
+        engine.run_batch([], [], model_preset="mobile")
+
+        self.assertEqual(configured, [profiler])
+
     def test_on_demand_engine_forwards_detection_materialization(self) -> None:
         calls = []
 

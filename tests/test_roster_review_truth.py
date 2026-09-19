@@ -57,6 +57,33 @@ def _write(connection, status, sids, **kwargs):
         members=[TruthMember(sid) for sid in sids], **kwargs)
 
 
+def test_verdict_advances_sequence_past_restored_history(store):
+    store.execute(
+        "INSERT INTO truth VALUES (3, 'v', 0, 100, 'confirmed', now(), '', '')")
+    seq = _write(store, "corrected", ["10001"])
+    assert seq == 4
+    assert current_truth(store, "v")[(0, 100)].seq == 4
+    assert store.execute("SELECT seq FROM truth ORDER BY seq").fetchall() == [(3,), (4,)]
+    assert _write(store, "confirmed", ["10001"]) == 5
+
+
+def test_evidence_mark_advances_past_restored_history(store):
+    from kronos_analyzer.roster_review.evidence_wrong import (
+        segment_marks, set_evidence_wrong,
+    )
+
+    store.execute(
+        "INSERT INTO evidence_wrong VALUES "
+        "(2, 'v', 0, 100, 'thumbnail', '10001', TRUE, now(), '')")
+    seq = set_evidence_wrong(
+        store, video_id="v", start_frame=0, end_frame=100,
+        signal="thumbnail", sid="10001", wrong=False)
+    assert seq == 3
+    assert segment_marks(store, "v", 0, 100) == set()
+    assert store.execute(
+        "SELECT seq FROM evidence_wrong ORDER BY seq").fetchall() == [(2,), (3,)]
+
+
 def test_second_verdict_supersedes_without_deleting(store):
     first = _write(store, "confirmed", ["10000", "10001"])
     second = _write(store, "corrected", ["10000", "10002"], note="fixed")

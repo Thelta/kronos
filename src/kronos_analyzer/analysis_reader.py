@@ -21,7 +21,7 @@ from .session_aggregator import (
 from .phase_normalization import aggregate_observations
 
 
-SUPPORTED_ANALYSIS_SCHEMA_VERSIONS = frozenset({5, 6, 7, 8, 9})
+SUPPORTED_ANALYSIS_SCHEMA_VERSIONS = frozenset({5, 6, 7, 8, 9, 10})
 _RESULT_OUTCOMES = frozenset({"victory", "defeat", "unknown"})
 
 
@@ -140,14 +140,16 @@ def load_video_analysis(
     )
 
 
-def aggregate_video_attempts(path: str | Path) -> list[SessionSummary]:
+def aggregate_video_attempts(
+    path: str | Path, *, loaded: LoadedVideoAnalysis | None = None,
+) -> list[SessionSummary]:
     """Build phase-aware attempts from a read-only analysis artifact.
 
     A defeat closes only its team.  A victory closes the surrounding raid
     attempt, which is why a multi-team clear is one returned summary.
     """
 
-    loaded = load_video_analysis(path)
+    loaded = loaded if loaded is not None else load_video_analysis(path)
     summaries = aggregate_observations(loaded.observations)
     # Thumbnail evidence is optional on legacy artifacts.  It is deliberately
     # attached as a separate field rather than folded into character-select
@@ -285,6 +287,7 @@ def _observation_from_row(
                     else _required_string(payload.get("timer", ""), "timer", artifact_path, int(frame_index))
                 ),
                 cost=_optional_int(payload.get("cost"), "cost"),
+                cost_gauge_raw=_optional_float(payload.get("cost_gauge_raw")),
                 frame_brightness=_optional_float(stored_brightness),
                 brightness_state=stored_state,
                 brightness_darkened_triggered=bool(
@@ -300,6 +303,8 @@ def _observation_from_row(
                 skills=list(detections),
             ),
             raid_field_evidence=raid_field_evidence,
+            scene_diagnostics=(json.loads(diagnostics_json)
+                               if isinstance(diagnostics_json, str) else None),
             ocr_lines=ocr_lines,
             attempt_index=_optional_int(attempt_index, "attempt_index"),
             team_index=_optional_int(team_index, "team_index"),

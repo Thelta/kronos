@@ -16,7 +16,7 @@ from typing import Sequence
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_COLLECTION_DAYS = 7
+DEFAULT_COLLECTION_DAYS = 14
 DEFAULT_MAX_RESULTS_PER_QUERY = 200
 DEFAULT_QUERY_SLICE_HOURS = 168
 TITLE_POINTS_RE = re.compile(r"(?<!\d)(?P<value>[\d.,]{8,12})(?!\d)")
@@ -27,6 +27,7 @@ LIVE_ARCHIVE_PATTERNS = (
     re.compile(r"streamed live", re.IGNORECASE),
 )
 YOUTUBE_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
+YOUTUBE_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
 WIKI_API_URL = "https://bluearchive.wiki/w/api.php"
 
 
@@ -64,6 +65,24 @@ class DiscoveryCommandResult:
     discovery_count: int
 
 
+@dataclass(frozen=True)
+class DescriptionHydrationResult:
+    """Outcome of refreshing existing discovery records from ``videos.list``."""
+
+    raid_season: str
+    selected: int
+    updated: int
+    missing: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "raid_season": self.raid_season,
+            "selected": self.selected,
+            "updated": self.updated,
+            "missing": self.missing,
+        }
+
+
 def run_discovery_command(*, db_path: Path, raid_season: str | None, youtube_api_key: str | None, max_results_per_query: int, query_overlap_seconds: int, query_slice_hours: int = DEFAULT_QUERY_SLICE_HOURS) -> int:
     if max_results_per_query < 0:
         raise ValueError("--max-results-per-query must be zero or positive")
@@ -85,6 +104,39 @@ def run_discovery_command(*, db_path: Path, raid_season: str | None, youtube_api
         connection.close()
     logger.info("Discovery run %d finished status=%s discoveries=%d", result.run_id, result.status, result.discovery_count)
     return {"success": 0, "no_active_raid": 0, "partial_failure": 2}.get(result.status, 1)
+
+
+def hydrate_discovery_descriptions(*, db_path: Path, raid_season: str, youtube_api_key: str | None) -> DescriptionHydrationResult:
+    """Replace season-scoped search snippets with full ``videos.list`` metadata.
+
+    This intentionally updates only existing rows.  A missing/private/deleted
+    ID is reported and left intact, so an API response can never erase useful
+    discovery provenance or a previously cached description.
+    """
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Discovery database not found: {db_path}")
+    season = normalize_raid_season(raid_season)
+    provider = YouTubeProvider(youtube_api_key or os.environ.get("YOUTUBE_API_KEY"))
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        _validate_hydration_schema(connection)
+        video_ids = _season_video_ids(connection, season)
+        hydrated = provider.hydrate(video_ids)
+        updated = 0
+        for batch in _batches(tuple(hydrated.values()), 50):
+            # A completed API batch is committed as one SQLite transaction.
+            # If its write fails, no metadata from that batch is persisted.
+            with connection:
+                updated += sum(update_hydrated_video(connection, video) for video in batch)
+        return DescriptionHydrationResult(
+            raid_season=season,
+            selected=len(video_ids),
+            updated=updated,
+            missing=len(set(video_ids) - set(hydrated)),
+        )
+    finally:
+        connection.close()
 
 
 def connect_database(path: Path) -> sqlite3.Connection:
@@ -179,6 +231,8 @@ def run_youtube_provider(connection: sqlite3.Connection, *, run_id: int, provide
     for query in queries:
         try:
             start, end = query_window(connection, raid, query, now, requested_season, query_overlap_seconds)
+            logger.info("Discovery season=%s query=%r collection_after=%s collection_before=%s",
+                        raid.season, query.text, format_time(start), format_time(end))
             results = provider.search(query, published_after=start, published_before=end, max_results=max_results_per_query)
             seen_at = format_time(now)
             for position, result in enumerate(results, start=1):
@@ -269,7 +323,8 @@ def query_window(connection: sqlite3.Connection, raid: RaidSeason, query: Discov
 
 
 def collection_end(raid: RaidSeason) -> datetime:
-    return min(raid.end_at, raid.start_at + timedelta(days=DEFAULT_COLLECTION_DAYS))
+    """Include post-raid uploads through two weeks after the raid starts."""
+    return raid.start_at + timedelta(days=DEFAULT_COLLECTION_DAYS)
 
 
 def insert_run(connection: sqlite3.Connection, started_at: str, status: str, raid: RaidSeason | None, error: str | None) -> int:
@@ -280,6 +335,26 @@ def insert_run(connection: sqlite3.Connection, started_at: str, status: str, rai
 
 def upsert_video(connection: sqlite3.Connection, video: DiscoveredVideo, seen_at: str) -> None:
     connection.execute("INSERT INTO videos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, description=excluded.description, channel_id=excluded.channel_id, channel_title=excluded.channel_title, published_at=excluded.published_at, thumbnail_url=excluded.thumbnail_url, last_seen_at=excluded.last_seen_at", (video.video_id, video.title, video.description, video.channel_id, video.channel_title, video.published_at, video.thumbnail_url, seen_at, seen_at))
+
+
+def update_hydrated_video(connection: sqlite3.Connection, video: DiscoveredVideo) -> int:
+    """Update authoritative metadata without changing discovery timestamps."""
+    cursor = connection.execute(
+        """
+        UPDATE videos
+        SET title=?, description=?, channel_id=?, channel_title=?, published_at=?, thumbnail_url=?
+        WHERE video_id=?
+          AND (title IS NOT ? OR description IS NOT ? OR channel_id IS NOT ?
+               OR channel_title IS NOT ? OR published_at IS NOT ? OR thumbnail_url IS NOT ?)
+        """,
+        (
+            video.title, video.description, video.channel_id, video.channel_title,
+            video.published_at, video.thumbnail_url, video.video_id,
+            video.title, video.description, video.channel_id, video.channel_title,
+            video.published_at, video.thumbnail_url,
+        ),
+    )
+    return int(cursor.rowcount)
 
 
 def insert_discovery(connection: sqlite3.Connection, run_id: int, video: DiscoveredVideo, query: DiscoveryQuery, position: int, seen_at: str) -> bool:
@@ -299,7 +374,11 @@ class YouTubeProvider:
         self.query_slice_hours = query_slice_hours
     def queries(self, raid: RaidSeason) -> Sequence[DiscoveryQuery]:
         names = boss_names(raid)
-        return (DiscoveryQuery("jp", f"総力戦 {names['jp']}"), DiscoveryQuery("en", f"blue archive {names['en']}"))
+        japanese_names = dict.fromkeys([names["jp"], *names.get("jp_aliases", [])])
+        return (
+            *(DiscoveryQuery("jp", f"総力戦 {name}") for name in japanese_names),
+            DiscoveryQuery("en", f"blue archive {names['en']}"),
+        )
     def search(self, query: DiscoveryQuery, *, published_after: datetime, published_before: datetime, max_results: int) -> list[DiscoveredVideo]:
         if not self.api_key: raise ValueError("YouTube discovery requires --youtube-api-key or YOUTUBE_API_KEY")
         if max_results < 0: raise ValueError("max_results must be zero or positive")
@@ -326,14 +405,50 @@ class YouTubeProvider:
                 seen.add(result.video_id)
                 results.append(result)
                 if max_results > 0 and len(results) >= max_results:
-                    return results
-        return results
+                    return list(self.hydrate(results).values())
+        return list(self.hydrate(results).values())
+
+    def hydrate(self, videos: Sequence[DiscoveredVideo] | Sequence[str]) -> dict[str, DiscoveredVideo]:
+        """Fetch canonical metadata for up to fifty IDs per YouTube API call.
+
+        ``search.list`` deliberately truncates descriptions.  All discovery
+        candidates therefore pass through this method before they reach the
+        SQLite catalog.  Returned records retain the caller's order.
+        """
+        if not self.api_key:
+            raise ValueError("YouTube discovery requires --youtube-api-key or YOUTUBE_API_KEY")
+        video_ids = [item.video_id if isinstance(item, DiscoveredVideo) else item for item in videos]
+        if any(not isinstance(video_id, str) or not video_id for video_id in video_ids):
+            raise ValueError("YouTube video IDs must be non-empty strings")
+        hydrated_by_id: dict[str, DiscoveredVideo] = {}
+        requested = set(video_ids)
+        for batch in _batches(video_ids, 50):
+            hydrated_by_id.update(self._hydrate_batch(batch, requested))
+        return {video_id: hydrated_by_id[video_id] for video_id in video_ids if video_id in hydrated_by_id}
+
+    def _hydrate_batch(self, video_ids: Sequence[str], requested: set[str]) -> dict[str, DiscoveredVideo]:
+        import httpx
+        response = httpx.get(
+            YOUTUBE_VIDEOS_URL,
+            params={"part": "snippet", "id": ",".join(video_ids), "key": self.api_key},
+            timeout=60.0,
+        )
+        response.raise_for_status()
+        hydrated: dict[str, DiscoveredVideo] = {}
+        for item in response.json().get("items", []):
+            video_id = item.get("id")
+            snippet = item.get("snippet") or {}
+            if not isinstance(video_id, str) or video_id not in requested:
+                continue
+            hydrated[video_id] = discovered_video_from_snippet(video_id, snippet)
+        return hydrated
 
     def _search_window(self, query: DiscoveryQuery, *, published_after: datetime, published_before: datetime, max_results: int) -> list[DiscoveredVideo]:
         import httpx
         results: list[DiscoveredVideo] = []
         seen: set[str] = set()
         page_token: str | None = None
+        counts = {"raw": 0, "invalid_id": 0, "live": 0, "no_score": 0, "duplicate": 0}
         while max_results == 0 or len(results) < max_results:
             request_size = 50 if max_results == 0 else min(50, max_results - len(results))
             params: dict[str, str] = {
@@ -348,21 +463,35 @@ class YouTubeProvider:
             response.raise_for_status()
             payload = response.json()
             for item in payload.get("items", []):
+                counts["raw"] += 1
                 video_id = item.get("id", {}).get("videoId")
                 snippet = item.get("snippet") or {}
                 title = str(snippet.get("title", ""))
                 description = str(snippet.get("description", ""))
-                if not isinstance(video_id, str) or not acceptable_video(title, description, str(snippet.get("liveBroadcastContent", "none"))):
+                if not isinstance(video_id, str) or not video_id:
+                    counts["invalid_id"] += 1
+                    continue
+                if str(snippet.get("liveBroadcastContent", "none")).lower() in {"live", "upcoming"} or any(pattern.search(f"{title}\n{description}") for pattern in LIVE_ARCHIVE_PATTERNS):
+                    counts["live"] += 1
+                    continue
+                if extract_title_points(title) is None:
+                    counts["no_score"] += 1
                     continue
                 if video_id in seen:
+                    counts["duplicate"] += 1
                     continue
                 seen.add(video_id)
-                results.append(DiscoveredVideo(video_id, title, description, str(snippet.get("channelId", "")), str(snippet.get("channelTitle", "")), str(snippet.get("publishedAt", "")), thumbnail_url((snippet.get("thumbnails") or {}))))
+                results.append(discovered_video_from_snippet(video_id, snippet))
                 if max_results > 0 and len(results) >= max_results:
                     break
             page_token = payload.get("nextPageToken")
             if not isinstance(page_token, str) or not page_token:
                 break
+        logger.info(
+            "YouTube search query=%r after=%s before=%s raw=%d accepted=%d rejected_live=%d rejected_no_score=%d invalid_id=%d duplicates=%d",
+            query.text, format_time(published_after), format_time(published_before),
+            counts["raw"], len(results), counts["live"], counts["no_score"], counts["invalid_id"], counts["duplicate"],
+        )
         return results
 
 
@@ -371,22 +500,82 @@ def build_time_windows(*, published_after: datetime, published_before: datetime,
 
     start = published_after.astimezone(UTC)
     end = published_before.astimezone(UTC)
-    if slice_hours <= 0 or start >= end:
+    if start >= end:
+        return ()
+    if slice_hours <= 0:
         return ((start, end),)
     step = timedelta(hours=slice_hours)
     windows: list[tuple[datetime, datetime]] = []
     cursor = start
-    while cursor <= end:
-        window_end = min(cursor + step - timedelta(seconds=1), end)
+    while cursor < end:
+        window_end = min(cursor + step, end)
         windows.append((cursor, window_end))
-        cursor = window_end + timedelta(seconds=1)
+        cursor = window_end
     return tuple(windows)
 
 
-def boss_names(raid: RaidSeason) -> dict[str, str]:
+def boss_names(raid: RaidSeason) -> dict[str, object]:
     configured = json.loads(files("kronos_analyzer").joinpath("data/video_discovery_bosses.json").read_text(encoding="utf-8"))
     try: return configured[raid.label]
     except KeyError as exc: raise ValueError(f"No video-discovery boss mapping for {raid.label!r}") from exc
+
+
+def normalize_raid_season(value: str) -> str:
+    normalized = value.strip().upper()
+    if not normalized or not normalized.startswith("S") or not normalized[1:].isdigit():
+        raise ValueError("raid season must use the form S87")
+    return f"S{int(normalized[1:])}"
+
+
+def _season_video_ids(connection: sqlite3.Connection, season: str) -> list[str]:
+    """Return every distinct catalog ID attached to the normalized season."""
+    rows = connection.execute(
+        """
+        SELECT DISTINCT v.video_id
+        FROM videos AS v
+        JOIN discoveries AS d ON d.video_id = v.video_id
+        JOIN discovery_runs AS r ON r.id = d.run_id
+        WHERE upper(trim(r.raid_season)) GLOB 'S[0-9]*'
+          AND ('S' || CAST(substr(upper(trim(r.raid_season)), 2) AS INTEGER)) = ?
+        ORDER BY v.video_id
+        """,
+        (season,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _validate_hydration_schema(connection: sqlite3.Connection) -> None:
+    required = {
+        "videos": {"video_id", "title", "description", "channel_id", "channel_title", "published_at", "thumbnail_url"},
+        "discoveries": {"run_id", "video_id"},
+        "discovery_runs": {"id", "raid_season"},
+    }
+    existing = {
+        name: {str(column[1]) for column in connection.execute(f"PRAGMA table_info({name})")}
+        for name in required
+    }
+    missing = [name for name, columns in required.items() if not columns.issubset(existing[name])]
+    if missing:
+        raise ValueError(f"Discovery database is missing required schema: {', '.join(missing)}")
+
+
+def _batches(values: Sequence[object], size: int) -> tuple[tuple[object, ...], ...]:
+    return tuple(tuple(values[index:index + size]) for index in range(0, len(values), size))
+
+
+def discovered_video_from_snippet(video_id: str, snippet: object) -> DiscoveredVideo:
+    values = snippet if isinstance(snippet, dict) else {}
+    return DiscoveredVideo(
+        video_id,
+        str(values.get("title", "")),
+        str(values.get("description", "")),
+        str(values.get("channelId", "")),
+        str(values.get("channelTitle", "")),
+        str(values.get("publishedAt", "")),
+        thumbnail_url(values.get("thumbnails") or {}),
+    )
+
+
 def acceptable_video(title: str, description: str, live: str) -> bool: return live.lower() not in {"live", "upcoming"} and not any(pattern.search(f"{title}\n{description}") for pattern in LIVE_ARCHIVE_PATTERNS) and extract_title_points(title) is not None
 def extract_title_points(title: str) -> str | None:
     for match in TITLE_POINTS_RE.finditer(title):

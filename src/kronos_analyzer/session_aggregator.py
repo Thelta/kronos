@@ -65,6 +65,7 @@ class SceneObservation:
     timer_validation_status: str | None = None
     timer_resolution_method: str | None = None
     timer_reset_status: str | None = None
+    scene_diagnostics: dict[str, Any] | None = None
 
 
 @dataclass
@@ -89,6 +90,20 @@ class RaidTimelineSample:
     team_damage: int | None = None
     attempt_damage: int | None = None
     timer_evidence_status: str | None = None
+    # The cost gauge's raw fill level, a float, as read by the newer gauge
+    # reader.  It is carried alongside -- never merged into -- the integer
+    # ``cost`` above: the two are independent readings of the same bar and the
+    # point of keeping both is to be able to compare them.  Optional with a
+    # default because only artifacts written by the new reader have it; every
+    # older artifact and the live-session aggregator leave it None.
+    cost_gauge_raw: float | None = None
+    # Downstream corrections never overwrite either measurement above.
+    cost_resolved: float | None = None
+    cost_source: str | None = None
+    cost_correction_reason: str | None = None
+    cost_safe_for_inference: bool = False
+    groggy: float | None = None
+    extras: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

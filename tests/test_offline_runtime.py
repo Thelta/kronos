@@ -30,13 +30,18 @@ from kronos_analyzer.offline_analyzer import (
     _release_torch_cuda_cache,
     _SingleOwnerModelExecutor,
     _SkillFrameWork,
+    _cost_owner_factory,
     _run_cost_node,
     _run_frame_join_node,
     _run_or_restore_mobile_pass,
     _run_skill_arcface_node,
     _run_skill_yolo_node,
+    _skill_arcface_owner_factory,
+    _skill_yolo_owner_factory,
     _wait_for_recognition_input_or_decode,
 )
+from kronos_analyzer.config import RAID_SKILL_CONFIG
+from kronos_analyzer.raid_skills import RaidSkillAnalyzer
 from kronos_analyzer.offline_runtime import (
     AsyncBatchWorker,
     BoundedCloseableQueue,
@@ -64,6 +69,118 @@ def run(coroutine):
 
 
 class OfflineRuntimeTests(unittest.TestCase):
+ def test_auxiliary_owners_transfer_existing_layers_without_opposite_model_references(self) -> None:
+    class Layer:
+        constructions = 0
+
+        def __init__(self):
+            type(self).constructions += 1
+            self._profiler = None
+            self.releases = 0
+
+        def release_runtime_session(self):
+            self.releases += 1
+
+        def claim_runtime_owner(self):
+            self.claimed = True
+
+    class Recognizer:
+        def __init__(self, layer):
+            self.layer = layer
+
+    detector = Layer()
+    skill_layer = Layer()
+    recognizer = Recognizer(skill_layer)
+    analyzer = RaidSkillAnalyzer(detector, skill_layer, recognizer, RAID_SKILL_CONFIG)
+
+    yolo_owner = _skill_yolo_owner_factory(analyzer)()
+    arcface_owner = _skill_arcface_owner_factory(analyzer)()
+
+    self.assertEqual(Layer.constructions, 2)
+    self.assertIs(yolo_owner.detector, detector)
+    self.assertIs(arcface_owner.skill_layer, skill_layer)
+    self.assertIs(arcface_owner.recognizer, recognizer)
+    self.assertFalse(hasattr(yolo_owner, "skill_layer"))
+    self.assertFalse(hasattr(yolo_owner, "recognizer"))
+    self.assertFalse(hasattr(arcface_owner, "detector"))
+    yolo_owner.release_runtime_session()
+    arcface_owner.release_runtime_session()
+    self.assertEqual(detector.releases, 1)
+    self.assertEqual(skill_layer.releases, 1)
+
+ def test_cost_owner_factory_transfers_the_original_layer_without_reconstruction(self) -> None:
+    from pathlib import Path
+    from kronos_analyzer.battle_cost_recognition import (
+        BattleCostModelConfig,
+        BattleCostModelLayer,
+    )
+    from kronos_analyzer.ort_runtime import OrtSessionBinding
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name="images")]
+        def get_outputs(self):
+            return [SimpleNamespace(name="logits")]
+        def get_modelmeta(self):
+            return SimpleNamespace(custom_metadata_map={
+                "model_kind": "battle_cost_direct",
+                "input_layout": "NCHW",
+                "input_color": "RGB",
+                "input_size": "[192,160]",
+                "class_count": "45",
+                "temperature": "1.0",
+            })
+
+    binding = OrtSessionBinding(
+        Session(), Path("cost.onnx"), "test", ("CPUExecutionProvider",), None, None
+    )
+    layer = BattleCostModelLayer(BattleCostModelConfig(Path("cost.onnx")), binding=binding)
+    owner_factory = _cost_owner_factory(layer)
+    self.assertIs(owner_factory(), layer)
+
+ def test_owner_release_runs_once_on_the_inference_thread_for_transferred_model(self) -> None:
+    async def scenario() -> None:
+        calls: list[tuple[str, int]] = []
+
+        class Model:
+            def infer(self):
+                calls.append(("infer", threading.get_ident()))
+            def release_runtime_session(self):
+                calls.append(("release", threading.get_ident()))
+
+        model = Model()
+        owner = _SingleOwnerModelExecutor(
+            name="test-transferred-model",
+            factory=lambda: (
+                calls.append(("create", threading.get_ident())) or model
+            ),
+            release_runtime_session=True,
+        )
+        await owner.call(lambda value: value.infer())
+        await owner.close()
+        self.assertEqual([name for name, _ in calls], ["create", "infer", "release"])
+        self.assertEqual({thread_id for _, thread_id in calls}, {calls[0][1]})
+
+    run(scenario())
+
+ def test_auxiliary_owner_releases_transferred_model_without_candidates(self) -> None:
+    async def scenario() -> None:
+        released_on: list[int] = []
+
+        class Model:
+            def predict_batch(self, images, colors):
+                raise AssertionError("empty input must not infer")
+            def release_runtime_session(self):
+                released_on.append(threading.get_ident())
+
+        input_queue = BoundedCloseableQueue[_CostFrameWork](1)
+        output_queue = BoundedCloseableQueue[_ModelResult](1)
+        await input_queue.close()
+        await _run_cost_node(input_queue, output_queue, Model())
+        self.assertEqual(len(released_on), 1)
+
+    run(scenario())
+
  def test_recognition_bucket_ladder_and_limits_cover_narrow_crops(self) -> None:
     self.assertEqual(
         [_recognition_bucket_width(width) for width in (96, 97, 128, 129, 320, 321)],
@@ -1341,3 +1458,40 @@ class OfflineRuntimeTests(unittest.TestCase):
 
     joined = ordered_frame_join([mobile(2), mobile(0), mobile(1)])
     assert [item.mobile.key.frame_index for item in joined] == [0, 1, 2]
+
+
+class SkillBatchOverrideTests(unittest.TestCase):
+ def test_single_frame_yolo_and_three_portrait_limit(self):
+    async def scenario():
+        class Analyzer:
+            def __init__(self):
+                self.detect_sizes = []
+                self.card_limits = []
+
+            def detect_prepared_frames(self, frames):
+                self.detect_sizes.append(len(frames))
+                return frames
+
+            def recognize_detected_frames(self, frames, *, card_batch_size):
+                self.card_limits.append(card_batch_size)
+                return [(frame,) for frame in frames]
+
+        analyzer = Analyzer()
+        inputs = BoundedCloseableQueue(8)
+        envelopes = BoundedCloseableQueue(4)
+        outputs = BoundedCloseableQueue(8)
+        keys = [MessageKey("test", index, index * 200) for index in range(5)]
+        for key in keys:
+            await inputs.put(_SkillFrameWork(key, object()))
+        await inputs.close()
+        await asyncio.wait_for(asyncio.gather(
+            _run_skill_yolo_node(inputs, envelopes, analyzer, batch_size=1),
+            _run_skill_arcface_node(envelopes, outputs, analyzer, batch_size=3),
+        ), timeout=4)
+        results = [await outputs.get() for _ in keys]
+        self.assertEqual([result.key for result in results], keys)
+        self.assertEqual(analyzer.detect_sizes, [1] * 5)
+        self.assertEqual(analyzer.card_limits, [3] * 5)
+        self.assertIsNone(await outputs.get())
+
+    run(scenario())

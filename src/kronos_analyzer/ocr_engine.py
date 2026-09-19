@@ -20,6 +20,7 @@ from .ort_runtime import (
     get_available_providers,
     preload_onnxruntime_gpu_dlls,
 )
+from .pipeline_profiler import PipelineProfiler, profile_span
 from .schemas import OCRDump, OCRLine
 from .timer_ctc import TimerCTCCandidate, decode_timer_ctc_candidates
 
@@ -1234,6 +1235,16 @@ class OnDemandOCREngine:
         self._engine_builder = engine_builder or _build_fixed_ocr_engine
         self._active_config: OCRBackendConfig | None = None
         self._active_engine: OCREngine | None = None
+        self._profiler: PipelineProfiler | None = None
+
+    def configure_profiler(self, profiler: PipelineProfiler | None) -> None:
+        """Forward tracing to the lazily created fixed-preset engine."""
+
+        self._profiler = profiler
+        active = self._active_engine
+        configure = getattr(active, "configure_profiler", None)
+        if callable(configure):
+            configure(profiler)
 
     def run(
         self,
@@ -1468,6 +1479,9 @@ class OnDemandOCREngine:
         if self._active_engine is None or self._active_config != resolved:
             self.unload()
             self._active_engine = self._engine_builder(resolved)
+            configure = getattr(self._active_engine, "configure_profiler", None)
+            if callable(configure):
+                configure(self._profiler)
             self._active_config = resolved
         return self._active_engine
 
@@ -1496,10 +1510,16 @@ def build_rapidocr_params(config: OCRBackendConfig) -> dict[str, object]:
 
 
 class RapidOCREngine:
-    def __init__(self, config: OCRBackendConfig):
+    def __init__(
+        self,
+        config: OCRBackendConfig,
+        *,
+        profiler: PipelineProfiler | None = None,
+    ):
         from rapidocr import RapidOCR
 
         self.config = config
+        self._profiler = profiler
         self._shape_log_context = threading.local()
         self._engine = RapidOCR(params=build_rapidocr_params(config))
         self._ort_bindings = _bind_rapidocr_ort_sessions(self._engine, config)
@@ -1514,9 +1534,15 @@ class RapidOCREngine:
         _install_ocr_shape_logging(
             self._engine,
             context_provider=self._current_shape_log_context,
+            profiler_provider=lambda: self._profiler,
             rec_max_input_width=rec_max_input_width,
         )
         self._log_execution_providers()
+
+    def configure_profiler(self, profiler: PipelineProfiler | None) -> None:
+        """Enable optional bounded tracing for existing OCR session wrappers."""
+
+        self._profiler = profiler
 
     def run(
         self,
@@ -1776,23 +1802,33 @@ class RapidOCREngine:
                         # The offline detector intentionally submits two ordered
                         # calls. Wait for the preceding batch's bounded lease
                         # instead of failing or retaining a second full map.
-                        lease = det_binding.run_torch_input_cuda_outputs(
-                            tensor,
-                            wait_for_output_lease=True,
-                        )
-                        predictions = lease.compact(
-                            lambda outputs, device_id: _compact_ort_detector_predictions(
-                                outputs,
-                                device_id,
-                                detector,
-                                original_shapes,
+                        with self._profile_bound_ort_run("detector", tensor):
+                            lease = det_binding.run_torch_input_cuda_outputs(
+                                tensor,
+                                wait_for_output_lease=True,
                             )
-                        )
+                        with profile_span(
+                            getattr(self, "_profiler", None),
+                            "model",
+                            "model.ocr.detector.output_compact",
+                            {"batch_size": len(group.frame_indices)},
+                        ):
+                            predictions = lease.compact(
+                                lambda outputs, device_id: _compact_ort_detector_predictions(
+                                    outputs,
+                                    device_id,
+                                    detector,
+                                    original_shapes,
+                                )
+                            )
                     except _CudaOutputAdaptationUnsupported:
                         # Unsupported ORT/DLPack adapters rerun through the
                         # established full-map CPU output path. The failed lease
                         # has already released its exclusive device buffers.
-                        outputs = det_binding.run_torch_input(tensor)
+                        with self._profile_bound_ort_run(
+                            "detector_fallback", tensor
+                        ):
+                            outputs = det_binding.run_torch_input(tensor)
                         if not outputs:
                             raise RuntimeError(
                                 "OCR detector ORT session returned no outputs"
@@ -2028,12 +2064,20 @@ class RapidOCREngine:
             if binding is None:
                 raise RuntimeError("CUDA OCR recognition tensor requires a bound ORT session")
             try:
-                lease = binding.run_torch_input_cuda_outputs(tensor)
-                predictions = lease.compact(_compact_ort_recognizer_logits)
+                with self._profile_bound_ort_run("recognizer", tensor):
+                    lease = binding.run_torch_input_cuda_outputs(tensor)
+                with profile_span(
+                    getattr(self, "_profiler", None),
+                    "model",
+                    "model.ocr.recognizer.output_compact",
+                    {"batch_size": len(crops), "width_bucket": bucket_width},
+                ):
+                    predictions = lease.compact(_compact_ort_recognizer_logits)
             except _CudaOutputAdaptationUnsupported:
                 # Pinned/older ORT builds without a verified DLPack bridge retain
                 # the established synchronous CPU-output inference path.
-                outputs = binding.run_torch_input(tensor)
+                with self._profile_bound_ort_run("recognizer_fallback", tensor):
+                    outputs = binding.run_torch_input(tensor)
                 if not outputs:
                     raise RuntimeError("OCR recognizer ORT session returned no outputs")
                 predictions = np.asarray(outputs[0])
@@ -2043,6 +2087,25 @@ class RapidOCREngine:
             predictions=predictions,
             aspect_ratios=tuple(crop.aspect_ratio for crop in crops),
             max_wh_ratio=bucket_width / 48.0,
+        )
+
+    def _profile_bound_ort_run(self, component: str, tensor: Any) -> Any:
+        """Trace CUDA I/O-binding runs that bypass RapidOCR's session wrapper."""
+
+        shape = tuple(getattr(tensor, "shape", ()))
+        binding = getattr(self, "_ort_bindings", {}).get(
+            "det" if component.startswith("detector") else "rec"
+        )
+        providers = getattr(binding, "active_providers", ())
+        return profile_span(
+            getattr(self, "_profiler", None),
+            "model",
+            f"model.ocr.{component}.session_run",
+            {
+                "batch_size": int(shape[0]) if shape else 0,
+                "input_shape": [int(value) for value in shape[:4]],
+                "provider": str(providers[0]) if providers else "unknown",
+            },
         )
 
     def decode_scheduled_recognition(
@@ -2589,11 +2652,13 @@ class _ShapeLoggingOrtSession:
         component_name: str,
         context_provider: Callable[[], str | None],
         *,
+        profiler_provider: Callable[[], PipelineProfiler | None] = lambda: None,
         max_input_width: int | None = None,
     ) -> None:
         self._session = session
         self._component_name = component_name
         self._context_provider = context_provider
+        self._profiler_provider = profiler_provider
         self._max_input_width = max_input_width
 
     def run(self, output_names: Any, input_feed: Any, *args: Any, **kwargs: Any) -> Any:
@@ -2615,7 +2680,22 @@ class _ShapeLoggingOrtSession:
                 component_name=self._component_name,
                 max_width=self._max_input_width,
             )
-        return self._session.run(output_names, bounded_feed, *args, **kwargs)
+        profiler = self._profiler_provider()
+        if profiler is None:
+            return self._session.run(output_names, bounded_feed, *args, **kwargs)
+        shape = tuple(getattr(next(iter(bounded_feed.values()), None), "shape", ()))
+        providers = getattr(self._session, "get_providers", lambda: ())()
+        with profile_span(
+            profiler,
+            "model",
+            f"model.ocr.{self._component_name}.session_run",
+            {
+                "batch_size": int(shape[0]) if shape else 0,
+                "input_shape": [int(value) for value in shape[:4]],
+                "provider": str(providers[0]) if providers else "unknown",
+            },
+        ):
+            return self._session.run(output_names, bounded_feed, *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -2625,6 +2705,7 @@ def _install_ocr_shape_logging(
     rapidocr_engine: Any,
     *,
     context_provider: Callable[[], str | None],
+    profiler_provider: Callable[[], PipelineProfiler | None],
     rec_max_input_width: int | None = None,
 ) -> None:
     for component_name, component in (
@@ -2640,6 +2721,7 @@ def _install_ocr_shape_logging(
             session,
             component_name,
             context_provider,
+            profiler_provider=profiler_provider,
             max_input_width=(
                 rec_max_input_width if component_name == "rec" else None
             ),

@@ -5,12 +5,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from kronos_analyzer.raid import RaidResult, RaidSkillResult  # noqa: E402
+from kronos_analyzer.analysis_reader import load_video_analysis  # noqa: E402
+from kronos_analyzer.phase_normalization import aggregate_observations  # noqa: E402
 from kronos_analyzer.session_aggregator import SceneObservation  # noqa: E402
 from kronos_analyzer.season_database import SeasonVideoInput, build_season_database  # noqa: E402
 from kronos_analyzer.skill_card_use_inference import (  # noqa: E402
@@ -18,6 +21,7 @@ from kronos_analyzer.skill_card_use_inference import (  # noqa: E402
     _reconcile_costs,
     infer_video_skill_card_uses,
 )
+from kronos_analyzer.cost_correction import ResolvedCostPoint  # noqa: E402
 
 
 def _observation(time_ms: int, cost: int | None) -> SceneObservation:
@@ -83,7 +87,7 @@ class CostReconciliationTests(unittest.TestCase):
         points = _reconcile_costs(
             [_observation(0, -5), _observation(200, -5), _observation(400, 0),
              _observation(600, 0), _observation(800, 11), _observation(1000, 11)],
-            SkillCardUseInferenceConfig(),
+            SkillCardUseInferenceConfig(), use_legacy_badge=True,
         )
         self.assertEqual([point.value for point in points], [-5, 0, 11])
 
@@ -91,40 +95,118 @@ class CostReconciliationTests(unittest.TestCase):
         self.assertEqual(
             _reconcile_costs(
                 [_observation(0, -6), _observation(200, -6), _observation(400, 12), _observation(600, 12)],
-                SkillCardUseInferenceConfig(),
+                SkillCardUseInferenceConfig(), use_legacy_badge=True,
             ),
             [],
         )
         observations = [_observation(0, 4), _observation(900, 4)]
-        self.assertEqual(_reconcile_costs(observations, SkillCardUseInferenceConfig()), [])
+        self.assertEqual(_reconcile_costs(
+            observations, SkillCardUseInferenceConfig(), use_legacy_badge=True,
+        ), [])
         self.assertEqual(
             [point.value for point in _reconcile_costs(
                 observations, SkillCardUseInferenceConfig(cost_confirmation_window_ms=1_000),
+                use_legacy_badge=True,
             )],
             [4],
         )
 
+    def test_prefers_unrounded_gauge_and_drops_unsafe_discontinuities(self) -> None:
+        observations = [_observation(0, 9), _observation(200, 9), _observation(400, 9)]
+        observations[0].raid.cost_gauge_raw = 4.2
+        observations[1].raid.cost_gauge_raw = 1.1
+        observations[2].raid.cost_gauge_raw = 1.2
+        points = _reconcile_costs(observations, SkillCardUseInferenceConfig())
+        self.assertEqual([point.value for point in points], [4.2, 1.2])
+        self.assertNotEqual(points[0].continuity_run, points[1].continuity_run)
+
+    def test_explicit_unresolved_costs_do_not_fall_back_to_legacy_badges(self) -> None:
+        observations = [_observation(0, 5), _observation(200, 5)]
+        unresolved = [
+            ResolvedCostPoint(0, 0, None, None, 5, None, "unresolved", "gauge_missing", False),
+            ResolvedCostPoint(20, 200, None, None, 5, None, "unresolved", "gauge_missing", False),
+        ]
+        self.assertEqual(
+            _reconcile_costs(
+                observations, SkillCardUseInferenceConfig(), resolved_costs=unresolved,
+            ),
+            [],
+        )
+
+    def test_unsafe_point_splits_cost_continuity(self) -> None:
+        observations = [_observation(0, None), _observation(200, None), _observation(400, None)]
+        resolved = [
+            ResolvedCostPoint(0, 0, None, 5, None, 5, "gauge", "ok", True),
+            ResolvedCostPoint(20, 200, None, None, None, None, "unresolved", "gap", False),
+            ResolvedCostPoint(40, 400, None, 1, None, 1, "gauge", "ok;after_gap", True),
+        ]
+        points = _reconcile_costs(
+            observations, SkillCardUseInferenceConfig(), resolved_costs=resolved,
+        )
+        self.assertNotEqual(points[0].continuity_run, points[1].continuity_run)
+
 
 class SkillCardUseInferenceTests(unittest.TestCase):
+    def test_preloaded_analysis_skips_duplicate_load_and_aggregation(self) -> None:
+        rows = [
+            (0, None, ("A", "B", "C"), None, False),
+            (200, None, ("A", "B", "C"), None, False),
+            (400, None, ("A", "B", "C"), None, False),
+            (600, None, ("wrong", "B", "C"), 0, False),
+            (800, None, ("wrong", "B", "C"), 0, False),
+            (1000, None, ("A", "B", "C"), None, False),
+            (1200, None, ("D", "B", "C"), None, False),
+            (1400, None, ("D", "B", "C"), None, False),
+            (1600, None, ("D", "B", "C"), None, False),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = _artifact(directory, rows)
+            loaded = load_video_analysis(artifact)
+            summaries = aggregate_observations(loaded.observations)
+            expected = infer_video_skill_card_uses(
+                artifact, cost_policy="legacy_badge",
+            )
+            with (
+                patch(
+                    "kronos_analyzer.skill_card_use_inference.load_video_analysis",
+                    side_effect=AssertionError("unexpected reload"),
+                ),
+                patch(
+                    "kronos_analyzer.skill_card_use_inference.aggregate_observations",
+                    side_effect=AssertionError("unexpected aggregation"),
+                ),
+            ):
+                actual = infer_video_skill_card_uses(
+                    artifact,
+                    cost_policy="legacy_badge",
+                    observations=loaded.observations,
+                    summaries=summaries,
+                )
+        self.assertEqual(actual, expected)
+
+    def test_preloaded_analysis_requires_observations_and_summaries_together(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must be supplied together"):
+            infer_video_skill_card_uses("unused.duckdb", observations=[])
+
     def test_raised_replacement_uses_pre_state_and_infers_cost_above_five(self) -> None:
         rows = [
             (0, 2, ("A", "B", "C"), None, False),
             (200, 2, ("A", "B", "C"), None, False),
             (400, None, ("A", "B", "C"), None, False),
-            (600, None, ("wrong", "B", "C"), 0, False),
-            (800, -4, ("wrong", "B", "C"), 0, False),
+            (600, None, ("A", "B", "C"), 0, False),
+            (800, -4, ("A", "B", "C"), 0, False),
             (1000, -4, ("A", "B", "C"), None, False),
             (1200, None, ("D", "B", "C"), None, False),
             (1400, None, ("D", "B", "C"), None, False),
             (1600, None, ("D", "B", "C"), None, False),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            use = infer_video_skill_card_uses(_artifact(directory, rows))[0]
+            use = infer_video_skill_card_uses(_artifact(directory, rows), cost_policy="legacy_badge")[0]
         self.assertEqual((use.video_time_ms, use.skill_card_id, use.inferred_use_cost), (600, "A", 6))
         self.assertTrue(use.raised_evidence)
         self.assertFalse(use.brightness_evidence)
 
-    def test_single_raised_observation_requires_brightness(self) -> None:
+    def test_raised_replacement_is_confirmed_without_resolved_cost(self) -> None:
         rows = [
             (0, None, ("A", "B", "C"), None, False),
             (200, None, ("A", "B", "C"), None, False),
@@ -136,10 +218,10 @@ class SkillCardUseInferenceTests(unittest.TestCase):
             (1400, None, ("D", "B", "C"), None, False),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            use = infer_video_skill_card_uses(_artifact(directory, rows))[0]
+            use = infer_video_skill_card_uses(_artifact(directory, rows), cost_policy="legacy_badge")[0]
         self.assertTrue(use.brightness_evidence)
         self.assertIsNone(use.inferred_use_cost)
-        self.assertEqual(use.evidence_status, "cost_unresolved")
+        self.assertEqual(use.evidence_status, "confirmed")
 
     def test_cost_only_fallback_is_anchored_to_deduction_start(self) -> None:
         rows = [
@@ -154,7 +236,7 @@ class SkillCardUseInferenceTests(unittest.TestCase):
             (1600, None, ("D", "B", "C"), None, False),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            use = infer_video_skill_card_uses(_artifact(directory, rows))[0]
+            use = infer_video_skill_card_uses(_artifact(directory, rows), cost_policy="legacy_badge")[0]
         self.assertEqual((use.video_time_ms, use.inferred_use_cost), (600, 5))
         self.assertFalse(use.raised_evidence)
         self.assertTrue(use.cost_evidence)
@@ -172,7 +254,38 @@ class SkillCardUseInferenceTests(unittest.TestCase):
             (1600, None, ("D", "E", "C"), None, False),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(infer_video_skill_card_uses(_artifact(directory, rows)), ())
+            self.assertEqual(infer_video_skill_card_uses(
+                _artifact(directory, rows), cost_policy="legacy_badge",
+            ), ())
+
+    def test_raised_use_does_not_attach_cost_across_continuity_barrier(self) -> None:
+        rows = [
+            (0, None, ("A", "B", "C"), None, False),
+            (200, None, ("A", "B", "C"), None, False),
+            (400, None, ("A", "B", "C"), None, False),
+            (600, None, ("wrong", "B", "C"), 0, False),
+            (800, None, ("wrong", "B", "C"), 0, False),
+            (1000, None, ("A", "B", "C"), None, False),
+            (1200, None, ("D", "B", "C"), None, False),
+            (1400, None, ("D", "B", "C"), None, False),
+            (1600, None, ("D", "B", "C"), None, False),
+        ]
+        resolved = [
+            ResolvedCostPoint(1, 0, 0, 5, None, 5, "gauge", "ok", True),
+            ResolvedCostPoint(2, 200, 200, 5.1, None, 5.1, "gauge", "ok", True),
+            ResolvedCostPoint(3, 400, 400, None, None, None, "unresolved", "gap", False),
+            ResolvedCostPoint(4, 600, 600, None, None, None, "unresolved", "gap", False),
+            ResolvedCostPoint(5, 800, 800, 5, None, 5, "gauge", "ok", True),
+            ResolvedCostPoint(6, 1000, 1000, 1, None, 1, "gauge", "ok", True),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            use = infer_video_skill_card_uses(
+                _artifact(directory, rows),
+                resolved_costs_by_team={(1, 1): resolved},
+            )[0]
+        self.assertTrue(use.raised_evidence)
+        self.assertFalse(use.cost_evidence)
+        self.assertIsNone(use.inferred_use_cost)
 
     def test_season_build_inserts_evidence_config_and_skips_idempotently(self) -> None:
         rows = [

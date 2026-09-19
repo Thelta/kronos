@@ -45,15 +45,28 @@ def _script_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
-def _validate_schema(connection: duckdb.DuckDBPyConnection) -> None:
+def _validate_schema(connection: duckdb.DuckDBPyConnection, database_path: Path) -> int:
     tables = {row[0] for row in connection.execute("SHOW TABLES").fetchall()}
-    if "timeline_ticks" not in tables:
-        raise GraphGenerationError("the database has no timeline_ticks table")
     if "season_metadata" not in tables:
         raise GraphGenerationError("the database has no season_metadata table")
 
+    version = connection.execute("SELECT schema_version FROM season_metadata").fetchone()
+    version = int(version[0]) if version else -1
+    if version == 4:
+        if not {"videos", "teams"}.issubset(tables):
+            raise GraphGenerationError("the release database is missing videos or teams")
+        if not (database_path.parent / "timelines").is_dir():
+            raise GraphGenerationError("the release database has no timelines directory")
+        return version
+    if "timeline_ticks" not in tables:
+        raise GraphGenerationError("the database has no timeline_ticks table")
+
     columns = {row[0] for row in connection.execute("DESCRIBE timeline_ticks").fetchall()}
-    missing = sorted(REQUIRED_COLUMNS - columns)
+    required = set(REQUIRED_COLUMNS)
+    if "resolved_cost" in columns:
+        required -= {"cost", "attempt_index", "team_index"}
+        required |= {"resolved_cost", "source_attempt_index", "source_team_index"}
+    missing = sorted(required - columns)
     if missing:
         raise GraphGenerationError(
             "timeline_ticks is missing required columns: " + ", ".join(missing)
@@ -61,17 +74,20 @@ def _validate_schema(connection: duckdb.DuckDBPyConnection) -> None:
     metadata = connection.execute(
         "SELECT schema_version, raid_timer_max_ms FROM season_metadata"
     ).fetchone()
-    if metadata is None or metadata[0] != 2 or metadata[1] is None:
-        raise GraphGenerationError("the database is not a Plana-stats schema-v2 season database")
+    if metadata is None or metadata[0] not in {2, 3} or metadata[1] is None:
+        raise GraphGenerationError("the database is not a supported Plana-stats schema-v2/v3 season database")
+    return version
 
 
 def _select_video_id(
     connection: duckdb.DuckDBPyConnection,
     requested_video_id: str | None,
+    *, release: bool = False,
 ) -> str:
     video_ids = [
         str(row[0])
         for row in connection.execute(
+            "SELECT video_id FROM videos ORDER BY video_id" if release else
             """
             SELECT DISTINCT youtube_video_id
             FROM timeline_ticks
@@ -113,32 +129,43 @@ def generate_graph(
         raise GraphGenerationError(f"could not open database: {exc}") from exc
 
     try:
-        _validate_schema(connection)
-        selected_video_id = _select_video_id(connection, video_id)
-        timer_max_ms = int(connection.execute(
-            "SELECT raid_timer_max_ms FROM season_metadata"
-        ).fetchone()[0])
-        rows: list[list[Any]] = [
-            list(row)
-            for row in connection.execute(
-                """
-                SELECT
-                    timer_ms,
-                    frame_index,
-                    attempt_index,
-                    team_index,
-                    normalized_remaining_hp,
-                    cost,
-                    hp_evidence_status,
-                    timer_text
+        version = _validate_schema(connection, database_path)
+        release = version == 4
+        selected_video_id = _select_video_id(connection, video_id, release=release)
+        if release:
+            timer_max_ms = int(connection.execute(
+                "SELECT battle_timer_max_ms FROM season_metadata"
+            ).fetchone()[0])
+            timeline = database_path.parent / "timelines" / f"{selected_video_id}.parquet"
+            if not timeline.is_file():
+                raise GraphGenerationError(f"timeline file is missing for video ID {selected_video_id!r}")
+            rows = [list(row) for row in connection.execute("""
+                SELECT p.battle_timer_ms, p.frame_index, t.sequence_id, t.sequence_order,
+                       p.normalized_hp, p.resolved_cost, p.hp_evidence, NULL,
+                       NULL, NULL, NULL, NULL, t.sequence_id
+                FROM read_parquet(?) p JOIN teams t USING(team_id)
+                WHERE p.battle_timer_ms IS NOT NULL
+                ORDER BY p.frame_index
+            """, [str(timeline)]).fetchall()]
+        else:
+            timer_max_ms = int(connection.execute(
+                "SELECT raid_timer_max_ms FROM season_metadata"
+            ).fetchone()[0])
+            columns = {row[0] for row in connection.execute("DESCRIBE timeline_ticks").fetchall()}
+            reviewed = "resolved_cost" in columns
+            attempt = "source_attempt_index" if reviewed else "attempt_index"
+            team = "source_team_index" if reviewed else "team_index"
+            cost = "resolved_cost" if reviewed else "cost"
+            extra = (", raw_gauge_cost, cost_source, cost_correction_reason, raw_badge_cost, sequence_id"
+                     if reviewed else "")
+            rows = [list(row) for row in connection.execute(
+                f"""
+                SELECT timer_ms, frame_index, {attempt}, {team}, normalized_remaining_hp,
+                       {cost}, hp_evidence_status, timer_text {extra}
                 FROM timeline_ticks
-                WHERE youtube_video_id = ?
-                  AND timer_ms IS NOT NULL
+                WHERE youtube_video_id = ? AND timer_ms IS NOT NULL
                 ORDER BY frame_index
-                """,
-                [selected_video_id],
-            ).fetchall()
-        ]
+                """, [selected_video_id]).fetchall()]
         invalid_timer = next((row for row in rows if int(row[0]) < 0 or int(row[0]) > timer_max_ms), None)
         if invalid_timer is not None:
             raise GraphGenerationError(
@@ -157,7 +184,8 @@ def generate_graph(
     hp_values = [int(row[4]) for row in rows if row[4] is not None]
     if not hp_values:
         raise GraphGenerationError(f"video ID {selected_video_id!r} has no normalized HP values")
-    cost_values = [int(row[5]) for row in rows if row[5] is not None]
+    cost_values = [float(row[5]) for row in rows if row[5] is not None]
+    cost_values.extend(float(row[8]) for row in rows if len(row) > 8 and row[8] is not None)
 
     config = {
         "title": f"{selected_video_id} — remaining HP and cost",
@@ -168,8 +196,8 @@ def generate_graph(
         "videoId": selected_video_id,
         "database": database_path.name,
         "hpMaximum": _nice_hp_ceiling(max(hp_values)),
-        "costMinimum": min([-5, *cost_values]),
-        "costMaximum": max([11, *cost_values]),
+        "costMinimum": math.floor(min([-5, *cost_values])),
+        "costMaximum": math.ceil(max([11, *cost_values])),
         "timerMaximumMs": timer_max_ms,
     }
 

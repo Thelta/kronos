@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import gc
 import json
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Any, Mapping, Sequence, TypeVar
 
 from .ort_runtime import (
@@ -13,6 +14,7 @@ from .ort_runtime import (
     bind_ort_session,
     create_ort_session,
 )
+from .pipeline_profiler import PipelineProfiler, profile_span
 
 if TYPE_CHECKING:
     import numpy as np
@@ -27,8 +29,17 @@ LayerT = TypeVar("LayerT", bound="OrtModelLayer")
 class OrtModelLayer:
     """Named-input/output adapter around one globally configured ORT session."""
 
-    def __init__(self, binding: OrtSessionBinding):
+    def __init__(
+        self,
+        binding: OrtSessionBinding,
+        *,
+        profiler: PipelineProfiler | None = None,
+        profile_model_name: str | None = None,
+    ):
         self.binding = binding
+        self._profiler = profiler
+        self._profile_model_name = profile_model_name
+        self._runtime_owner_thread_id: int | None = None
         self.input_names = tuple(item.name for item in binding.session.get_inputs())
         self.output_names = tuple(item.name for item in binding.session.get_outputs())
         if not self.input_names:
@@ -67,13 +78,25 @@ class OrtModelLayer:
         self,
         feeds: Mapping[str, Any],
         output_names: Sequence[str] | None = None,
+        *,
+        profile_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self._assert_runtime_owner()
         self._validate_feeds(feeds)
         requested_outputs = tuple(output_names or self.output_names)
         unknown_outputs = [name for name in requested_outputs if name not in self.output_names]
         if unknown_outputs:
             raise ValueError(f"Unknown ONNX model outputs: {unknown_outputs}")
-        values = self.session.run(list(requested_outputs), dict(feeds))
+        if self._profiler is None or self._profile_model_name is None:
+            values = self.session.run(list(requested_outputs), dict(feeds))
+        else:
+            with profile_span(
+                self._profiler,
+                "model",
+                f"model.{self._profile_model_name}.session_run",
+                _model_run_args(feeds, self.active_providers, profile_args),
+            ):
+                values = self.session.run(list(requested_outputs), dict(feeds))
         if len(values) != len(requested_outputs):
             raise RuntimeError(
                 f"ORT returned {len(values)} outputs for {len(requested_outputs)} names"
@@ -84,30 +107,57 @@ class OrtModelLayer:
         self,
         value: Any,
         output_names: Sequence[str] | None = None,
+        *,
+        profile_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if len(self.input_names) != 1:
             raise ValueError(
                 f"run_input() requires one model input, found {self.input_names}"
             )
-        return self.run({self.input_names[0]: value}, output_names)
+        return self.run(
+            {self.input_names[0]: value}, output_names, profile_args=profile_args
+        )
 
     def warmup(
         self,
         feeds: Mapping[str, Any],
         output_names: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        self._assert_runtime_owner()
         self._validate_feeds(feeds)
         requested_outputs = tuple(output_names or self.output_names)
         values = self.binding.warmup(feeds, requested_outputs)
         return dict(zip(requested_outputs, values, strict=True))
 
     def release_runtime_session(self) -> None:
-        """Drop the ORT session on the thread that constructed this layer."""
+        """Drop the ORT session from its claimed, quiescent owner thread."""
 
+        self._assert_runtime_owner()
         binding = self.binding
         self.binding = None
         del binding
         gc.collect()
+
+    def claim_runtime_owner(self) -> None:
+        """Bind all future inference and cleanup to this thread."""
+
+        thread_id = threading.get_ident()
+        owner_thread_id = self._runtime_owner_thread_id
+        if owner_thread_id is None:
+            self._runtime_owner_thread_id = thread_id
+        elif owner_thread_id != thread_id:
+            raise RuntimeError(
+                "ORT model runtime is owned by a different thread: "
+                f"owner={owner_thread_id} current={thread_id}"
+            )
+
+    def _assert_runtime_owner(self) -> None:
+        owner_thread_id = self._runtime_owner_thread_id
+        if owner_thread_id is not None and owner_thread_id != threading.get_ident():
+            raise RuntimeError(
+                "ORT model runtime is owned by a different thread: "
+                f"owner={owner_thread_id} current={threading.get_ident()}"
+            )
 
     def _validate_feeds(self, feeds: Mapping[str, Any]) -> None:
         missing = [name for name in self.input_names if name not in feeds]
@@ -217,11 +267,14 @@ class YOLOModelLayer(OrtModelLayer):
         config: YOLOModelConfig,
         *,
         binding: OrtSessionBinding | None = None,
+        profiler: PipelineProfiler | None = None,
     ) -> None:
         self.config = config
         super().__init__(
             binding
-            or create_ort_session(config.model_path, config.runtime, config.profile)
+            or create_ort_session(config.model_path, config.runtime, config.profile),
+            profiler=profiler,
+            profile_model_name="raid_skill.yolo",
         )
         self.metadata = _model_metadata(self.session)
         _require_metadata_value(self.metadata, "model_kind", "yolo")
@@ -254,27 +307,38 @@ class YOLOModelLayer(OrtModelLayer):
     def predict(self, image: Any) -> list[Detection]:
         return self.predict_batch([image])[0]
 
-    def predict_batch(self, images: Sequence[Any]) -> tuple[list[Detection], ...]:
+    def predict_batch(
+        self,
+        images: Sequence[Any],
+        *,
+        profile_args: Mapping[str, Any] | None = None,
+    ) -> tuple[list[Detection], ...]:
         """Run real cross-image YOLO inference in one ORT invocation."""
 
         import numpy as np
 
         if not images:
             raise ValueError("YOLO predict_batch() requires at least one image")
-        prepared = [self.preprocess(image) for image in images]
-        tensor = np.concatenate([item[0] for item in prepared], axis=0)
+        with profile_span(self._profiler, "model", "model.raid_skill.yolo.preprocess", {
+            "items": len(images), "input_height": self.input_size[0], "input_width": self.input_size[1],
+        }):
+            prepared = [self.preprocess(image) for image in images]
+            tensor = np.concatenate([item[0] for item in prepared], axis=0)
         raw = np.asarray(
-            self.run_input(tensor, self.output_names)[self.output_names[0]]
+            self.run_input(
+                tensor, self.output_names, profile_args=profile_args
+            )[self.output_names[0]]
         )
         if raw.ndim != 3 or raw.shape[0] != len(images) or raw.shape[2] != 6:
             raise ValueError(
                 "YOLO26 batched output must have shape "
                 f"(batch, detections, 6), got {raw.shape}"
             )
-        return tuple(
-            self.postprocess(rows, transform)
-            for rows, (_, transform) in zip(raw, prepared, strict=True)
-        )
+        with profile_span(self._profiler, "model", "model.raid_skill.yolo.postprocess", {"items": len(images)}):
+            return tuple(
+                self.postprocess(rows, transform)
+                for rows, (_, transform) in zip(raw, prepared, strict=True)
+            )
 
     def preprocess(self, image: Any) -> tuple[np.ndarray, _LetterboxTransform]:
         import cv2
@@ -411,11 +475,14 @@ class _ArcFaceEmbeddingLayer(OrtModelLayer):
         config: ArcFaceModelConfig,
         *,
         binding: OrtSessionBinding | None = None,
+        profiler: PipelineProfiler | None = None,
     ) -> None:
         self.config = config
         super().__init__(
             binding
-            or create_ort_session(config.model_path, config.runtime, config.profile)
+            or create_ort_session(config.model_path, config.runtime, config.profile),
+            profiler=profiler,
+            profile_model_name=f"{self.MODEL_KIND}.arcface",
         )
         if len(self.input_names) != 1:
             raise ValueError(
@@ -445,9 +512,11 @@ class _ArcFaceEmbeddingLayer(OrtModelLayer):
         return self.embed_batch([image])[0]
 
     def embed_batch(self, images: Sequence[Any]) -> np.ndarray:
-        tensor = self.preprocess(images)
+        with profile_span(self._profiler, "model", f"model.{self.MODEL_KIND}.arcface.preprocess", {"items": len(images), "image_size": self.image_size}):
+            tensor = self.preprocess(images)
         raw_embedding = self.run_input(tensor, ("embedding",))["embedding"]
-        return self._normalize_embedding_batch(raw_embedding, len(images))
+        with profile_span(self._profiler, "model", f"model.{self.MODEL_KIND}.arcface.output_normalize", {"items": len(images)}):
+            return self._normalize_embedding_batch(raw_embedding, len(images))
 
     def _normalize_embedding_batch(self, raw_embedding: Any, batch_size: int) -> np.ndarray:
         import numpy as np
@@ -511,25 +580,53 @@ class SkillArcFaceLayer(_ArcFaceEmbeddingLayer):
     MODEL_KIND = "skill"
     REQUIRED_OUTPUTS = ("embedding", "identity_logits", "empty_logits")
 
-    def predict_batch(self, images: Sequence[Any]) -> SkillArcFaceBatchOutput:
+    def predict_batch(
+        self,
+        images: Sequence[Any],
+        *,
+        profile_args: Mapping[str, Any] | None = None,
+    ) -> SkillArcFaceBatchOutput:
         import numpy as np
 
-        tensor = self.preprocess(images)
-        outputs = self.run_input(tensor, ("embedding", "empty_logits"))
-        embeddings = self._normalize_embedding_batch(outputs["embedding"], len(images))
-        logits = np.asarray(outputs["empty_logits"], dtype=np.float32).reshape(-1)
-        if logits.shape != (len(images),):
-            raise ValueError(
-                "Skill ArcFace empty logits must contain one value per image, "
-                f"got {logits.shape} for batch {len(images)}"
-            )
-        if not np.isfinite(logits).all():
-            raise ValueError("Skill ArcFace empty logits contain non-finite values")
-        probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
-        return SkillArcFaceBatchOutput(
-            embeddings=embeddings,
-            empty_probabilities=np.ascontiguousarray(probabilities, dtype=np.float32),
+        with profile_span(self._profiler, "model", "model.skill.arcface.preprocess", {"items": len(images), "image_size": self.image_size}):
+            tensor = self.preprocess(images)
+        outputs = self.run_input(
+            tensor, ("embedding", "empty_logits"), profile_args=profile_args
         )
+        with profile_span(self._profiler, "model", "model.skill.arcface.output_normalize", {"items": len(images)}):
+            embeddings = self._normalize_embedding_batch(outputs["embedding"], len(images))
+            logits = np.asarray(outputs["empty_logits"], dtype=np.float32).reshape(-1)
+            if logits.shape != (len(images),):
+                raise ValueError(
+                    "Skill ArcFace empty logits must contain one value per image, "
+                    f"got {logits.shape} for batch {len(images)}"
+                )
+            if not np.isfinite(logits).all():
+                raise ValueError("Skill ArcFace empty logits contain non-finite values")
+            probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
+            return SkillArcFaceBatchOutput(
+                embeddings=embeddings,
+                empty_probabilities=np.ascontiguousarray(probabilities, dtype=np.float32),
+            )
+
+
+def _model_run_args(
+    feeds: Mapping[str, Any],
+    providers: Sequence[str],
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return compact, scalar-only metadata for an ORT boundary."""
+
+    first_value = next(iter(feeds.values()), None)
+    shape = tuple(getattr(first_value, "shape", ()))
+    args = {
+        "batch_size": int(shape[0]) if shape else 0,
+        "input_shape": [int(value) for value in shape[:4]],
+        "provider": str(providers[0]) if providers else "unknown",
+    }
+    if extra:
+        args.update(extra)
+    return args
 
 
 def _validate_bgr_image(image: Any) -> Any:

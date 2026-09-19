@@ -149,6 +149,56 @@ The season database contains resolved site-facing timers and authoritative team
 assignments, but not the raw OCR/repair audit trail; that evidence remains in the
 analysis artifact.
 
+### Reviewed season exports
+
+The review index has a **Download reviewed export** action. It snapshots the
+current review decisions and downloads a ZIP rooted at the season name. The
+folder contains `season.duckdb`, per-video Parquet timelines, `validation.json`,
+`dataset.json`, one CSV per release table, and a standalone `report.html`.
+Source media is linked rather than included. Review graphs and reviewed exports
+use the same HP/cost correction rules; no raw analysis evidence is overwritten.
+
+The equivalent CLI builds a fresh schema-v4 release:
+
+```powershell
+uv run kronos-analyzer build-season-db `
+  --season S87 `
+  --youtube-analysis VIDEO_ID outputs/youtube/S87/analysis/VIDEO_ID.analysis.duckdb `
+  --review-store outputs/roster-review/review.duckdb `
+  --output outputs/plana-stats/S87/season.duckdb `
+  --bundle outputs/plana-stats/S87-reviewed.zip
+```
+
+Repeat `--youtube-analysis` for additional videos. CLI access requires the
+review server to release its database lock; the download button works while
+the server is running. `--students-json` optionally supplies a newer catalog's
+`SquadType` metadata. Omitting `--review-store` retains the existing schema-v2,
+incremental analysis-only builder.
+
+Only current, settled `confirmed`/`corrected` teams on enabled videos are
+published. Other decisions, retired segments, invalid role assignments, and
+teams requiring re-review are listed in `validation.json`. The release database
+contains only `season_metadata`, `videos`, `teams`, `team_members`, and
+`skill_card_uses`. Strikers occupy slots 1–4 and specials 5–6, including teams
+with empty slots.
+
+For edited footage, expand **Attempt sequence** on a team. Give a showcase its
+own sequence name and choose **Showcase**; later main teams can retain or resume
+the original sequence name. Sequence changes are append-only review decisions.
+HP boundary mismatches produce warnings rather than automatic regrouping.
+
+Each Parquet timeline contains the stable team ID, frame/video/timer positions,
+normalized HP, resolved cost, HP evidence, and reserved nullable `groggy` and
+`extras` fields. Raw readings and correction diagnostics remain in analysis and
+validation outputs. JSON nests members under teams; CSV preserves release tables
+and uses empty cells for null values. Re-export after changing a verdict;
+reviewed snapshots replace atomically.
+
+See [HP correction evidence](docs/hp_corrections.md) and
+[cost correction policy](docs/cost_corrections.md) for the verified failures,
+conservative repair limits, and remaining uncertainty. Yesod analysis is blocked
+until its lantern cost mechanics are supported.
+
 ### Visual analysis debugger
 
 Browse every sampled frame, including unresolved, character-select, pause, and
@@ -182,7 +232,9 @@ Omit `--raid-season` to use the current JP raid. The default history path is
 elsewhere. Query results must have an eight-digit score in the title, and live
 or archive results are excluded. Repeated active-season runs reuse a per-query
 cursor with a 30-minute overlap. Explicit historical seasons always search the
-whole collection window. Discovery accepts up to 200 matching videos per JP/EN
+whole collection window: raid start through 14 days after raid start, capped at
+the current time. This includes uploads after the raid ends. Discovery accepts
+up to 200 matching videos per JP/EN
 query by default; pass `--max-results-per-query 0` to exhaust all available
 pages. Broad historical ranges are split into 168-hour windows by default and
 merged by YouTube video ID; use `--query-slice-hours 0` to disable slicing.
@@ -238,9 +290,29 @@ run or customize the page.
 
 ### Download and analyze YouTube batches
 
-Run one temporary filesystem-backed batch. Candidates are taken from the selected
-season, ordered by the eight-digit score in the title from highest to lowest, and
-processed 20 at a time. The whole batch downloads before analysis starts.
+Batch analysis accepts the same OCR, decoder, and raid-skill batch settings as
+`analyze-video`. Pass the same values to reuse the same inference shapes; for
+example, `--mobile-ocr-batch-size 1 --ocr-rec-batch-size 32
+--ocr-rec-preprocess torch_fused --video-decoder-device cuda
+--raid-skill-yolo-batch-size 1 --raid-skill-arcface-batch-size 4`.
+`--pipeline-profile` writes a separate `VIDEO_ID.pipeline-trace.json` and its
+summary beside each analysis artifact. Download start/completion and prefetch
+pause/resume messages are also printed to the console; a full two-video prefetch
+queue deliberately pauses downloading until analysis frees a slot.
+
+The baseline experimental cost gauge reader runs automatically. Add
+`--cost-gauge-flash-experiment` to `youtube-batch` to enable its optional
+single-frame flash correction for new analyses (default: off). Existing completed
+or recovered analyses are reused; use a fresh output root for a clean comparison.
+
+Run one filesystem-backed batch. Candidates are taken from the selected season,
+ordered by the eight-digit score in the title from highest to lowest, and processed
+20 at a time. One sequential downloader runs in the background: each completed
+download begins analysis immediately while the next video downloads. Analysis still
+runs one video at a time and retains its OCR engine. Auxiliary YOLO, ArcFace, and
+cost sessions are reopened per video using the existing TensorRT cache settings,
+because their inference workers release them when each video ends. At most two completed
+videos wait in memory for analysis; the downloader waits before fetching more.
 
 ```powershell
 uv run kronos-analyzer youtube-batch `
@@ -257,18 +329,44 @@ Omit `--loop` to process only one batch. Use `--idle-seconds` to control the
 empty-queue polling delay. `yt-dlp`, FFmpeg, and either `--youtube-api-key` or
 `YOUTUBE_API_KEY` must be available.
 
-No processing queue or additional database is created. Existing files provide
-resume state:
+Three editable text files track processing state, with one YouTube video ID per
+line: `not-analyzed.txt`, `analyzed.txt`, and `failure.txt`, under
+`outputs/youtube/S87/`. Discovery adds IDs absent from all three files. Downloads
+and analysis failures move to `failure.txt`; successful analysis moves to
+`analyzed.txt`. To retry, remove an ID from its current file and put it in
+`not-analyzed.txt`. Edit files between runs; run only one batch process per season.
+Queue order does not override score ordering or downloaded-backlog priority.
+`current-download.txt` and `current-analysis.txt` show the active ID, or are empty
+when idle. They are informational: active IDs remain in `not-analyzed.txt` until
+they finish. Both current files are reset when a batch starts and cleared when it
+ends or is interrupted.
 
-```text
-outputs/youtube/S87/videos/VIDEO_ID.mp4
-outputs/youtube/S87/analysis/VIDEO_ID.analysis.duckdb
-```
+On the first run without queue files, existing canonical analysis artifacts are
+imported into `analyzed.txt`. Thereafter the text files control processing state.
+Metadata comes from the discovery catalog, so queued IDs must exist there.
 
-An existing analysis artifact skips that video. An existing source video is
-analyzed without downloading it again. Source videos are retained permanently
-and are placed at their final paths before analysis, so `view-analysis` can use
-the recorded `source_video_path` without an explicit `--video` argument.
+In loop mode, a historical season stops polling discovery after its 14-day
+collection window has ended and a successful discovery pass has completed after
+that window. Missing or unpopulated catalogs remain eligible for an initial
+discovery, and failed or partial passes retry with bounded backoff. Queue edits
+and ban changes are still picked up at each normal idle poll.
+
+Source videos remain at `videos/VIDEO_ID.mp4`, and analysis artifacts remain at
+`analysis/VIDEO_ID.analysis.duckdb`. Per-video logs at `logs/VIDEO_ID.log` append
+timestamped download/analysis attempts, yt-dlp output, and error tracebacks.
+The downloader selects the highest resolution up to 1080 pixels high, preferring
+VP9, then H.264, then AV1 at the same resolution. Lower resolutions and ultrawide
+videos are accepted. Video analysis fits frames into its 1920x1080 canvas with
+centered padding instead of stretching them. If CUDA decoder initialization fails
+(for example, unsupported AV1 hardware decoding), it falls back to CPU decoding.
+Existing source files are reused; remove a cached low-resolution source file to
+download a higher-quality version when retrying its pending video.
+
+To exclude channels manually, create `outputs/youtube/banned-channels.txt` with one
+YouTube channel ID per line. It is shared by every season, reread before downloads
+and analysis, and leaves excluded videos pending in `not-analyzed.txt`. Removing an
+ID makes those videos eligible on the next batch. Ctrl+C stops new scheduling, lets
+the active download finish, and leaves interrupted analysis pending for retry.
 
 Season imports accept canonical full-download analysis artifacts only: artifact
 `video_time_ms` is persisted directly, where video time zero is YouTube time
@@ -378,3 +476,22 @@ compatibility alias for `--yolo-canvas-fallback`.
 
 See [docs/thumbnail_roster_debugging.md](/D:/projects/kronos/docs/thumbnail_roster_debugging.md)
 for score-diagnosis and PyTorch-versus-ONNX commands.
+
+### Export descriptions, scores, and battle time
+
+Reviewed exports read `outputs/video-discovery/discovery.sqlite3` locally; the CLI
+can override it with `--discovery-db PATH`. A reviewed release is written as
+`<SEASON>/season.duckdb` plus one `timelines/<video_id>.parquet` file per published
+video. The database contains only `season_metadata`, `videos`, `teams`,
+`team_members`, and `skill_card_uses`; high-volume timeline samples stay in Parquet.
+
+`videos` carries the original title, description, channel ID/name, and one checked
+score. A full title score is compared only with observed main-sequence results;
+showcase scores cannot satisfy that check. A conflict leaves the published score
+null and is recorded in `validation.json` and the HTML report. Missing metadata and
+excluded review rows are reported there as well, outside the release database.
+
+Each team keeps only an observed `battle_time_ms`. Consumers may sum known team
+times within a sequence; an unknown team time remains null and is never converted
+to a zero-duration run. Main and showcase teams stay separated by `attempt_type`
+and `sequence_id`.

@@ -65,6 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     video_parser = subparsers.add_parser("analyze-video", help="Analyze one video into a unified DuckDB artifact.")
     video_parser.add_argument("--input", required=True, help="Video file to analyze.")
+    video_parser.add_argument("--cost-gauge-flash-experiment", action="store_true",
+                              help="Enable experimental single-frame gauge flash correction (default: off).")
     video_parser.add_argument("--output", default="outputs/video", help="Output directory.")
     video_parser.add_argument(
         "--raid-boss",
@@ -88,6 +90,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         required=True,
         help="Canonical skill embedding DuckDB built for the skill model.",
+    )
+    video_parser.add_argument(
+        "--raid-skill-provider",
+        choices=("tensorrt", "cuda", "cpu"),
+        default="tensorrt",
+        help="ONNX Runtime provider for raid-skill YOLO and ArcFace models.",
+    )
+    video_parser.add_argument("--raid-skill-device-id", type=int, default=0)
+    video_parser.add_argument(
+        "--raid-skill-yolo-batch-size", type=int, choices=range(1, 9), default=8,
+        metavar="1-8", help="Maximum frames per raid-skill YOLO batch (default: 8).",
+    )
+    video_parser.add_argument(
+        "--raid-skill-arcface-batch-size", type=int, choices=range(1, 33), default=32,
+        metavar="1-32", help="Maximum portraits per raid-skill ArcFace call (default: 32).",
     )
     video_parser.add_argument(
         "--battle-cost-model", type=Path, required=True,
@@ -225,6 +242,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Permanent videos and analysis artifacts are stored below <root>/<season>.",
     )
     batch_parser.add_argument("--batch-size", type=int, default=20)
+    batch_parser.add_argument("--cost-gauge-flash-experiment", action="store_true",
+                              help="Enable experimental single-frame gauge flash correction (default: off).")
     batch_parser.add_argument("--loop", action="store_true", help="Keep polling after the current catalog is drained.")
     batch_parser.add_argument("--idle-seconds", type=float, default=300.0)
     batch_parser.add_argument("--yt-dlp", default="yt-dlp", help="yt-dlp executable name or path.")
@@ -241,6 +260,24 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument("--raid-skill-yolo-model", type=Path, required=True)
     batch_parser.add_argument("--raid-skill-model", type=Path, required=True)
     batch_parser.add_argument("--raid-skill-cache", type=Path, required=True)
+    batch_parser.add_argument(
+        "--raid-skill-provider",
+        choices=("tensorrt", "cuda", "cpu"),
+        default="tensorrt",
+    )
+    batch_parser.add_argument("--raid-skill-device-id", type=int, default=0)
+    batch_parser.add_argument(
+        "--raid-skill-yolo-batch-size", type=int, choices=range(1, 9), default=8,
+        metavar="1-8", help="Maximum frames per raid-skill YOLO batch (default: 8).",
+    )
+    batch_parser.add_argument(
+        "--raid-skill-arcface-batch-size", type=int, choices=range(1, 33), default=32,
+        metavar="1-32", help="Maximum portraits per raid-skill ArcFace call (default: 32).",
+    )
+    batch_parser.add_argument(
+        "--pipeline-profile", action="store_true",
+        help="Write per-video pipeline traces and summaries beside analysis artifacts.",
+    )
     batch_parser.add_argument("--battle-cost-model", type=Path, required=True)
     batch_parser.add_argument("--battle-cost-provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
     batch_parser.add_argument("--battle-cost-device-id", type=int, default=0)
@@ -296,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     description_parser.add_argument("--force", action="store_true", help="Reparse exact terminal results.")
     description_parser.add_argument("--student-cache", type=Path, default=Path(".cache/schaledb"))
     description_parser.add_argument("--refresh-students", action="store_true", help="Refresh both SchaleDB datasets before parsing.")
-    description_parser.add_argument("--model", default="deepseek-chat")
+    description_parser.add_argument("--model", default="deepseek-flash")
     description_parser.add_argument("--base-url", default="")
     description_parser.add_argument("--seed", type=int, default=123)
     description_parser.add_argument("--max-tokens", type=int, default=8192)
@@ -349,7 +386,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--youtube-analysis", action="append", nargs=2, metavar=("VIDEO_ID", "PATH"), required=True,
         help="YouTube video ID and read-only per-video analysis DuckDB; repeat for more videos.",
     )
-    season_parser.add_argument("--output", type=Path, default=None, help="Defaults to outputs/plana-stats/<SEASON>.duckdb.")
+    season_parser.add_argument("--output", type=Path, default=None,
+                               help="Defaults to outputs/plana-stats/<SEASON>.duckdb, or <SEASON>/season.duckdb for reviewed releases.")
+    season_parser.add_argument("--review-store", type=Path, default=None,
+                               help="Publish a fresh snapshot of settled reviewed teams from this review store.")
+    season_parser.add_argument("--discovery-db", type=Path, default=None,
+                               help="Discovery SQLite database for descriptions and title scores.")
+    season_parser.add_argument("--students-json", type=Path, default=None,
+                               help="Optional student catalog supplying SquadType roles.")
+    season_parser.add_argument("--bundle", type=Path, default=None,
+                               help="Also write a ZIP with <SEASON>/season.duckdb, per-video Parquet timelines, validation, CSV, JSON and HTML.")
     season_parser.set_defaults(handler=handle_build_season_db)
 
     normalize_parser = subparsers.add_parser(
@@ -525,6 +571,9 @@ def handle_dump_ocr(args: argparse.Namespace) -> int:
 
 
 def handle_analyze_video(args: argparse.Namespace) -> int:
+    from .downstream import require_supported_cost_boss
+
+    require_supported_cost_boss(getattr(args, "raid_boss", None))
     started_at = time.perf_counter()
     input_path = Path(args.input)
     if not input_path.is_file():
@@ -547,7 +596,10 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         yolo_model_path=args.raid_skill_yolo_model,
         skill_model_path=args.raid_skill_model,
         canonical_cache_path=args.raid_skill_cache,
-        runtime=OrtRuntimeConfig(preferred_provider="cuda"),
+        runtime=OrtRuntimeConfig(
+            preferred_provider=getattr(args, "raid_skill_provider", "tensorrt"),
+            cuda_device_id=getattr(args, "raid_skill_device_id", 0),
+        ),
     )
     battle_cost_classifier = BattleCostModelLayer(
         BattleCostModelConfig(
@@ -567,10 +619,13 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     analysis_path = output_dir / f"{input_path.stem}.analysis.duckdb"
     result = analyze_video(
         video_path=input_path,
+        cost_gauge_flash_experiment=getattr(args, "cost_gauge_flash_experiment", False),
         engine=engine,
         raid_skill_analyzer=raid_skill_analyzer,
         battle_cost_classifier=battle_cost_classifier,
         mobile_ocr_batch_size=mobile_ocr_batch_size,
+        raid_skill_yolo_batch_size=getattr(args, "raid_skill_yolo_batch_size", 8),
+        raid_skill_arcface_batch_size=getattr(args, "raid_skill_arcface_batch_size", 32),
         timer_ctc_policy=getattr(args, "timer_ctc_policy", "shadow"),
         video_source=create_video_source(
             getattr(args, "video_decoder_device", "auto")
@@ -682,9 +737,10 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
     season = args.raid_season.strip().upper()
     paths = BatchPaths(args.output_root / season)
     analysis_runtime: tuple[Any, Any, Any] | None = None
+    reusable_ocr_engine: Any = None
     analysis_runtime_error: Exception | None = None
 
-    def discover() -> None:
+    def discover() -> int:
         exit_code = run_discovery_command(
             db_path=args.db_path,
             raid_season=season,
@@ -697,9 +753,10 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
             raise RuntimeError(f"YouTube discovery failed with exit code {exit_code}")
         if exit_code == 2:
             logger.warning("YouTube discovery partially failed; processing the results that were retained")
+        return exit_code
 
     def analyze_candidate(candidate: Any, source_path: Path, analysis_path: Path) -> object:
-        nonlocal analysis_runtime, analysis_runtime_error
+        nonlocal analysis_runtime, analysis_runtime_error, reusable_ocr_engine
         recovered = recover_completed_analysis(
             analysis_path,
             source_video_path=source_path,
@@ -716,24 +773,37 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
             raise RuntimeError("Video analysis runtime initialization previously failed") from analysis_runtime_error
         if analysis_runtime is None:
             try:
-                analysis_runtime = _create_video_analysis_runtime(args)
+                analysis_runtime = _create_video_analysis_runtime(args, engine=reusable_ocr_engine)
             except Exception as exc:
                 analysis_runtime_error = exc
                 raise
         engine, raid_skill_analyzer, battle_cost_classifier = analysis_runtime
-        return analyze_video(
-            video_path=source_path,
-            engine=engine,
-            raid_skill_analyzer=raid_skill_analyzer,
-            battle_cost_classifier=battle_cost_classifier,
-            mobile_ocr_batch_size=getattr(args, "mobile_ocr_batch_size", 8),
-            timer_ctc_policy=getattr(args, "timer_ctc_policy", "shadow"),
-            video_source=create_video_source(
-                getattr(args, "video_decoder_device", "auto")
-            ),
-            analysis_path=analysis_path,
-            raid_boss=candidate.raid_label,
-        )
+        reusable_ocr_engine = engine
+        try:
+            return analyze_video(
+                video_path=source_path,
+                cost_gauge_flash_experiment=getattr(args, "cost_gauge_flash_experiment", False),
+                engine=engine,
+                raid_skill_analyzer=raid_skill_analyzer,
+                battle_cost_classifier=battle_cost_classifier,
+                mobile_ocr_batch_size=getattr(args, "mobile_ocr_batch_size", 8),
+                raid_skill_yolo_batch_size=getattr(args, "raid_skill_yolo_batch_size", 8),
+                raid_skill_arcface_batch_size=getattr(args, "raid_skill_arcface_batch_size", 32),
+                timer_ctc_policy=getattr(args, "timer_ctc_policy", "shadow"),
+                video_source=create_video_source(
+                    getattr(args, "video_decoder_device", "auto")
+                ),
+                analysis_path=analysis_path,
+                raid_boss=candidate.raid_label,
+                pipeline_profile_path=(
+                    analysis_path.parent / f"{candidate.video_id}.pipeline-trace.json"
+                    if getattr(args, "pipeline_profile", False) else None
+                ),
+            )
+        finally:
+            # Each video releases auxiliary sessions on its inference workers.
+            # Their closed bindings cannot be reused for the next video.
+            analysis_runtime = None
 
     runner = BatchRunner(
         args.db_path,
@@ -758,21 +828,25 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
     return 0
 
 
-def _create_video_analysis_runtime(args: argparse.Namespace) -> tuple[Any, Any, Any]:
-    ocr_config = OCRBackendConfig(
-        det_batch_num=getattr(args, "mobile_ocr_batch_size", 8),
-        rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
-        rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
-    )
-    prepare_ocr_tensorrt_caches(ocr_config)
-    engine = create_ocr_engine(ocr_config)
+def _create_video_analysis_runtime(args: argparse.Namespace, *, engine: Any = None) -> tuple[Any, Any, Any]:
+    if engine is None:
+        ocr_config = OCRBackendConfig(
+            det_batch_num=getattr(args, "mobile_ocr_batch_size", 8),
+            rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
+            rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
+        )
+        prepare_ocr_tensorrt_caches(ocr_config)
+        engine = create_ocr_engine(ocr_config)
     from .raid_skills import create_raid_skill_analyzer
 
     raid_skill_analyzer = create_raid_skill_analyzer(
         yolo_model_path=args.raid_skill_yolo_model,
         skill_model_path=args.raid_skill_model,
         canonical_cache_path=args.raid_skill_cache,
-        runtime=OrtRuntimeConfig(preferred_provider="cuda"),
+        runtime=OrtRuntimeConfig(
+            preferred_provider=getattr(args, "raid_skill_provider", "tensorrt"),
+            cuda_device_id=getattr(args, "raid_skill_device_id", 0),
+        ),
     )
     battle_cost_classifier = BattleCostModelLayer(
         BattleCostModelConfig(
@@ -943,13 +1017,32 @@ def _ocr_batch_size(value: str) -> int:
 def handle_build_season_db(args: argparse.Namespace) -> int:
     from .season_database import SeasonVideoInput, build_season_database
 
+    review_store = getattr(args, "review_store", None)
+    bundle = getattr(args, "bundle", None)
+    if bundle is not None:
+        protected = {Path(path).resolve() for _video, path in args.youtube_analysis}
+        if review_store is not None:
+            protected.add(Path(review_store).resolve())
+        if Path(bundle).resolve() in protected:
+            raise ValueError("Bundle output must not overwrite an analysis or review database")
+    reviewed_options = {}
+    if review_store is not None:
+        from .roster_review.join import load_join
+        reviewed_options = {"review_store": review_store,
+                            "student_join": load_join(students_path=getattr(args, "students_json", None)),
+                            "discovery_path": getattr(args, "discovery_db", None)}
     result = build_season_database(
         args.season,
         [SeasonVideoInput(youtube_video_id=video_id, analysis_path=path) for video_id, path in args.youtube_analysis],
         output_path=args.output,
+        **reviewed_options,
     )
+    if bundle is not None:
+        from .season_export_bundle import write_export_bundle
+        write_export_bundle(result.output_path, bundle)
     print(json.dumps({
         "output": str(result.output_path), "imported_video_ids": result.imported_video_ids,
+        "bundle": str(bundle) if bundle is not None else None,
         "skipped_video_ids": result.skipped_video_ids, "attempt_count": result.attempt_count,
         "skill_card_use_count": result.skill_card_use_count,
     }, indent=2))

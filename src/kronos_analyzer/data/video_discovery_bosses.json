@@ -12,5 +12,5 @@
   "One Hundred Ghost Tales: Myouki Kurokage": {"jp": "クロカゲ", "en": "Kurokage", "cn": "黑影", "timer_seconds": 240},
   "Decagrammaton: Geburah": {"jp": "ゲブラ", "en": "Geburah", "cn": "盖布拉", "timer_seconds": 240},
   "Decagrammaton: Yesod": {"jp": "イェソド", "en": "Yesod", "cn": "叶索德", "timer_seconds": 270},
-  "The Library of Lore: Drumbarka": {"jp": "ドラムバルカ", "en": "Drumbarka", "cn": "Drumbarka", "timer_seconds": 270}
+  "The Library of Lore: Drumbarka": {"jp": "ドラム缶ガニ", "jp_aliases": ["ドラムバルカ"], "en": "Drumbarka", "cn": "Drumbarka", "timer_seconds": 270}
 }

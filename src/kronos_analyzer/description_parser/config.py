@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_MODEL_ALIAS = "deepseek-chat"
+DEFAULT_MODEL_ALIAS = "deepseek-flash"
 DEFAULT_OPENAI_COMPAT_BASE_URL = "https://api.deepseek.com"
 
 

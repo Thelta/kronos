@@ -262,7 +262,7 @@ class AnalysisReaderTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = _artifact(directory, version=4, events=events)
-            with self.assertRaisesRegex(ValueError, r"video\.analysis\.duckdb uses unsupported schema version 4; supported versions are \[5, 6, 7, 8, 9\]"):
+            with self.assertRaisesRegex(ValueError, r"video\.analysis\.duckdb uses unsupported schema version 4; supported versions are \[5, 6, 7, 8, 9, 10\]"):
                 load_video_analysis(path)
 
     def test_splits_restarts_and_retains_incomplete_tail(self) -> None:

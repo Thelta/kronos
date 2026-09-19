@@ -15,6 +15,7 @@ from .inference_layers import (
     YOLOModelLayer,
 )
 from .ort_runtime import OrtRuntimeConfig
+from .pipeline_profiler import PipelineProfiler, profile_span
 from .raid import RaidSkillResult
 from .skill_recognition import SkillRecognitionConfig, SkillRecognizer
 
@@ -72,6 +73,8 @@ class RaidSkillAnalyzer:
         skill_layer: SkillArcFaceLayer,
         recognizer: SkillRecognizer,
         config: RaidSkillConfig = RAID_SKILL_CONFIG,
+        *,
+        profiler: PipelineProfiler | None = None,
     ) -> None:
         if recognizer.layer is not skill_layer:
             raise ValueError("Raid skill recognizer must use the supplied skill layer")
@@ -79,6 +82,14 @@ class RaidSkillAnalyzer:
         self.skill_layer = skill_layer
         self.recognizer = recognizer
         self.config = config
+        self.configure_profiler(profiler)
+
+    def configure_profiler(self, profiler: PipelineProfiler | None) -> None:
+        """Attach optional tracing without changing model ownership or execution."""
+
+        self._profiler = profiler
+        self.detector._profiler = profiler
+        self.skill_layer._profiler = profiler
 
     def artifact_metadata(self) -> RaidSkillArtifactMetadata:
         cache = self.recognizer.index.metadata
@@ -98,10 +109,42 @@ class RaidSkillAnalyzer:
         )
 
     def release_runtime_sessions(self) -> None:
-        """Keep configs/indexes but release orchestration-side ORT sessions."""
+        """Release both sessions before either is transferred to an owner."""
 
         self.detector.release_runtime_session()
         self.skill_layer.release_runtime_session()
+
+    def create_detection_owner(
+        self,
+        *,
+        profiler: PipelineProfiler | None = None,
+    ) -> "RaidSkillDetectionOwner":
+        """Transfer the existing YOLO layer to its one inference owner.
+
+        This intentionally returns a narrow stage façade instead of another
+        ``RaidSkillAnalyzer``.  The YOLO owner neither references nor keeps
+        the ArcFace session alive.
+        """
+
+        return RaidSkillDetectionOwner(
+            self.detector,
+            self.config,
+            profiler=profiler,
+        )
+
+    def create_recognition_owner(
+        self,
+        *,
+        profiler: PipelineProfiler | None = None,
+    ) -> "RaidSkillRecognitionOwner":
+        """Transfer the existing ArcFace layer to its one inference owner."""
+
+        return RaidSkillRecognitionOwner(
+            self.skill_layer,
+            self.recognizer,
+            self.config,
+            profiler=profiler,
+        )
 
     def prepare_frame(
         self,
@@ -119,11 +162,14 @@ class RaidSkillAnalyzer:
         # Always own the ROI buffer. A full-width contiguous slice can make
         # ``ascontiguousarray`` return a view and accidentally retain the
         # decoded full frame through the model queues.
-        roi = np.array(
-            image[top:bottom, left:right],
-            copy=True,
-            order="C",
-        )
+        with profile_span(self._profiler, "model", "model.raid_skill.frame_prepare", {
+            "roi_width": right - left, "roi_height": bottom - top,
+        }):
+            roi = np.array(
+                image[top:bottom, left:right],
+                copy=True,
+                order="C",
+            )
         if roi.size == 0:
             return PreparedRaidSkillFrame(
                 roi=roi,
@@ -134,11 +180,14 @@ class RaidSkillAnalyzer:
                 frame_index=frame_index,
                 video_time_ms=video_time_ms,
             )
-        detector_image, offset_x, offset_y = _place_roi_on_canvas(
-            roi,
-            scale=self.config.yolo_roi_canvas_scale,
-            fill_value=self.config.yolo_roi_canvas_fill_value,
-        )
+        with profile_span(self._profiler, "model", "model.raid_skill.yolo.canvas_prepare", {
+            "roi_width": int(roi.shape[1]), "roi_height": int(roi.shape[0]),
+        }):
+            detector_image, offset_x, offset_y = _place_roi_on_canvas(
+                roi,
+                scale=self.config.yolo_roi_canvas_scale,
+                fill_value=self.config.yolo_roi_canvas_fill_value,
+            )
         return PreparedRaidSkillFrame(
             roi=roi,
             roi_xyxy=roi_xyxy,
@@ -161,52 +210,49 @@ class RaidSkillAnalyzer:
             if frame.detector_image is not None
         ]
         detections = (
-            iter(self.detector.predict_batch(detector_inputs))
+            iter(self.detector.predict_batch(
+                detector_inputs,
+                profile_args={"candidate_frames": len(frames)},
+            ))
             if detector_inputs
             else iter(())
         )
         results: list[DetectedRaidSkillFrame] = []
-        for frame in frames:
-            if frame.detector_image is None:
-                results.append(DetectedRaidSkillFrame(frame, ()))
-                continue
-            mapped = _apply_nms(
-                [
-                    candidate
-                    for detection in next(detections)
-                    if detection.class_name == self.config.detector_class_name
-                    for candidate in (
-                        _map_detection_from_canvas(
-                            detection,
-                            offset_x=frame.canvas_offset_x,
-                            offset_y=frame.canvas_offset_y,
-                            roi_width=frame.roi.shape[1],
-                            roi_height=frame.roi.shape[0],
-                        ),
-                    )
-                    if candidate is not None
-                ],
-                iou_threshold=self.config.yolo_nms_iou_threshold,
-            )
-            mapped.sort(
-                key=lambda item: (
-                    (item.x1 + item.x2) / 2.0,
-                    (item.y1 + item.y2) / 2.0,
+        with profile_span(self._profiler, "model", "model.raid_skill.yolo.postprocess_crop_materialize", {
+            "candidate_frames": len(frames), "detector_inputs": len(detector_inputs),
+        }):
+            for frame in frames:
+                if frame.detector_image is None:
+                    results.append(DetectedRaidSkillFrame(frame, ()))
+                    continue
+                mapped = _apply_nms(
+                    [
+                        candidate
+                        for detection in next(detections)
+                        if detection.class_name == self.config.detector_class_name
+                        for candidate in (
+                            _map_detection_from_canvas(
+                                detection,
+                                offset_x=frame.canvas_offset_x,
+                                offset_y=frame.canvas_offset_y,
+                                roi_width=frame.roi.shape[1],
+                                roi_height=frame.roi.shape[0],
+                            ),
+                        )
+                        if candidate is not None
+                    ],
+                    iou_threshold=self.config.yolo_nms_iou_threshold,
                 )
-            )
-            cards = tuple(
-                (detection, crop)
-                for detection in mapped
-                for crop in (
-                    _crop_detection_for_recognition(
-                        frame.roi,
-                        detection,
-                        self.config.canonical_card_aspect_ratio,
-                    ),
+                mapped.sort(key=lambda item: ((item.x1 + item.x2) / 2.0, (item.y1 + item.y2) / 2.0))
+                cards = tuple(
+                    (detection, crop)
+                    for detection in mapped
+                    for crop in (_crop_detection_for_recognition(
+                        frame.roi, detection, self.config.canonical_card_aspect_ratio,
+                    ),)
+                    if crop is not None
                 )
-                if crop is not None
-            )
-            results.append(DetectedRaidSkillFrame(frame, cards))
+                results.append(DetectedRaidSkillFrame(frame, cards))
         return tuple(results)
 
     def recognize_detected_frames(
@@ -221,44 +267,43 @@ class RaidSkillAnalyzer:
 
         if card_batch_size <= 0:
             raise ValueError("skill ArcFace card batch size must be positive")
-        all_cards = [
-            card
-            for frame in frames
-            for card in frame.cards
-        ]
+        with profile_span(self._profiler, "model", "model.skill.arcface.card_collection", {
+            "candidate_frames": len(frames), "configured_max_batch_size": card_batch_size,
+        }):
+            all_cards = [card for frame in frames for card in frame.cards]
         if not all_cards:
             return tuple(() for _ in frames)
 
         embedding_parts: list[Any] = []
         probability_parts: list[Any] = []
         crops = [crop for _, crop in all_cards]
-        for start in range(0, len(crops), card_batch_size):
+        for chunk_index, start in enumerate(range(0, len(crops), card_batch_size)):
+            chunk = crops[start : start + card_batch_size]
             output = self.skill_layer.predict_batch(
-                crops[start : start + card_batch_size]
+                chunk,
+                profile_args={
+                    "chunk_index": chunk_index, "chunk_size": len(chunk),
+                    "configured_max_batch_size": card_batch_size, "card_count": len(crops),
+                },
             )
             embedding_parts.append(output.embeddings)
             probability_parts.append(output.empty_probabilities)
-        embeddings = np.concatenate(embedding_parts, axis=0)
-        empty_probabilities = np.concatenate(probability_parts, axis=0)
-        empty_flags = [
-            float(probability) >= self.config.empty_probability_threshold
-            for probability in empty_probabilities
-        ]
-        nonempty_indices = [
-            index for index, empty_flag in enumerate(empty_flags) if not empty_flag
-        ]
+        with profile_span(self._profiler, "model", "model.skill.arcface.output_concat", {"card_count": len(crops)}):
+            embeddings = np.concatenate(embedding_parts, axis=0)
+            empty_probabilities = np.concatenate(probability_parts, axis=0)
+        with profile_span(self._profiler, "model", "model.skill.arcface.empty_filter", {"card_count": len(crops)}):
+            empty_flags = [float(probability) >= self.config.empty_probability_threshold for probability in empty_probabilities]
+            nonempty_indices = [index for index, empty_flag in enumerate(empty_flags) if not empty_flag]
         recognition_by_index: dict[int, Any] = {}
         if nonempty_indices:
-            recognized = self.recognizer.recognize_embeddings(
-                embeddings[nonempty_indices]
-            )
-            recognition_by_index = dict(
-                zip(nonempty_indices, recognized, strict=True)
-            )
+            with profile_span(self._profiler, "model", "model.skill.arcface.canonical_match", {"card_count": len(crops), "nonempty_cards": len(nonempty_indices)}):
+                recognized = self.recognizer.recognize_embeddings(embeddings[nonempty_indices])
+                recognition_by_index = dict(zip(nonempty_indices, recognized, strict=True))
 
         results: list[tuple[RaidSkillFrameDetection, ...]] = []
         global_index = 0
-        for frame in frames:
+        with profile_span(self._profiler, "model", "model.skill.arcface.result_materialize", {"candidate_frames": len(frames), "card_count": len(crops)}):
+         for frame in frames:
             left, top, _, _ = frame.prepared.roi_xyxy
             frame_results: list[RaidSkillFrameDetection] = []
             for detection_index, (detection, _) in enumerate(frame.cards):
@@ -492,6 +537,73 @@ class RaidSkillAnalyzer:
         )
 
 
+class RaidSkillDetectionOwner:
+    """The YOLO-only half of a raid-skill analyzer's runtime ownership.
+
+    This holds the one original detector layer.  It deliberately has no
+    ArcFace layer or recognizer attribute, making accidental cross-owner model
+    retention impossible.
+    """
+
+    def __init__(
+        self,
+        detector: YOLOModelLayer,
+        config: RaidSkillConfig,
+        *,
+        profiler: PipelineProfiler | None = None,
+    ) -> None:
+        self.detector = detector
+        self.config = config
+        self._profiler = profiler
+        self.detector.claim_runtime_owner()
+        self.detector._profiler = profiler
+
+    def detect_prepared_frames(
+        self,
+        frames: Sequence[PreparedRaidSkillFrame],
+    ) -> tuple[DetectedRaidSkillFrame, ...]:
+        return RaidSkillAnalyzer.detect_prepared_frames(self, frames)  # type: ignore[arg-type]
+
+    def release_runtime_session(self) -> None:
+        self.detector.release_runtime_session()
+
+
+class RaidSkillRecognitionOwner:
+    """The ArcFace-only half of a raid-skill analyzer's runtime ownership."""
+
+    def __init__(
+        self,
+        skill_layer: SkillArcFaceLayer,
+        recognizer: SkillRecognizer,
+        config: RaidSkillConfig,
+        *,
+        profiler: PipelineProfiler | None = None,
+    ) -> None:
+        if recognizer.layer is not skill_layer:
+            raise ValueError("Raid skill recognizer must use the supplied skill layer")
+        self.skill_layer = skill_layer
+        self.recognizer = recognizer
+        self.config = config
+        self._profiler = profiler
+        self.skill_layer.claim_runtime_owner()
+        self.skill_layer._profiler = profiler
+
+    def recognize_detected_frames(
+        self,
+        frames: Sequence[DetectedRaidSkillFrame],
+        *,
+        card_batch_size: int = 32,
+    ) -> tuple[tuple[RaidSkillFrameDetection, ...], ...]:
+        return RaidSkillAnalyzer.recognize_detected_frames(  # type: ignore[arg-type]
+            self,
+            frames,
+            card_batch_size=card_batch_size,
+        )
+
+    def release_runtime_session(self) -> None:
+        self.skill_layer.release_runtime_session()
+
+
 def create_raid_skill_analyzer(
     *,
     yolo_model_path: str | Path,
@@ -647,6 +759,8 @@ def _elapsed_ms(started: float) -> float:
 __all__ = [
     "RaidSkillAnalyzer",
     "RaidSkillArtifactMetadata",
+    "RaidSkillDetectionOwner",
     "RaidSkillFrameDetection",
+    "RaidSkillRecognitionOwner",
     "create_raid_skill_analyzer",
 ]

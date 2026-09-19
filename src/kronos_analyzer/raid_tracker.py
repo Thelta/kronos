@@ -11,7 +11,8 @@ from typing import Any, Literal
 import numpy as np
 
 from .ocr_engine import OCREngine
-from .pipeline_profiler import PipelineProfiler
+from .pipeline_profiler import PipelineProfiler, profile_span
+from .cost_gauge_tracker import CostGaugeTracker
 from .battle_cost_recognition import BattleCostModelLayer, CostBadgeROIConfig, CostDecision, resolve_cost_badge_roi
 from .cost_badge_localization import (
     CostBadgeLocalization,
@@ -126,6 +127,7 @@ class RaidTracker:
     # OCR path remains available as an explicit fallback mode for model rollout
     # validation or rollback.
     cost_source: CostValueSource = "classifier"
+    cost_gauge_tracker: CostGaugeTracker | None = None
     timer_max_ms: int = 270_000
     last_frame_detections: tuple[RaidSkillFrameDetection, ...] = field(
         default_factory=tuple,
@@ -180,7 +182,7 @@ class RaidTracker:
         frame_brightness: float | None = None,
     ) -> RaidResult:
         if self.cost_source == "classifier":
-            return self._extract_classifier_cost(
+            result = self._extract_classifier_cost(
                 dump,
                 image_array,
                 engine,
@@ -190,8 +192,8 @@ class RaidTracker:
                 skill_detections=skill_detections,
                 frame_brightness=frame_brightness,
             )
-        if self.cost_source == "ocr":
-            return self._extract_ocr_cost(
+        elif self.cost_source == "ocr":
+            result = self._extract_ocr_cost(
                 dump,
                 image_array,
                 engine,
@@ -199,7 +201,19 @@ class RaidTracker:
                 video_time_ms=video_time_ms,
                 frame_brightness=frame_brightness,
             )
-        raise ValueError(f"Unsupported cost source: {self.cost_source!r}")
+        else:
+            raise ValueError(f"Unsupported cost source: {self.cost_source!r}")
+        if self.cost_gauge_tracker is not None:
+            with profile_span(self.profiler, self.profile_category, "cost_gauge.read"):
+                try:
+                    result.cost_gauge_raw, evidence = self.cost_gauge_tracker.read(
+                        image_array, dump, video_time_ms=video_time_ms,
+                        timer_ms=parse_raid_timer_ms(result.timer))
+                except Exception as exc:
+                    logger.warning("Experimental gauge reading failed: %s", exc)
+                    evidence = {"accepted": False, "issue": "gauge_error", "detail": str(exc)}
+                self.last_field_diagnostics["cost_gauge"] = evidence
+        return result
 
     def prepared_cost_classifier_input(
         self, image_array: Any
@@ -816,6 +830,8 @@ class RaidTracker:
 
     def reset_scene_epoch(self) -> None:
         """Forget held field values at an authoritative non-raid boundary."""
+        if self.cost_gauge_tracker is not None:
+            self.cost_gauge_tracker.reset()
         self.prev_remaining_hp = None
         self.prev_total_hp = None
         self.prev_timer_ms = None

@@ -24,9 +24,9 @@ def normalize_analysis_database(path: str | Path, *, raid_boss: str) -> Path:
     connection = duckdb.connect(str(artifact))
     try:
         version = int(connection.execute("SELECT schema_version FROM analysis_run").fetchone()[0])
-        if version not in {8, NORMALIZED_ANALYSIS_SCHEMA_VERSION}:
+        if version not in {8, 9, 10}:
             raise ValueError(
-                f"Analysis normalization requires schema 8 or 9, found {version}"
+                f"Analysis normalization requires schema 8, 9 or 10, found {version}"
             )
         _ensure_v9_schema(connection, from_version=version)
         connection.execute(
@@ -36,7 +36,7 @@ def normalize_analysis_database(path: str | Path, *, raid_boss: str) -> Path:
                 raid_normalization_config_json = ?
             """,
             [
-                NORMALIZED_ANALYSIS_SCHEMA_VERSION,
+                max(version, NORMALIZED_ANALYSIS_SCHEMA_VERSION),
                 boss.label,
                 boss.timer_max_ms,
                 json.dumps(asdict(RaidNormalizationConfig(timer_max_ms=boss.timer_max_ms)), sort_keys=True),

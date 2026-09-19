@@ -14,6 +14,8 @@
       --panel: #f6f8fa;
       --hp: #0969da;
       --cost: #bf8700;
+      --gauge: #1a7f37;
+      --held: #8250df;
       --shadow: rgba(31, 35, 40, 0.12);
     }
     @media (prefers-color-scheme: dark) {
@@ -25,6 +27,8 @@
         --panel: #161b22;
         --hp: #58a6ff;
         --cost: #d29922;
+        --gauge: #3fb950;
+        --held: #d2a8ff;
         --shadow: rgba(0, 0, 0, 0.36);
       }
     }
@@ -43,14 +47,31 @@
     .swatch { width: 18px; height: 3px; display: inline-block; border-radius: 1px; }
     .hp-swatch { background: var(--hp); }
     .cost-swatch { background: var(--cost); }
+    .gauge-swatch { background: var(--gauge); }
+    .held-swatch { background: repeating-linear-gradient(90deg, var(--held) 0 3px, transparent 3px 6px); }
     .chart-wrap { position: relative; width: 100%; min-height: 500px; }
     .chart { width: 100%; height: 500px; display: block; overflow: visible; }
     .grid, .separator, .crosshair { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
     .separator { stroke-width: 1.5; }
     .hp-line { fill: none; stroke: var(--hp); stroke-width: 2; vector-effect: non-scaling-stroke; }
     .cost-line { fill: none; stroke: var(--cost); stroke-width: 1.75; vector-effect: non-scaling-stroke; }
+    /* The float gauge reading, drawn under the integer cost line and thinner
+       than it. The integer series steps between whole values; this one moves
+       continuously, so where the two agree the amber staircase sits on a green
+       ramp and where they disagree the green runs visibly clear of it. */
+    .gauge-line { fill: none; stroke: var(--gauge); stroke-width: 1.25;
+                  stroke-linejoin: round; opacity: 0.85;
+                  vector-effect: non-scaling-stroke; }
+    /* Overdrawn on top of the HP line wherever hp_evidence_status is not
+       accepted_primary: those points are HP the normalizer carried forward
+       across an OCR dropout, not HP it read. Without this the repaired stretches
+       are indistinguishable from measured ones except by hovering each tick. */
+    .hp-held { fill: none; stroke: var(--held); stroke-width: 2.5;
+               stroke-linecap: round; stroke-dasharray: 2 3;
+               vector-effect: non-scaling-stroke; }
     .hp-point { fill: var(--background); stroke: var(--hp); stroke-width: 2; vector-effect: non-scaling-stroke; }
     .cost-point { fill: var(--background); stroke: var(--cost); stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .gauge-point { fill: var(--background); stroke: var(--gauge); stroke-width: 2; vector-effect: non-scaling-stroke; }
     .plot-hit { fill: transparent; cursor: crosshair; }
     text { fill: var(--muted); font: 12px ui-sans-serif, system-ui, sans-serif; }
     .lane-label, .segment-label { fill: var(--foreground); font-weight: 600; }
@@ -83,6 +104,8 @@
     <div class="legend" aria-label="Series legend">
       <span class="legend-item"><span class="swatch hp-swatch"></span>Normalized remaining HP</span>
       <span class="legend-item"><span class="swatch cost-swatch"></span>Cost</span>
+      <span class="legend-item" id="gauge-legend" hidden><span class="swatch gauge-swatch"></span>Cost gauge fill (raw)</span>
+      <span class="legend-item" id="held-legend" hidden><span class="swatch held-swatch"></span>HP carried forward across an OCR dropout</span>
       <span class="legend-item">Countdown restarts are separated by team segment</span>
     </div>
     <div class="chart-wrap">
@@ -132,6 +155,18 @@
         if (value === null) return "missing";
         return value >= 1000000 ? `${(value / 1000000).toFixed(1)}M` : value.toLocaleString();
       }
+
+      // Index 8 is the raw cost-gauge reading, appended after the eight columns
+      // the Plana-stats generator projects. Rows from that generator are only
+      // eight long, so an absent column reads as undefined and must degrade to
+      // exactly the same "no gauge here" as an explicit null.
+      function gaugeOf(item) {
+        const value = item[8];
+        return value === undefined || value === null ? null : value;
+      }
+
+      const hasGauge = data.some(item => gaugeOf(item) !== null);
+      if (hasGauge) document.getElementById("gauge-legend").hidden = false;
 
       function buildSegments() {
         const segments = [];
@@ -240,16 +275,30 @@
 
           let hpPath = "";
           let hpOpen = false;
+          let heldPath = "";
+          let previousHp = null;
           let costPath = "";
           let costOpen = false;
+          let gaugePath = "";
+          let gaugeOpen = false;
           segment.items.forEach(item => {
             const x = segment.x(item[0]);
             geometry.points.push({ x, item });
             if (item[4] === null) {
               hpOpen = false;
+              previousHp = null;
             } else {
-              hpPath += `${hpOpen ? "L" : "M"} ${x} ${yHp(item[4])} `;
+              const hpY = yHp(item[4]);
+              hpPath += `${hpOpen ? "L" : "M"} ${x} ${hpY} `;
               hpOpen = true;
+              // A lone repaired tick still gets a zero-length subpath, which the
+              // round linecap renders as a dot rather than nothing at all.
+              if (item[6] && item[6] !== "accepted_primary") {
+                heldPath += previousHp === null
+                  ? `M ${x} ${hpY} `
+                  : `M ${previousHp.x} ${previousHp.y} L ${x} ${hpY} `;
+              }
+              previousHp = { x: x, y: hpY };
             }
             if (item[5] === null) {
               costOpen = false;
@@ -257,27 +306,43 @@
               costPath += `${costOpen ? "L" : "M"} ${x} ${yCost(item[5])} `;
               costOpen = true;
             }
+            const gauge = gaugeOf(item);
+            if (gauge === null) {
+              gaugeOpen = false;
+            } else {
+              gaugePath += `${gaugeOpen ? "L" : "M"} ${x} ${yCost(gauge)} `;
+              gaugeOpen = true;
+            }
           });
           if (hpPath) svg.appendChild(node("path", { class: "hp-line", d: hpPath.trim() }));
+          // Drawn before the integer cost line so the stepped series stays the
+          // one on top: the gauge is the reference being compared against.
+          if (gaugePath) svg.appendChild(node("path", { class: "gauge-line", d: gaugePath.trim() }));
           if (costPath) svg.appendChild(node("path", { class: "cost-line", d: costPath.trim() }));
+          if (heldPath) {
+            svg.appendChild(node("path", { class: "hp-held", d: heldPath.trim() }));
+            document.getElementById("held-legend").hidden = false;
+          }
         });
 
         const crosshair = node("line", { class: "crosshair", x1: margin.left, y1: hpTop, x2: margin.left, y2: costBottom, visibility: "hidden" });
         const hpPoint = node("circle", { class: "hp-point", r: 4, visibility: "hidden" });
         const costPoint = node("circle", { class: "cost-point", r: 4, visibility: "hidden" });
+        const gaugePoint = node("circle", { class: "gauge-point", r: 3.5, visibility: "hidden" });
         svg.appendChild(crosshair);
         svg.appendChild(hpPoint);
+        svg.appendChild(gaugePoint);
         svg.appendChild(costPoint);
         const hit = node("rect", { class: "plot-hit", x: margin.left, y: hpTop, width: plotWidth, height: costBottom - hpTop });
-        hit.addEventListener("pointermove", event => inspect(event, crosshair, hpPoint, costPoint));
+        hit.addEventListener("pointermove", event => inspect(event, crosshair, hpPoint, costPoint, gaugePoint));
         hit.addEventListener("pointerleave", () => {
-          [crosshair, hpPoint, costPoint].forEach(element => element.setAttribute("visibility", "hidden"));
+          [crosshair, hpPoint, costPoint, gaugePoint].forEach(element => element.setAttribute("visibility", "hidden"));
           tooltip.classList.remove("is-visible");
         });
         svg.appendChild(hit);
       }
 
-      function inspect(event, crosshair, hpPoint, costPoint) {
+      function inspect(event, crosshair, hpPoint, costPoint, gaugePoint) {
         if (!geometry || geometry.points.length === 0) return;
         const svgBox = svg.getBoundingClientRect();
         const localX = ((event.clientX - svgBox.left) / svgBox.width) * geometry.width;
@@ -300,11 +365,25 @@
           costPoint.setAttribute("cy", geometry.yCost(item[5]));
           costPoint.setAttribute("visibility", "visible");
         }
+        const gauge = gaugeOf(item);
+        if (gauge === null) gaugePoint.setAttribute("visibility", "hidden");
+        else {
+          gaugePoint.setAttribute("cx", nearest.x);
+          gaugePoint.setAttribute("cy", geometry.yCost(gauge));
+          gaugePoint.setAttribute("visibility", "visible");
+        }
         const timerText = item[7] || formatTimer(item[0], true);
-        const costText = item[5] === null ? "missing" : item[5];
+        const costText = item[5] === null ? "missing" : Number(item[5].toFixed(3));
+        const provenance = item[9] ? ` · ${item[9]} (${item[10] || ''})` : '';
+        const sequence = item[12] ? ` · sequence ${item[12]}` : '';
+        const badgeText = item.length > 11 ? ` · badge ${item[11] ?? 'missing'}` : '';
+        // Only mentioned on videos that carry the field at all -- on the rest
+        // every tick would read "gauge missing", which says nothing.
+        const gaugeText = !hasGauge ? "" :
+          ` · gauge ${gauge === null ? "missing" : gauge.toFixed(2)}`;
         const status = item[6] ? item[6].replaceAll("_", " ") : "unknown evidence";
-        detail.textContent = `${timerText} · frame ${item[1]} · A${item[2]}/T${item[3]} · HP ${formatHp(item[4])} · cost ${costText} · ${status}`;
-        tooltip.textContent = `${timerText} · HP ${formatHp(item[4])} · cost ${costText}`;
+        detail.textContent = `${timerText} · frame ${item[1]} · A${item[2]}/T${item[3]}${sequence} · HP ${formatHp(item[4])} · cost ${costText}${provenance}${gaugeText}${badgeText} · ${status}`;
+        tooltip.textContent = `${timerText} · HP ${formatHp(item[4])} · cost ${costText}${provenance}${gaugeText}`;
         tooltip.classList.add("is-visible");
         const wrapBox = wrap.getBoundingClientRect();
         const tooltipWidth = tooltip.getBoundingClientRect().width;

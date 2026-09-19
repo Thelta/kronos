@@ -80,8 +80,13 @@ def set_evidence_wrong(
             f"signal {signal!r} is not uploader-authored; evidence-wrong applies "
             f"only to {', '.join(EVIDENCE_AUTHORED_SIGNALS)} -- game footage can "
             f"be misread but not wrong")
+    latest = int(connection.execute(
+        "SELECT coalesce(max(seq), 0) FROM evidence_wrong").fetchone()[0])
     seq = int(connection.execute(
         "SELECT nextval('evidence_wrong_seq')").fetchone()[0])
+    while seq <= latest:
+        seq = int(connection.execute(
+            "SELECT nextval('evidence_wrong_seq')").fetchone()[0])
     connection.execute(
         "INSERT INTO evidence_wrong VALUES (?, ?, ?, ?, ?, ?, ?, now(), ?)",
         [seq, video_id, int(start_frame), int(end_frame), signal, sid,

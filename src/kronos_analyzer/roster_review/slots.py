@@ -123,6 +123,14 @@ class SlotAssignment:
 
 
 @dataclass(frozen=True, slots=True)
+class RoleSlotResolution:
+    """Publication-safe assignments, or explicit issues that block a team."""
+
+    assignments: tuple[SlotAssignment, ...]
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SignalStrikerOrder:
     """One signal's striker order over the students every signal named."""
 
@@ -315,6 +323,54 @@ def assign_slots(
     return assignments
 
 
+def assign_role_slots(
+    assignments: Sequence[SlotAssignment],
+    roles: Mapping[str, str | None],
+) -> RoleSlotResolution:
+    """Place strikers in 1..4 and specials in 5..6 without dropping members.
+
+    Existing positions are retained when they are valid for the member's role.
+    Invalid, duplicate, or missing positions are assigned deterministically to
+    an open slot for that role and marked ``form``. Unknown roles and role
+    overflow are returned as issues so publication can exclude the whole team.
+    """
+    unknown = sorted(item.sid for item in assignments if roles.get(item.sid) not in {"striker", "special"})
+    striker_count = sum(roles.get(item.sid) == "striker" for item in assignments)
+    special_count = sum(roles.get(item.sid) == "special" for item in assignments)
+    issues: list[str] = []
+    if unknown:
+        issues.append("unknown_role:" + ",".join(unknown))
+    if striker_count > STRIKER_SLOTS:
+        issues.append(f"striker_overflow:{striker_count}")
+    if special_count > 2:
+        issues.append(f"special_overflow:{special_count}")
+    if issues:
+        return RoleSlotResolution((), tuple(issues))
+
+    valid_slots = {"striker": tuple(range(1, 5)), "special": (5, 6)}
+    taken: set[int] = set()
+    placed: dict[str, SlotAssignment] = {}
+    for item in sorted(assignments, key=lambda value: (value.slot_index, value.sid)):
+        role = roles.get(item.sid)
+        if role is None or item.slot_index not in valid_slots[role] or item.slot_index in taken:
+            continue
+        taken.add(item.slot_index)
+        placed[item.sid] = item
+
+    for item in sorted(assignments, key=lambda value: (value.slot_index, value.sid)):
+        if item.sid in placed:
+            continue
+        role = roles.get(item.sid)
+        if role is None:
+            continue
+        slot = next(value for value in valid_slots[role] if value not in taken)
+        taken.add(slot)
+        placed[item.sid] = SlotAssignment(item.sid, slot, UNSOURCED)
+    return RoleSlotResolution(
+        tuple(sorted(placed.values(), key=lambda value: value.slot_index)), ()
+    )
+
+
 __all__ = [
     "OrderDiscrepancy",
     "SLOT_PRECEDENCE",
@@ -322,8 +378,10 @@ __all__ = [
     "SignalStrikerOrder",
     "SlotAssignment",
     "SlotOrder",
+    "RoleSlotResolution",
     "UNSOURCED",
     "assign_slots",
+    "assign_role_slots",
     "order_discrepancy",
     "resolve_slot_order",
     "signal_positions",

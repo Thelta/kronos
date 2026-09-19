@@ -11,6 +11,12 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from kronos_analyzer.season_database import SeasonVideoInput, build_season_database  # noqa: E402
 from kronos_analyzer.cli import build_parser  # noqa: E402
+from kronos_analyzer.roster_review.join import load_join  # noqa: E402
+from kronos_analyzer.roster_review.schema import connect as connect_review  # noqa: E402
+from kronos_analyzer.roster_review.truth import TruthMember, write_truth  # noqa: E402
+from kronos_analyzer.roster_review.sequences import set_sequence_override  # noqa: E402
+from kronos_analyzer.analysis_reader import aggregate_video_attempts  # noqa: E402
+from kronos_analyzer.roster_review.video_status import set_video_status  # noqa: E402
 
 
 def make_artifact(directory: str, name: str, ranking: int, *, raw_name: str | None = None) -> Path:
@@ -35,7 +41,232 @@ def make_artifact(directory: str, name: str, ranking: int, *, raw_name: str | No
     return path
 
 
+def make_three_team_artifact(directory: str) -> Path:
+    path = make_artifact(directory, "three.duckdb", 1)
+    import duckdb
+    connection = duckdb.connect(str(path))
+    try:
+        connection.execute("DELETE FROM frame_events")
+        connection.execute("DELETE FROM raid_timer_resolutions")
+        connection.execute("DELETE FROM raid_team_segments")
+        for team_index, (entry, exit_hp) in enumerate(((1000, 900), (900, 700), (900, 600)), start=1):
+            start = team_index * 10
+            connection.execute("INSERT INTO raid_team_segments VALUES (1, ?, ?)", [team_index, "initial" if team_index == 1 else "confirmed_timer_reset"])
+            for offset, hp in enumerate((entry, exit_hp)):
+                frame = start + offset
+                timer = f"00:{50 - offset:02d}.000"
+                connection.execute(
+                    "INSERT INTO frame_events VALUES (?, ?, 'raid', '', ?, NULL, NULL, false, false)",
+                    [frame, frame * 100, json.dumps({"boss_remaining_hp": hp, "boss_total_hp": 1000, "timer": timer, "cost": 1})],
+                )
+                connection.execute(
+                    "INSERT INTO raid_timer_resolutions VALUES (?, ?, 1, ?, 'valid', 'observed_primary', ?)",
+                    [frame, timer, team_index, "confirmed_start" if offset == 0 and team_index > 1 else "none"],
+                )
+            result_frame = start + 2
+            connection.execute(
+                "INSERT INTO frame_events VALUES (?, ?, 'result', '', ?, NULL, NULL, false, false)",
+                [result_frame, result_frame * 100, json.dumps({"outcome": "defeat", "ranking_point": None, "battle_time_ms": 1000})],
+            )
+    finally:
+        connection.close()
+    return path
+
+
 class SeasonDatabaseTests(unittest.TestCase):
+    def test_reviewed_export_excludes_disabled_video_from_videos_table(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = make_artifact(directory, "disabled.duckdb", 1)
+            team = aggregate_video_attempts(artifact)[0].team_segments[0]
+            store_path = Path(directory) / "review.duckdb"
+            store = connect_review(store_path)
+            store.execute("INSERT INTO review_run VALUES (1,now(),'test','hash','corpus','{}')")
+            store.execute("INSERT INTO video VALUES ('disabled', ?, NULL, 'Decagrammaton: Binah', NULL, 1)", [str(artifact)])
+            store.execute(
+                "INSERT INTO segment (video_id,start_frame,end_frame,first_seen_run,last_seen_run,attempt_seen,team_seen) VALUES ('disabled',?,?,?,?,1,1)",
+                [team.started_at_frame_index, team.ended_at_frame_index, 1, 1],
+            )
+            write_truth(store, video_id="disabled", start_frame=team.started_at_frame_index,
+                        end_frame=team.ended_at_frame_index, status="confirmed",
+                        members=[TruthMember("10000")])
+            set_video_status(store, video_id="disabled", status="disabled",
+                             reason="wrong_raid")
+            store.close()
+            output = Path(directory) / "season.duckdb"
+            result = build_season_database(
+                "S87", [SeasonVideoInput("disabled", artifact)], output_path=output,
+                review_store=store_path, student_join=load_join(),
+            )
+            self.assertEqual(result.imported_video_ids, ())
+            import duckdb
+            connection = duckdb.connect(str(output), read_only=True)
+            self.assertEqual(connection.execute("SELECT count(*) FROM videos").fetchone(), (0,))
+            connection.close()
+            validation = json.loads((output.parent / "validation.json").read_text(encoding="utf-8"))
+            self.assertIn("video_disabled", {row["code"] for row in validation["warnings"]})
+
+    def test_reviewed_sequence_keeps_showcase_damage_out_of_resumed_main(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = make_three_team_artifact(directory)
+            summary = aggregate_video_attempts(artifact)[0]
+            self.assertEqual(len(summary.team_segments), 3)
+            store_path = Path(directory) / "review.duckdb"
+            store = connect_review(store_path)
+            store.execute("INSERT INTO review_run VALUES (1,now(),'test','hash','corpus','{}')")
+            store.execute("INSERT INTO video VALUES ('v', ?, NULL, 'Decagrammaton: Binah', NULL, 1)", [str(artifact)])
+            for team in summary.team_segments:
+                store.execute(
+                    "INSERT INTO segment (video_id,start_frame,end_frame,first_seen_run,last_seen_run,attempt_seen,team_seen) VALUES ('v',?,?,?,?,1,?)",
+                    [team.started_at_frame_index, team.ended_at_frame_index, 1, 1, team.segment_index],
+                )
+                write_truth(store, video_id="v", start_frame=team.started_at_frame_index,
+                            end_frame=team.ended_at_frame_index, status="corrected",
+                            members=[TruthMember(str(10000 + team.segment_index), 1)])
+            first, showcase, resumed = summary.team_segments
+            for team in (first, resumed):
+                set_sequence_override(store, video_id="v", start_frame=team.started_at_frame_index,
+                                      end_frame=team.ended_at_frame_index, sequence_id="main")
+            set_sequence_override(store, video_id="v", start_frame=showcase.started_at_frame_index,
+                                  end_frame=showcase.ended_at_frame_index,
+                                  sequence_id="showcase", sequence_kind="showcase")
+            store.close()
+            join_path = Path(directory) / "join.json"
+            join_path.write_text(json.dumps({
+                "students": {str(10000 + index): {"jp": str(index), "en": str(index), "dev": str(index), "path": str(index), "role": "striker"} for index in range(1, 4)},
+                "portraits": {},
+            }), encoding="utf-8")
+            output = Path(directory) / "season.duckdb"
+            build_season_database(
+                "S87", [SeasonVideoInput("v", artifact)], output_path=output,
+                review_store=store_path, student_join=load_join(portraits_path=join_path),
+            )
+            import duckdb
+            connection = duckdb.connect(str(output), read_only=True)
+            totals = connection.execute(
+                "SELECT sequence_id,sum(damage),sum(battle_time_ms),count(*) FROM teams GROUP BY sequence_id ORDER BY sequence_id"
+            ).fetchall()
+            self.assertEqual(totals, [("main", 400, 2000, 2), ("showcase", 200, 1000, 1)])
+            self.assertEqual(connection.execute(
+                "SELECT sequence_order FROM teams WHERE sequence_id='main' ORDER BY sequence_order"
+            ).fetchall(), [(1,), (2,)])
+            connection.close()
+
+    def test_reviewed_partial_attempt_nulls_totals_and_reports_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = make_three_team_artifact(directory)
+            summary = aggregate_video_attempts(artifact)[0]
+            store_path = Path(directory) / "review.duckdb"
+            store = connect_review(store_path)
+            store.execute("INSERT INTO review_run VALUES (1,now(),'test','hash','corpus','{}')")
+            store.execute("INSERT INTO video VALUES ('v', ?, NULL, 'Decagrammaton: Binah', NULL, 1)", [str(artifact)])
+            for team in summary.team_segments:
+                store.execute(
+                    "INSERT INTO segment (video_id,start_frame,end_frame,first_seen_run,last_seen_run,attempt_seen,team_seen) VALUES ('v',?,?,?,?,1,?)",
+                    [team.started_at_frame_index, team.ended_at_frame_index, 1, 1, team.segment_index],
+                )
+            first, second, third = summary.team_segments
+            write_truth(store, video_id="v", start_frame=first.started_at_frame_index,
+                        end_frame=first.ended_at_frame_index, status="confirmed",
+                        members=[TruthMember("10001")])
+            write_truth(store, video_id="v", start_frame=second.started_at_frame_index,
+                        end_frame=second.ended_at_frame_index, status="not_a_team", members=[])
+            write_truth(store, video_id="v", start_frame=third.started_at_frame_index,
+                        end_frame=third.ended_at_frame_index, status="confirmed",
+                        members=[TruthMember("10003")])
+            store.execute(
+                "UPDATE segment SET needs_rereview=TRUE WHERE video_id='v' AND start_frame=?",
+                [third.started_at_frame_index],
+            )
+            store.execute(
+                "INSERT INTO segment (video_id,start_frame,end_frame,first_seen_run,last_seen_run,attempt_seen,team_seen) VALUES ('v',90,91,1,1,2,1)"
+            )
+            write_truth(store, video_id="v", start_frame=90, end_frame=91,
+                        status="unverifiable", members=[])
+            store.execute(
+                "INSERT INTO segment (video_id,start_frame,end_frame,first_seen_run,last_seen_run,attempt_seen,team_seen) VALUES ('v',92,93,1,0,3,1)"
+            )
+            write_truth(store, video_id="v", start_frame=92, end_frame=93,
+                        status="confirmed", members=[TruthMember("10001")])
+            store.close()
+            output = Path(directory) / "season.duckdb"
+            build_season_database(
+                "S87", [SeasonVideoInput("v", artifact)], output_path=output,
+                review_store=store_path, student_join=load_join(),
+            )
+            import duckdb
+            connection = duckdb.connect(str(output), read_only=True)
+            self.assertEqual(connection.execute("SELECT count(*) FROM teams").fetchone(), (1,))
+            connection.close()
+            validation = json.loads((output.parent / "validation.json").read_text(encoding="utf-8"))
+            reasons = {row["code"] for row in validation["warnings"]}
+            self.assertTrue({"not_a_team", "needs_rereview", "unverifiable", "retired_segment"} <= reasons)
+
+    def test_reviewed_export_refuses_to_overwrite_any_input_database(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = make_artifact(directory, "source.duckdb", 1)
+            join = load_join()
+            with self.assertRaisesRegex(ValueError, "must not overwrite"):
+                build_season_database(
+                    "S87", [SeasonVideoInput("source", artifact)],
+                    output_path=artifact, review_store=Path(directory) / "review.duckdb",
+                    student_join=join,
+                )
+            self.assertTrue(artifact.is_file())
+
+    def test_reviewed_export_is_fresh_v4_and_uses_reviewed_roster(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = make_artifact(directory, "reviewed.duckdb", 1)
+            store_path = Path(directory) / "review.duckdb"
+            store = connect_review(store_path)
+            store.execute("INSERT INTO review_run VALUES (1,now(),'test','hash','corpus','{}')")
+            store.execute("INSERT INTO video VALUES ('reviewed', ?, NULL, 'Decagrammaton: Binah', NULL, 1)", [str(artifact)])
+            store.execute(
+                "INSERT INTO segment (video_id,start_frame,end_frame,first_seen_run,last_seen_run,attempt_seen,team_seen) "
+                "VALUES ('reviewed',1,1,1,1,1,1)"
+            )
+            write_truth(store, video_id="reviewed", start_frame=1, end_frame=1,
+                        status="corrected", members=[TruthMember("10000", 5, 90, 15, "thumbnail")])
+            # Verdicts written before slot provenance existed legitimately have
+            # nullable positions; export must role-place them without crashing.
+            store.execute("UPDATE truth_member SET slot_index=NULL, slot_source=NULL")
+            store.close()
+            join_path = Path(directory) / "join.json"
+            join_path.write_text(json.dumps({
+                "students": {"10000": {"jp": "アル", "en": "Aru", "dev": "Aru", "path": "aru", "role": "striker"}},
+                "portraits": {},
+            }), encoding="utf-8")
+            output = Path(directory) / "season.duckdb"
+            result = build_season_database(
+                "S87", [SeasonVideoInput("reviewed", artifact)], output_path=output,
+                review_store=store_path, student_join=load_join(portraits_path=join_path),
+            )
+            self.assertEqual(result.attempt_count, 1)
+            import duckdb
+            connection = duckdb.connect(str(output), read_only=True)
+            self.assertEqual(connection.execute("SELECT schema_version FROM season_metadata").fetchone(), (4,))
+            self.assertEqual(
+                connection.execute("SELECT student_id,role,slot,slot_source,star,star_color,star_count FROM team_members").fetchone(),
+                ("10000", "striker", 1, "form", 15, "yellow", 5),
+            )
+            connection.close()
+            import pyarrow.parquet as pq
+            timeline = pq.read_table(output.parent / "timelines" / "reviewed.parquet")
+            self.assertEqual(
+                (timeline["resolved_cost"][0].as_py(), timeline["groggy"][0].as_py(), timeline["extras"][0].as_py()),
+                (None, None, None),
+            )
+            store = connect_review(store_path)
+            write_truth(store, video_id="reviewed", start_frame=1, end_frame=1,
+                        status="corrected", members=[TruthMember("10000", 1, 91, 15, "thumbnail")])
+            store.close()
+            build_season_database(
+                "S87", [SeasonVideoInput("reviewed", artifact)], output_path=output,
+                review_store=store_path, student_join=load_join(portraits_path=join_path),
+            )
+            connection = duckdb.connect(str(output), read_only=True)
+            self.assertEqual(connection.execute("SELECT level FROM team_members").fetchone(), (91,))
+            connection.close()
+
     def test_cli_uses_builder_default_output(self) -> None:
         args = build_parser().parse_args([
             "build-season-db", "--season", "S87", "--youtube-analysis", "video-id", "video.duckdb",

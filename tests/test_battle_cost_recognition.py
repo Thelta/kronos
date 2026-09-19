@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+import json
+import tempfile
 import unittest
 
 import numpy as np
@@ -11,6 +13,7 @@ from kronos_analyzer.battle_cost_recognition import (
     CostBadgeROIConfig, decode_battle_cost_probabilities, resolve_cost_badge_roi,
 )
 from kronos_analyzer.ort_runtime import OrtSessionBinding
+from kronos_analyzer.pipeline_profiler import PipelineProfiler
 
 
 class _Session:
@@ -71,3 +74,23 @@ class BattleCostRecognitionTests(unittest.TestCase):
         layer.predict(image, "nonnegative")
         self.assertEqual(session.tensor.shape, (1, 3, 160, 192))
         np.testing.assert_allclose(session.tensor[0, :, 0, 0], [1.0, -1.0, -1.0])
+
+    def test_layer_records_one_bounded_stage_per_batch_operation(self) -> None:
+        session = _Session()
+        binding = OrtSessionBinding(session, Path("cost.onnx"), "hash", ("CPUExecutionProvider",), None, None)
+        with tempfile.TemporaryDirectory() as directory:
+            trace_path = Path(directory) / "cost.pipeline-trace.json"
+            profiler = PipelineProfiler(trace_path)
+            layer = BattleCostModelLayer(
+                BattleCostModelConfig(Path("cost.onnx")),
+                binding=binding,
+                profiler=profiler,
+            )
+            layer.predict(np.zeros((160, 192, 3), dtype=np.uint8), "nonnegative")
+            profiler.finalize(success=True)
+            events = json.loads(trace_path.read_text(encoding="utf-8"))["traceEvents"]
+        stages = {event["name"]: event["args"] for event in events}
+        self.assertEqual(stages["model.battle_cost.preprocess"]["items"], 1)
+        self.assertEqual(stages["model.battle_cost.session_run"]["batch_size"], 1)
+        self.assertEqual(stages["model.battle_cost.session_run"]["input_shape"], [1, 3, 160, 192])
+        self.assertEqual(stages["model.battle_cost.postprocess"]["items"], 1)

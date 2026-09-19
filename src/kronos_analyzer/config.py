@@ -4,6 +4,33 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class CostGaugeTrackingConfig:
+    acquisition_interval_ms: int = 1000
+    reacquire_after_misses: int = 12
+    separator_support_ratio: float = 0.6
+    separator_min_contrast: float = 1.5
+    search_padding_heights: float = 0.55
+    scale_lower_ratio: float = 0.72
+    scale_upper_ratio: float = 1.22
+    coarse_scale_count: int = 13
+    refinement_scale_count: int = 13
+    fine_radius_pixels: float = 3.0
+    fine_scale_step: float = 0.0005
+    min_template_score: float = 0.85
+    template_interior: tuple[int, int, int, int] = (45, 34, 215, 94)
+
+    def __post_init__(self) -> None:
+        if self.acquisition_interval_ms < 1 or self.reacquire_after_misses < 1:
+            raise ValueError("Gauge retry limits must be positive")
+        if not 0 < self.separator_support_ratio <= 1:
+            raise ValueError("Gauge separator support must be in (0, 1]")
+        if not 0 < self.scale_lower_ratio < self.scale_upper_ratio:
+            raise ValueError("Gauge scale search bounds are invalid")
+        if min(self.coarse_scale_count, self.refinement_scale_count) < 2:
+            raise ValueError("Gauge scale search needs at least two samples")
+
+
+@dataclass(frozen=True)
 class CharacterSelectBoundaryConfig:
     top_keyword: str = "部隊4"
     bottom_keyword: str = "出撃"

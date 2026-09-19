@@ -27,6 +27,7 @@ class RaidNormalizationConfig:
     total_consensus_window_ticks: int = 5
     total_consensus_count: int = 3
     hp_confirmation_ticks: int = 3
+    large_hp_drop_ratio: float = 0.25
     small_hp_increase_ratio: float = 0.001
     phase_entry_ratio: float = 0.05
     phase_prior_remaining_ratio: float = 0.02
@@ -314,6 +315,10 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
         _hp_candidates(observation, position, canonical_total)
         for position, observation in enumerate(selected)
     ]
+    candidate_lists, unconfirmed_large_drops = _suppress_unconfirmed_large_drops(
+        candidate_lists,
+        config=config,
+    )
     selected_path = _best_non_increasing_path(candidate_lists)
     ticks: list[RaidTimelineSample] = []
     accepted: int | None = None
@@ -331,6 +336,13 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
             field_evidence = _boss_hp_evidence(observation)
             if accepted is None:
                 status = "missing"
+            elif position in unconfirmed_large_drops:
+                status = "rejected_unconfirmed_large_drop"
+            elif _has_rejected_hp_evidence(
+                observation,
+                canonical_total=canonical_total,
+            ):
+                status = "rejected_invalid_evidence"
             elif (
                 field_evidence is not None
                 and field_evidence.selected_source == "held_last_valid"
@@ -349,6 +361,10 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
             raw_boss_remaining_hp=raw, raw_boss_total_hp=raid.boss_total_hp,
             hp_evidence_status=status,
             timer_evidence_status=observation.timer_resolution_method,
+            # Passed through untouched, including when it disagrees with
+            # ``cost``: this is a second, independent reading and reconciling
+            # the two here would destroy the comparison it exists for.
+            cost_gauge_raw=raid.cost_gauge_raw,
         )
         ticks.append(tick)
     entry = next((tick.boss_remaining_hp for tick in ticks if tick.boss_remaining_hp is not None), None)
@@ -428,7 +444,17 @@ def _hp_candidates(
         remaining, total = parsed
         if remaining < 0 or (canonical_total is not None and remaining > canonical_total):
             continue
-        if issue == "remaining_hp_parse_failure":
+        # ``remaining_hp_increased`` is produced by the stateful reader after
+        # it has accepted a truncated value.  Keeping that raw primary is what
+        # lets the global path recover the real, higher series.  Other issues
+        # (especially ``total_hp_changed``) say the crop itself is invalid and
+        # must not gain weight merely by appearing on many adjacent frames.
+        if issue not in (None, "remaining_hp_increased"):
+            continue
+        # Popups can cover the leading HP digits while leaving unrelated HUD
+        # numbers in the crop.  Such parses often look monotonic and confident,
+        # but their denominator disagrees with the team's established total.
+        if canonical_total is not None and total not in (None, canonical_total):
             continue
         confidence_points = int(round(max(0.0, min(1.0, confidence or 0.0)) * 1000.0))
         total_bonus = 1000 if canonical_total is not None and total == canonical_total else 0
@@ -451,6 +477,92 @@ def _hp_candidates(
             )
         )
     return candidates
+
+
+def _has_rejected_hp_evidence(
+    observation: SceneObservation,
+    *,
+    canonical_total: int | None,
+) -> bool:
+    """Whether a present numeric reading was rejected as internally invalid."""
+    evidence = _boss_hp_evidence(observation)
+    if evidence is None:
+        return False
+    candidates = [evidence.primary]
+    if evidence.fallback is not None:
+        candidates.append(evidence.fallback)
+    for candidate in candidates:
+        parsed = _hp_evidence_value(candidate.value)
+        if parsed is None:
+            continue
+        _, total = parsed
+        if candidate.issue not in (None, "remaining_hp_increased"):
+            return True
+        if canonical_total is not None and total not in (None, canonical_total):
+            return True
+    return False
+
+
+def _suppress_unconfirmed_large_drops(
+    candidate_lists: list[list[_HPCandidate]],
+    *,
+    config: RaidNormalizationConfig,
+) -> tuple[list[list[_HPCandidate]], set[int]]:
+    """Remove dramatic drops that have no sustained evidence before EOF.
+
+    A skill popup can hide every leading group of the HP number until the
+    video cuts away.  With no later recovery, a monotonic path would otherwise
+    prefer that one terminal numeric fragment.  Ordinary and sustained burst
+    damage remains eligible; only a drop below a quarter of the latest visible
+    value needs the same multi-tick confirmation used elsewhere.
+    """
+    filtered = [list(candidates) for candidates in candidate_lists]
+    rejected: set[int] = set()
+    latest_visible: int | None = None
+    for position, candidates in enumerate(candidate_lists):
+        if not candidates:
+            continue
+        kept: list[_HPCandidate] = []
+        for candidate in candidates:
+            dramatic = (
+                latest_visible is not None
+                and candidate.value < latest_visible * config.large_hp_drop_ratio
+            )
+            if not dramatic or _large_drop_is_confirmed(
+                candidate_lists,
+                position=position,
+                previous=latest_visible,
+                count=config.hp_confirmation_ticks,
+            ):
+                kept.append(candidate)
+            else:
+                rejected.add(position)
+        filtered[position] = kept
+        if kept:
+            # The largest candidate is the conservative reference when both
+            # primary and fallback evidence are present.
+            latest_visible = max(candidate.value for candidate in kept)
+    return filtered, rejected
+
+
+def _large_drop_is_confirmed(
+    candidate_lists: list[list[_HPCandidate]],
+    *,
+    position: int,
+    previous: int,
+    count: int,
+) -> bool:
+    confirmed = 0
+    for candidates in candidate_lists[position:]:
+        if not candidates:
+            continue
+        if any(candidate.value <= previous for candidate in candidates):
+            confirmed += 1
+            if confirmed >= count:
+                return True
+        else:
+            return False
+    return False
 
 
 def _boss_hp_evidence(observation: SceneObservation) -> RaidFieldEvidence | None:

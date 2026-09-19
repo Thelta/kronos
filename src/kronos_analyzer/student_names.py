@@ -22,14 +22,16 @@ def load_student_names() -> list[str]:
             "https://schaledb.com/data/jp/students.min.json",
             headers={"User-Agent": "kronos-analyzer"},
         )
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         names = [entry["Name"] for entry in data.values() if "Name" in entry]
         _cached_student_names = names
         logger.info("Loaded %d student names from schaledb", len(names))
     except Exception:
-        logger.warning("Failed to fetch student names from schaledb, falling back to raw names")
-        _cached_student_names = []
+        logger.warning("Failed to fetch student names from schaledb, using packaged student names")
+        from .roster_review.join import load_join
+
+        _cached_student_names = [student.name for student in load_join().students.values() if student.name]
     return _cached_student_names
 
 

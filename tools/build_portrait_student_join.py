@@ -66,7 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from kronos_analyzer.name_normalization import fold_key  # noqa: E402
 from kronos_analyzer.student_identity import StudentIdentityResolver  # noqa: E402
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 PORTRAIT_PREFIX = "Skill_Portrait_"
 DEFAULT_OUTPUT = (
@@ -122,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     form_index: dict[str, str] = indices["form_conversion"]
     students: dict[str, dict] = json.loads(args.students.read_text(encoding="utf-8"))
     english: dict[str, dict] = json.loads(args.students_en.read_text(encoding="utf-8"))
+    squad_type_by_sid = {
+        str(entry.get("Id", key)): entry.get("SquadType")
+        for key, entry in students.items()
+    }
     resolver = StudentIdentityResolver.from_payload(students, en_payload=english)
     dev_names = {
         (entry.get("DevName") or "").strip(): str(entry["Id"])
@@ -234,6 +238,11 @@ def main(argv: list[str] | None = None) -> int:
                 "en": student.display_name_en,
                 "dev": student.dev_name,
                 "path": student.path_name,
+                "role": (
+                    "striker" if squad_type_by_sid.get(sid) == "Main"
+                    else "special" if squad_type_by_sid.get(sid) == "Support"
+                    else None
+                ),
             }
             for sid, student in sorted(identities.items(), key=lambda i: int(i[0]))
         },

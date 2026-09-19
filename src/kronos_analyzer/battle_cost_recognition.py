@@ -6,9 +6,11 @@ from dataclasses import asdict, dataclass, field
 import gc
 import math
 from pathlib import Path
+import threading
 from typing import Any, Literal, Sequence
 
 from .ort_runtime import OrtRuntimeConfig, OrtSessionBinding, TensorRTShapeProfile, create_ort_session
+from .pipeline_profiler import PipelineProfiler, profile_span
 
 
 CostColorState = Literal["negative", "nonnegative", "unknown"]
@@ -151,8 +153,16 @@ class BattleCostModelConfig:
 class BattleCostModelLayer:
     """Lazy-use ORT layer for one badge-only BGR ROI."""
 
-    def __init__(self, config: BattleCostModelConfig, *, binding: OrtSessionBinding | None = None) -> None:
+    def __init__(
+        self,
+        config: BattleCostModelConfig,
+        *,
+        binding: OrtSessionBinding | None = None,
+        profiler: PipelineProfiler | None = None,
+    ) -> None:
         self.config = config
+        self._profiler = profiler
+        self._runtime_owner_thread_id: int | None = None
         self.binding = binding or create_ort_session(config.model_path, config.runtime, config.profile)
         self.session = self.binding.session
         self.input_names = tuple(item.name for item in self.session.get_inputs())
@@ -193,32 +203,39 @@ class BattleCostModelLayer:
     ) -> tuple[CostDecision, ...]:
         import numpy as np
 
+        self._assert_runtime_owner()
         if not images:
             raise ValueError("battle-cost predict_batch() requires at least one image")
         if len(images) != len(color_states):
             raise ValueError("battle-cost images and color states must have equal lengths")
-        tensor = np.concatenate([self.preprocess(image) for image in images], axis=0)
-        logits = np.asarray(
-            self.session.run(["logits"], {self.input_names[0]: tensor})[0],
-            dtype=np.float64,
-        )
-        expected_shape = (len(images), 45)
-        if logits.shape != expected_shape or not np.isfinite(logits).all():
-            raise ValueError(
-                f"battle-cost ONNX logits must have shape {expected_shape}, got {logits.shape}"
+        with profile_span(self._profiler, "model", "model.battle_cost.preprocess", {
+            "items": len(images), "input_height": 160, "input_width": 192,
+        }):
+            tensor = np.concatenate([self.preprocess(image) for image in images], axis=0)
+        with profile_span(self._profiler, "model", "model.battle_cost.session_run", {
+            "batch_size": len(images), "input_shape": [int(value) for value in tensor.shape[:4]],
+            "provider": self.binding.active_providers[0] if self.binding.active_providers else "unknown",
+        }):
+            raw_logits = self.session.run(["logits"], {self.input_names[0]: tensor})[0]
+        with profile_span(self._profiler, "model", "model.battle_cost.postprocess", {"items": len(images)}):
+            logits = np.asarray(raw_logits, dtype=np.float64)
+            expected_shape = (len(images), 45)
+            if logits.shape != expected_shape or not np.isfinite(logits).all():
+                raise ValueError(
+                    f"battle-cost ONNX logits must have shape {expected_shape}, got {logits.shape}"
+                )
+            scaled = logits / self.temperature
+            scaled -= scaled.max(axis=1, keepdims=True)
+            probabilities = np.exp(scaled)
+            probabilities /= probabilities.sum(axis=1, keepdims=True)
+            return tuple(
+                decode_battle_cost_probabilities(
+                    row,
+                    color_state=color_state,
+                    policy=self.config.policy,
+                )
+                for row, color_state in zip(probabilities, color_states, strict=True)
             )
-        scaled = logits / self.temperature
-        scaled -= scaled.max(axis=1, keepdims=True)
-        probabilities = np.exp(scaled)
-        probabilities /= probabilities.sum(axis=1, keepdims=True)
-        return tuple(
-            decode_battle_cost_probabilities(
-                row,
-                color_state=color_state,
-                policy=self.config.policy,
-            )
-            for row, color_state in zip(probabilities, color_states, strict=True)
-        )
 
     def artifact_metadata(self) -> dict[str, Any]:
         return {
@@ -230,11 +247,33 @@ class BattleCostModelLayer:
         }
 
     def release_runtime_session(self) -> None:
-        """Release the orchestration-side session before worker ownership."""
+        """Release the ORT session from its claimed, quiescent owner thread."""
 
+        self._assert_runtime_owner()
         session = self.session
         binding = self.binding
         self.session = None
         self.binding = None
         del session, binding
         gc.collect()
+
+    def claim_runtime_owner(self) -> None:
+        """Bind all future inference and cleanup to this thread."""
+
+        thread_id = threading.get_ident()
+        owner_thread_id = self._runtime_owner_thread_id
+        if owner_thread_id is None:
+            self._runtime_owner_thread_id = thread_id
+        elif owner_thread_id != thread_id:
+            raise RuntimeError(
+                "battle-cost model runtime is owned by a different thread: "
+                f"owner={owner_thread_id} current={thread_id}"
+            )
+
+    def _assert_runtime_owner(self) -> None:
+        owner_thread_id = self._runtime_owner_thread_id
+        if owner_thread_id is not None and owner_thread_id != threading.get_ident():
+            raise RuntimeError(
+                "battle-cost model runtime is owned by a different thread: "
+                f"owner={owner_thread_id} current={threading.get_ident()}"
+            )

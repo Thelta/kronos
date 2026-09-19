@@ -101,8 +101,13 @@ def set_video_status(
     ).fetchone()[0]:
         raise ValueError(f"no such video: {video_id}")
 
+    latest = int(connection.execute(
+        "SELECT coalesce(max(seq), 0) FROM video_status").fetchone()[0])
     seq = int(connection.execute(
         "SELECT nextval('video_status_seq')").fetchone()[0])
+    while seq <= latest:
+        seq = int(connection.execute(
+            "SELECT nextval('video_status_seq')").fetchone()[0])
     connection.execute(
         "INSERT INTO video_status VALUES (?, ?, ?, ?, ?, now())",
         [seq, video_id, status, reason, note],

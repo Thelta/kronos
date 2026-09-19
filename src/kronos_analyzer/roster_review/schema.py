@@ -53,6 +53,7 @@ CREATE SEQUENCE IF NOT EXISTS review_run_id_seq START 1;
 CREATE SEQUENCE IF NOT EXISTS truth_seq START 1;
 CREATE SEQUENCE IF NOT EXISTS video_status_seq START 1;
 CREATE SEQUENCE IF NOT EXISTS evidence_wrong_seq START 1;
+CREATE SEQUENCE IF NOT EXISTS sequence_override_seq START 1;
 
 CREATE TABLE IF NOT EXISTS review_meta (
     schema_version INTEGER NOT NULL,
@@ -261,6 +262,22 @@ CREATE TABLE IF NOT EXISTS evidence_wrong (
     CHECK (signal IN ('thumbnail', 'description'))
 );
 
+-- Human correction of battle sequence membership. Video order is retained by
+-- segment bounds; this append-only label says which logical attempt a segment
+-- contributes to (or that it is a separately exportable showcase).
+CREATE TABLE IF NOT EXISTS sequence_override (
+    seq           BIGINT PRIMARY KEY,
+    video_id      VARCHAR NOT NULL,
+    start_frame   BIGINT NOT NULL,
+    end_frame     BIGINT NOT NULL,
+    sequence_id   VARCHAR NOT NULL,
+    sequence_kind VARCHAR NOT NULL,
+    reviewed_at   TIMESTAMP NOT NULL,
+    reviewer      VARCHAR NOT NULL DEFAULT '',
+    note          VARCHAR NOT NULL DEFAULT '',
+    CHECK (sequence_kind IN ('main', 'showcase', 'other'))
+);
+
 CREATE TABLE IF NOT EXISTS truth_scan (
     seq          BIGINT  NOT NULL,
     signal       VARCHAR NOT NULL,
@@ -430,6 +447,14 @@ JOIN (
 ) latest USING (video_id, start_frame, end_frame, signal, sid, seq)
 WHERE e.wrong;
 
+CREATE OR REPLACE VIEW sequence_override_current AS
+SELECT s.*
+FROM sequence_override s
+JOIN (
+    SELECT video_id, start_frame, end_frame, MAX(seq) AS seq
+    FROM sequence_override GROUP BY 1, 2, 3
+) latest USING (video_id, start_frame, end_frame, seq);
+
 -- `deviation` minus the rows a human attributed to bad evidence: the training
 -- set. Anti-joined rather than filtered on a flag column so that a segment with
 -- no marks at all -- the overwhelming majority -- costs nothing and cannot be
@@ -462,11 +487,21 @@ WHERE NOT EXISTS (
 -- would contribute nothing but a row of NULLs anyway.
 CREATE OR REPLACE VIEW truth_export AS
 SELECT t.seq, t.video_id, t.start_frame, t.end_frame, t.status, t.reviewed_at,
-       m.sid, m.slot_index, m.slot_source, m.level, m.star
+       m.sid, m.slot_index, m.slot_source, m.level, m.star,
+       o.sequence_id, o.sequence_kind
 FROM truth_current t
 JOIN video_enabled v ON v.video_id = t.video_id
+JOIN segment s ON s.video_id = t.video_id
+              AND s.start_frame = t.start_frame
+              AND s.end_frame = t.end_frame
 JOIN truth_member m ON m.seq = t.seq
-WHERE t.status IN ('confirmed', 'corrected');
+LEFT JOIN sequence_override_current o
+  ON o.video_id = t.video_id
+ AND o.start_frame = t.start_frame
+ AND o.end_frame = t.end_frame
+WHERE t.status IN ('confirmed', 'corrected')
+  AND NOT s.needs_rereview
+  AND s.last_seen_run = v.last_seen_run;
 """
 
 

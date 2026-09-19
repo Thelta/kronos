@@ -16,7 +16,7 @@ from .raid_skills import RaidSkillArtifactMetadata, RaidSkillFrameDetection
 from .raid_boss_catalog import resolve_raid_boss
 
 
-ANALYSIS_STORE_SCHEMA_VERSION = 9
+ANALYSIS_STORE_SCHEMA_VERSION = 10
 
 
 def _record_lifecycle(output_path: Path, phase: str, **details: Any) -> None:
@@ -107,6 +107,7 @@ class VideoAnalysisStore:
                 float(frame_brightness) if frame_brightness is not None else None,
                 brightness_state,
                 bool(brightness_darkened_triggered), bool(brightness_recovery_triggered),
+                scene_payload.get("cost_gauge_raw") if scene_payload is not None and scene == "raid" else None,
             ]
         )
         for detection in detections:
@@ -364,7 +365,8 @@ class VideoAnalysisStore:
                 ocr_lines_json VARCHAR NOT NULL, scene_diagnostics_json VARCHAR,
                 scene_payload_json VARCHAR, frame_brightness FLOAT,
                 brightness_state VARCHAR, brightness_darkened_triggered BOOLEAN NOT NULL,
-                brightness_recovery_triggered BOOLEAN NOT NULL
+                brightness_recovery_triggered BOOLEAN NOT NULL,
+                cost_gauge_raw DOUBLE
             )
             """
         )
@@ -537,13 +539,14 @@ def _event_arrow_table(rows: list[list[Any]]) -> Any:
             pa.array(columns[10], type=pa.string()),
             pa.array(columns[11], type=pa.bool_()),
             pa.array(columns[12], type=pa.bool_()),
+            pa.array(columns[13], type=pa.float64()),
         ],
         names=[
             "frame_index", "video_time_ms", "image_name", "scene",
             "scene_detection_json", "combined_text", "ocr_lines_json",
             "scene_diagnostics_json", "scene_payload_json",
             "frame_brightness", "brightness_state",
-            "brightness_darkened_triggered", "brightness_recovery_triggered",
+            "brightness_darkened_triggered", "brightness_recovery_triggered", "cost_gauge_raw",
         ],
     )
 

@@ -156,22 +156,19 @@ class TorchCodecVideoSource:
 
         from torchcodec.decoders import VideoDecoder, set_cuda_backend
 
-        # TorchCodec 0.13 only supports decoder transforms on CPU. CUDA decode
-        # remains tensor-resident and is normalized by _resize_video_frame_tensor
-        # after each frame is returned.
-        if not str(self._device).startswith("cuda"):
-            from torchcodec.transforms import Resize
-
-            decoder_options["transforms"] = (Resize(self._target_size),)
-
         if str(self._device).startswith("cuda"):
             # TorchCodec 0.12+ defaults to its faster CUDA backend. On native
             # Windows that backend corrupts VP9 YUV420p colors and can repeat
             # early timestamps. The FFmpeg CUDA backend still decodes through
             # NVDEC, returns CUDA tensors, and matches CPU output.
             logger.info("Using TorchCodec FFmpeg CUDA backend")
-            with set_cuda_backend("ffmpeg"):
-                return VideoDecoder(video_path, **decoder_options)
+            try:
+                with set_cuda_backend("ffmpeg"):
+                    return VideoDecoder(video_path, **decoder_options)
+            except RuntimeError as exc:
+                logger.warning("CUDA video decoder initialization failed; falling back to CPU for %s: %s", video_path, exc)
+                decoder_options["device"] = "cpu"
+                self._device = "cpu"
         return VideoDecoder(
             video_path,
             **decoder_options,
@@ -197,7 +194,7 @@ def create_video_source(device: str = "auto") -> TorchCodecVideoSource:
 
 
 def _resize_video_frame_tensor(frame_tensor: Any, size: tuple[int, int]) -> Any:
-    """Enforce the shared HWC uint8 analysis geometry on the source device."""
+    """Fit into the analysis canvas without stretching or cropping the image."""
 
     if tuple(int(value) for value in frame_tensor.shape[:2]) == size:
         return frame_tensor
@@ -211,13 +208,19 @@ def _resize_video_frame_tensor(frame_tensor: Any, size: tuple[int, int]) -> Any:
     )
     if tensor.ndim != 3 or tensor.shape[-1] != 3:
         raise ValueError("TorchCodec video frames must be HWC with three channels")
+    source_height, source_width = (int(value) for value in frame_tensor.shape[:2])
+    scale = min(size[0] / source_height, size[1] / source_width)
+    fitted_size = (max(1, round(source_height * scale)), max(1, round(source_width * scale)))
     resized = functional.interpolate(
         tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32),
-        size=size,
+        size=fitted_size,
         mode="bilinear",
         align_corners=False,
         antialias=True,
     )
+    pad_height, pad_width = size[0] - fitted_size[0], size[1] - fitted_size[1]
+    resized = functional.pad(resized, (pad_width // 2, pad_width - pad_width // 2,
+                                      pad_height // 2, pad_height - pad_height // 2))
     return (
         resized.round_()
         .clamp_(0, 255)
@@ -233,7 +236,10 @@ def analyze_video(
     engine: OCREngine,
     raid_skill_analyzer: RaidSkillAnalyzer,
     battle_cost_classifier: BattleCostModelLayer | None = None,
+    cost_gauge_flash_experiment: bool = False,
     mobile_ocr_batch_size: int = 8,
+    raid_skill_yolo_batch_size: int = 8,
+    raid_skill_arcface_batch_size: int = 32,
     timer_ctc_policy: str = "shadow",
     analysis_path: Path,
     raid_boss: str = "Decagrammaton: Binah",
@@ -242,6 +248,8 @@ def analyze_video(
 ) -> VideoAnalysisResult:
     from .raid_boss_catalog import resolve_raid_boss
 
+    from .downstream import require_supported_cost_boss
+    require_supported_cost_boss(raid_boss)
     boss = resolve_raid_boss(raid_boss)
     analysis_store = VideoAnalysisStore(
         output_path=analysis_path,
@@ -256,7 +264,10 @@ def analyze_video(
         ),
         raid_boss=boss.label,
     )
+    from .cost_gauge_tracker import CostGaugeTracker
+
     raid_tracker = RaidTracker(
+        cost_gauge_tracker=CostGaugeTracker(flash_experiment=cost_gauge_flash_experiment),
         skill_analyzer=raid_skill_analyzer,
         cost_classifier=battle_cost_classifier,
         cost_source="classifier",
@@ -269,22 +280,10 @@ def analyze_video(
         if pipeline_profile_path is not None
         else None
     )
-    # Metadata has already been copied into the store. Runtime sessions are
-    # recreated, used, and destroyed inside their dedicated worker threads.
-    release_skills = getattr(
-        raid_skill_analyzer,
-        "release_runtime_sessions",
-        None,
-    )
-    if callable(release_skills):
-        release_skills()
-    release_cost = getattr(
-        battle_cost_classifier,
-        "release_runtime_session",
-        None,
-    )
-    if callable(release_cost):
-        release_cost()
+    # The auxiliary layers are transferred to their dedicated worker threads
+    # below.  They must stay live here: recreating worker-side layers doubles
+    # TensorRT residency on small GPUs.  Each owner explicitly releases its
+    # transferred runtime session during pipeline cleanup.
     try:
         from .offline_analyzer import analyze_offline_core
 
@@ -296,6 +295,8 @@ def analyze_video(
             video_source=video_source or create_video_source(),
             analysis_frame_interval_ms=ANALYSIS_FRAME_INTERVAL_MS,
             mobile_ocr_batch_size=mobile_ocr_batch_size,
+            raid_skill_yolo_batch_size=raid_skill_yolo_batch_size,
+            raid_skill_arcface_batch_size=raid_skill_arcface_batch_size,
             timer_ctc_policy=timer_ctc_policy,
             pipeline_profiler=pipeline_profiler,
         )
@@ -521,6 +522,10 @@ def build_scene_observation(
     if scene is None:
         return None
 
+    if scene in {"character_select", "result"} and raid_tracker is not None:
+        if raid_tracker.cost_gauge_tracker is not None:
+            raid_tracker.cost_gauge_tracker.reset()
+
     if scene == "character_select":
         students, star_results = extract_students(
             dump=dump,
@@ -574,6 +579,8 @@ def build_scene_observation(
             ocr_evidence_available=True,
         )
         if diagnostic_sink is not None:
+            if raid_tracker is not None and "cost_gauge" in raid_tracker.last_field_diagnostics:
+                diagnostic_sink["cost_gauge"] = raid_tracker.last_field_diagnostics["cost_gauge"]
             from .analysis_diagnostics import build_raid_diagnostics
 
             diagnostic_sink.update(

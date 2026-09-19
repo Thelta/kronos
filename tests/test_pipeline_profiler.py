@@ -10,6 +10,7 @@ from kronos_analyzer.offline_runtime import BoundedCloseableQueue
 from kronos_analyzer.offline_analyzer import _AsyncVideoReader
 from kronos_analyzer.pipeline_profiler import (
     PipelineProfiler,
+    profile_span,
     run_profiled_executor,
 )
 
@@ -146,3 +147,38 @@ def test_profiled_video_reader_flushes_decode_events() -> None:
             if event["name"] == "video.decode_next"
         ]
         assert len(decode_events) == 2
+
+
+def test_nested_spans_keep_bounded_metadata_and_close_on_exception() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        trace_path = Path(directory) / "nested.pipeline-trace.json"
+        profiler = PipelineProfiler(trace_path)
+        try:
+            with profile_span(
+                profiler,
+                "model",
+                "model.skill.arcface.session_run",
+                {
+                    "batch_size": 8,
+                    "chunk_index": 1,
+                    "input_shape": [8, 3, 128, 128],
+                },
+            ):
+                raise RuntimeError("expected")
+        except RuntimeError:
+            pass
+        profiler.finalize(success=False)
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+        event = trace["traceEvents"][0]
+        assert event["name"] == "model.skill.arcface.session_run"
+        assert event["dur"] >= 0
+        assert event["args"] == {
+            "batch_size": 8,
+            "chunk_index": 1,
+            "input_shape": [8, 3, 128, 128],
+        }
+
+
+def test_disabled_span_is_a_noop_context_manager() -> None:
+    with profile_span(None, "model", "model.skill.arcface.session_run"):
+        pass

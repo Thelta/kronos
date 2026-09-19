@@ -16,6 +16,7 @@ from kronos_analyzer.roster_review.slots import (
     STRIKER_SLOTS,
     UNSOURCED,
     assign_slots,
+    assign_role_slots,
     order_discrepancy,
     resolve_slot_order,
     signal_positions,
@@ -208,6 +209,25 @@ def test_discrepancy_never_changes_the_resolved_order() -> None:
     order = resolve_slot_order(claims)
     assert order is not None and order.signal == "thumbnail"
     assert order.sequence() == ["a", "b"]
+
+
+def test_role_slots_move_units_to_their_fixed_slot_groups() -> None:
+    assigned = assign_slots(["special", "striker"], None)
+    result = assign_role_slots(assigned, {"striker": "striker", "special": "special"})
+    assert result.issues == ()
+    assert [(item.sid, item.slot_index, item.slot_source) for item in result.assignments] == [
+        ("striker", 2, UNSOURCED), ("special", 5, UNSOURCED),
+    ]
+
+
+def test_unknown_role_and_role_overflow_block_publication() -> None:
+    unknown = assign_role_slots(assign_slots(["mystery"], None), {"mystery": None})
+    assert unknown.assignments == ()
+    assert unknown.issues == ("unknown_role:mystery",)
+    sids = [f"s{index}" for index in range(5)]
+    overflow = assign_role_slots(assign_slots(sids, None), dict.fromkeys(sids, "striker"))
+    assert overflow.assignments == ()
+    assert overflow.issues == ("striker_overflow:5",)
 
 
 def test_unreadable_evidence_falls_through_rather_than_raising() -> None:

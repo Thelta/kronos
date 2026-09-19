@@ -331,7 +331,7 @@ class VideoPipelineTests(unittest.TestCase):
         )
         self.assertEqual(resize_calls, [])
 
-    def test_torchcodec_cpu_uses_decoder_resize(self) -> None:
+    def test_torchcodec_cpu_preserves_geometry_until_aspect_fit(self) -> None:
         calls: list[dict[str, object]] = []
 
         def video_decoder(_path, **options):
@@ -356,8 +356,32 @@ class VideoPipelineTests(unittest.TestCase):
         ):
             TorchCodecVideoSource(device="cpu")._create_decoder(Path("video.webm"))
 
-        transform = calls[0]["transforms"][0]
-        self.assertEqual(transform.size, ANALYSIS_FRAME_SIZE)
+        self.assertNotIn("transforms", calls[0])
+
+    def test_frame_resize_letterboxes_ultrawide_and_portrait(self) -> None:
+        import torch
+        for shape, content in [((2, 8, 3), (slice(2, 4), slice(0, 8))),
+                               ((8, 2, 3), (slice(0, 6), slice(3, 5)))]:
+            with self.subTest(shape=shape):
+                source = torch.full(shape, 200, dtype=torch.uint8)
+                result = _resize_video_frame_tensor(source, (6, 8))
+                expected = torch.zeros((6, 8, 3), dtype=torch.uint8)
+                expected[content[0], content[1], :] = 200
+                self.assertTrue(torch.equal(result, expected))
+
+    def test_cuda_decoder_initialization_failure_falls_back_to_cpu(self) -> None:
+        from contextlib import nullcontext
+        calls = []
+        decoder = object()
+        def create(path, **kwargs):
+            calls.append(kwargs["device"])
+            if kwargs["device"] == "cuda":
+                raise RuntimeError("AV1 hardware decode unavailable")
+            return decoder
+        fake = SimpleNamespace(VideoDecoder=create, set_cuda_backend=lambda _: nullcontext())
+        with patch.dict(sys.modules, {"torchcodec.decoders": fake}):
+            self.assertIs(TorchCodecVideoSource(device="cuda")._create_decoder(Path("video.mp4")), decoder)
+        self.assertEqual(calls, ["cuda", "cpu"])
 
     def test_build_scene_observation_for_supported_scenes(self) -> None:
         image = np.zeros((40, 40, 3), dtype=np.uint8)
@@ -685,7 +709,7 @@ class VideoPipelineTests(unittest.TestCase):
             ).fetchall()
             connection.close()
             self.assertEqual(detection_count, 0)
-            self.assertEqual(schema_version, 9)
+            self.assertEqual(schema_version, 10)
             self.assertEqual(battle_cost_artifact["model_sha256"], "battle-cost-hash")
             self.assertEqual(event_frames, [(0,), (2,)])
             database = VideoAnalysisDatabase(result.analysis_path)
@@ -873,7 +897,7 @@ class VideoPipelineTests(unittest.TestCase):
                     "kronos_analyzer.raid_skills.create_raid_skill_analyzer",
                     side_effect=lambda **kwargs: initialization_order.append("create_raid")
                     or FakeRaidSkillAnalyzer(),
-                ),
+                ) as create_raid_mock,
                 patch(
                     "kronos_analyzer.cli.BattleCostModelLayer",
                     side_effect=lambda config: initialization_order.append("create_cost")
@@ -902,6 +926,9 @@ class VideoPipelineTests(unittest.TestCase):
                 initialization_order,
                 ["prepare_ocr", "create_ocr", "create_raid", "create_cost"],
             )
+            raid_runtime = create_raid_mock.call_args.kwargs["runtime"]
+            self.assertEqual(raid_runtime.preferred_provider, "tensorrt")
+            self.assertEqual(raid_runtime.cuda_device_id, 0)
             self.assertEqual(
                 analyze_video_mock.call_args.kwargs["mobile_ocr_batch_size"], 8
             )

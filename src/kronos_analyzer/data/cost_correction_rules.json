@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "policy_version": "cost-gauge-v1",
+  "capacity": 10.0,
+  "badge_maximum": 11.0,
+  "minimum_value": 0.0,
+  "value_tolerance": 0.35,
+  "maximum_repair_span_ms": 1200,
+  "maximum_source_gap_ms": 1500,
+  "maximum_passive_regen_per_second": 1.5,
+  "opening_window_ms": 5000,
+  "maximum_opening_grant": 4.26,
+  "maximum_conditional_recovery": 2.17,
+  "maximum_stack_recovery": 4.2,
+  "mechanics": {
+    "negative_cost_overload": {
+      "student_ids": ["20048"],
+      "student_names": ["Nagisa (Swimsuit)"],
+      "catalog_field": "Skills.Ex.Desc"
+    },
+    "opening_cost_grant": {
+      "student_ids": ["10011", "10144"],
+      "student_names": ["Shun", "Shun (Swimsuit) / CH0355_02"],
+      "maximum_by_student_id": {
+        "10011": 3.8,
+        "10144": 4.26
+      },
+      "conditions_by_student_id": {
+        "10011": "once_at_battle_start",
+        "10144": "per_deployed_ally_up_to_six; suppressed_when_another_opening_cost_generator_is_deployed"
+      },
+      "catalog_field": "Skills.Public.Desc"
+    },
+    "conditional_cost_recovery": {
+      "student_ids": ["10116"],
+      "student_names": ["Saori (Dress)"],
+      "condition": "eight_enemies_defeated",
+      "maximum_activations": 3,
+      "catalog_field": "Skills.Public.Desc"
+    },
+    "stack_ex_cost_recovery": {
+      "student_ids": ["10031"],
+      "student_names": ["Aru (New Year)"],
+      "condition": "misdeed_stacks_consumed_by_ex",
+      "catalog_field": "Skills.Ex.Desc"
+    }
+  }
+}

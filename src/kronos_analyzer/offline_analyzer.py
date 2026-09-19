@@ -11,7 +11,7 @@ from pathlib import Path
 from collections import deque
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .evidence_checkpoint import (
     AsyncCheckpointWriter,
@@ -234,7 +234,7 @@ class _FrameResidencyTracker:
 
 
 class _SingleOwnerModelExecutor:
-    """Create, invoke, and destroy one model entirely on one worker thread."""
+    """Create a stage owner and serialize its inference/cleanup on one worker."""
 
     def __init__(
         self,
@@ -242,12 +242,14 @@ class _SingleOwnerModelExecutor:
         name: str,
         factory: Any,
         profiler: PipelineProfiler | None = None,
+        release_runtime_session: bool = False,
     ):
         self._factory = factory
         self._name = name
         self._profiler = profiler
         self._local = threading.local()
-        self._started = False
+        self._initialized = False
+        self._release_runtime_session = release_runtime_session
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=name,
@@ -264,7 +266,7 @@ class _SingleOwnerModelExecutor:
         profile_name: str | None = None,
         profile_args: dict[str, Any] | None = None,
     ) -> Any:
-        self._started = True
+        await self.start()
         return await run_profiled_executor(
             self._executor,
             lambda: operation(self._local.model),
@@ -273,8 +275,19 @@ class _SingleOwnerModelExecutor:
             args=profile_args,
         )
 
+    async def start(self) -> None:
+        """Initialize the owner without performing model inference."""
+
+        if self._initialized:
+            return
+        await asyncio.get_running_loop().run_in_executor(
+            self._executor,
+            lambda: self._local.model,
+        )
+        self._initialized = True
+
     async def close(self) -> None:
-        if self._started:
+        if self._initialized:
             await asyncio.get_running_loop().run_in_executor(
                 self._executor,
                 self._release,
@@ -282,10 +295,26 @@ class _SingleOwnerModelExecutor:
         await shutdown_executor(self._executor, cancel_futures=False)
 
     def _release(self) -> None:
-        model = self._local.model
-        del self._local.model
-        del model
-        gc.collect()
+        model = getattr(self._local, "model", None)
+        if model is None:
+            return
+        try:
+            # The model object can remain reachable through configuration and
+            # tracker state after its owner exits.  Deleting only this local
+            # reference would therefore retain the ORT session and its GPU
+            # allocations.  Release the session explicitly on its sole
+            # inference thread before dropping the owner reference.
+            if self._release_runtime_session:
+                release_sessions = getattr(model, "release_runtime_sessions", None)
+                release_session = getattr(model, "release_runtime_session", None)
+                if callable(release_sessions):
+                    release_sessions()
+                elif callable(release_session):
+                    release_session()
+        finally:
+            del self._local.model
+            del model
+            gc.collect()
 
 
 class _ConcurrentSharedModelExecutor:
@@ -427,6 +456,18 @@ def _ensure_staged_ocr_engine(engine: Any) -> Any:
     return _LegacyStagedOCREngineAdapter(engine)
 
 
+def _profile_model_work(
+    profiler: PipelineProfiler | None,
+    name: str,
+    args: dict[str, Any],
+    operation: Callable[[], Any],
+) -> Any:
+    """Keep detailed CPU model stages nested inside their existing service span."""
+
+    with profile_span(profiler, "model", name, args):
+        return operation()
+
+
 class _OwnerOCREngineProxy:
     """Synchronously expose auxiliary OCR through the async component owners."""
 
@@ -562,11 +603,17 @@ def analyze_offline_core(
     video_source: Any,
     analysis_frame_interval_ms: int,
     mobile_ocr_batch_size: int = 8,
+    raid_skill_yolo_batch_size: int = 8,
+    raid_skill_arcface_batch_size: int = 32,
     timer_ctc_policy: str = "shadow",
     pipeline_profiler: PipelineProfiler | None = None,
 ) -> Any:
     """Run mobile evidence, batched models, and final ordered reduction."""
 
+    from .downstream import require_supported_cost_boss
+    stored_boss = getattr(analysis_store, "raid_boss", None)
+    require_supported_cost_boss(getattr(stored_boss, "label", stored_boss)
+                               if isinstance(stored_boss, str) or hasattr(stored_boss, "label") else None)
     from .video import VideoAnalysisResult
 
     stream_id = video_path.stem
@@ -588,6 +635,7 @@ def analyze_offline_core(
                     "analysis_frame_interval_ms": analysis_frame_interval_ms,
                     "mobile_ocr_batch_size": mobile_ocr_batch_size,
                     "mobile_ocr_pipeline_version": 6,
+                    "frame_geometry": "aspect_fit_1920x1080_v1",
                 }
             ),
         ),
@@ -611,6 +659,8 @@ def analyze_offline_core(
             raid_tracker=raid_tracker,
             timer_arena=timer_arena,
             mobile_ocr_batch_size=mobile_ocr_batch_size,
+            raid_skill_yolo_batch_size=raid_skill_yolo_batch_size,
+            raid_skill_arcface_batch_size=raid_skill_arcface_batch_size,
             timer_ctc_policy=timer_ctc_policy,
             timer_ctc_evidence=mobile_timer_candidates,
             pipeline_profiler=pipeline_profiler,
@@ -700,6 +750,8 @@ def _run_or_restore_mobile_pass(
     raid_tracker: RaidTracker,
     timer_arena: TimerCropArena,
     mobile_ocr_batch_size: int = 8,
+    raid_skill_yolo_batch_size: int = 8,
+    raid_skill_arcface_batch_size: int = 32,
     timer_ctc_policy: str = "off",
     timer_ctc_evidence: dict[MessageKey, Any] | None = None,
     pipeline_profiler: PipelineProfiler | None = None,
@@ -712,6 +764,10 @@ def _run_or_restore_mobile_pass(
 ]:
     if not 1 <= mobile_ocr_batch_size <= 8:
         raise ValueError("mobile OCR batch size must be between 1 and 8")
+    if not 1 <= raid_skill_yolo_batch_size <= 8:
+        raise ValueError("raid skill YOLO batch size must be between 1 and 8")
+    if not 1 <= raid_skill_arcface_batch_size <= 32:
+        raise ValueError("raid skill ArcFace batch size must be between 1 and 32")
     frames: list[_Frame] = []
     decoded_count = 0
     observations: list[SceneObservation] = []
@@ -723,6 +779,13 @@ def _run_or_restore_mobile_pass(
         from .cli import detect_scene_details
 
         staged_engine = _ensure_staged_ocr_engine(engine)
+        configure_ocr_profiler = getattr(staged_engine, "configure_profiler", None)
+        if callable(configure_ocr_profiler):
+            configure_ocr_profiler(pipeline_profiler)
+        skill_analyzer = raid_tracker.skill_analyzer
+        configure_skill_profiler = getattr(skill_analyzer, "configure_profiler", None)
+        if callable(configure_skill_profiler):
+            configure_skill_profiler(pipeline_profiler)
         restored = {
             int(record["frame_index"]): record for record in checkpoint.records()
         }
@@ -956,16 +1019,15 @@ def _run_or_restore_mobile_pass(
                             work,
                             run_profiled_executor(
                                 ocr_prepare_executor,
-                                lambda work=work: staged_engine.prepare_detection_batch(
-                                    [
-                                        _detector_input(decoded)
-                                        for decoded in work.missing
-                                    ],
-                                    [
-                                        decoded.source.image_name
-                                        for decoded in work.missing
-                                    ],
-                                    model_preset="mobile",
+                                lambda work=work: _profile_model_work(
+                                    pipeline_profiler,
+                                    "model.ocr.detector.preprocess",
+                                    {"source_frames": len(work.frames), "candidate_frames": len(work.missing)},
+                                    lambda: staged_engine.prepare_detection_batch(
+                                        [_detector_input(decoded) for decoded in work.missing],
+                                        [decoded.source.image_name for decoded in work.missing],
+                                        model_preset="mobile",
+                                    ),
                                 ),
                                 profiler=pipeline_profiler,
                                 name="ocr.prepare",
@@ -1055,12 +1117,13 @@ def _run_or_restore_mobile_pass(
                             envelope.work,
                             run_profiled_executor(
                                 ocr_postprocess_executor,
-                                lambda detected=envelope.payload, work=envelope.work: (
-                                    _materialize_and_postprocess_detection_batch(
-                                        staged_engine,
-                                        detected,
-                                        work.missing,
-                                    )
+                                lambda detected=envelope.payload, work=envelope.work: _profile_model_work(
+                                    pipeline_profiler,
+                                    "model.ocr.detector.postprocess_crop_materialize",
+                                    {"source_frames": len(work.frames), "candidate_frames": len(work.missing)},
+                                    lambda: _materialize_and_postprocess_detection_batch(
+                                        staged_engine, detected, work.missing,
+                                    ),
                                 ),
                                 profiler=pipeline_profiler,
                                 name="ocr.postprocess_crop",
@@ -1095,11 +1158,15 @@ def _run_or_restore_mobile_pass(
                             "classify",
                             envelope.work,
                             classification_owner.call(
-                                lambda owner, crops=envelope.payload: (
-                                    owner.classify_crop_batch(
-                                        crops,
-                                        model_preset="mobile",
-                                    )
+                                lambda owner, crops=envelope.payload: _profile_model_work(
+                                    pipeline_profiler,
+                                    "model.ocr.classifier.preprocess_postprocess",
+                                    {
+                                        "crops": len(
+                                            getattr(crops, "crops", crops)
+                                        )
+                                    },
+                                    lambda: owner.classify_crop_batch(crops, model_preset="mobile"),
                                 ),
                                 profile_name="ocr.classify",
                                 profile_args={
@@ -1255,12 +1322,13 @@ def _run_or_restore_mobile_pass(
                             "recognize",
                             anchor,
                             recognition_owner.call(
-                                lambda owner, items=items, width=width: (
-                                    owner.infer_scheduled_crops(
-                                        [item.payload for item in items],
-                                        bucket_width=width,
-                                        model_preset="mobile",
-                                    )
+                                lambda owner, items=items, width=width: _profile_model_work(
+                                    pipeline_profiler,
+                                    "model.ocr.recognizer.preprocess_output_transfer",
+                                    {"crops": len(items), "width_bucket": width},
+                                    lambda: owner.infer_scheduled_crops(
+                                        [item.payload for item in items], bucket_width=width, model_preset="mobile",
+                                    ),
                                 ),
                                 profile_name="ocr.recognize",
                                 profile_args=profile_args,
@@ -1272,9 +1340,13 @@ def _run_or_restore_mobile_pass(
                                 anchor,
                                 run_profiled_executor(
                                     ocr_recognition_decode_executor,
-                                    lambda inference=inference: staged_engine.decode_scheduled_recognition(
-                                        inference,
-                                        model_preset="mobile",
+                                    lambda inference=inference: _profile_model_work(
+                                        pipeline_profiler,
+                                        "model.ocr.recognizer.decode_postprocess",
+                                        {"crops": len(items), "width_bucket": width},
+                                        lambda: staged_engine.decode_scheduled_recognition(
+                                            inference, model_preset="mobile",
+                                        ),
                                     ),
                                     profiler=pipeline_profiler,
                                     name="ocr.recognize_decode",
@@ -1288,10 +1360,13 @@ def _run_or_restore_mobile_pass(
                         "recognize",
                         anchor,
                         recognition_owner.call(
-                            lambda owner, items=items, width=width: owner.recognize_scheduled_crops(
-                                [item.payload for item in items],
-                                bucket_width=width,
-                                model_preset="mobile",
+                            lambda owner, items=items, width=width: _profile_model_work(
+                                pipeline_profiler,
+                                "model.ocr.recognizer.preprocess_decode",
+                                {"crops": len(items), "width_bucket": width},
+                                lambda: owner.recognize_scheduled_crops(
+                                    [item.payload for item in items], bucket_width=width, model_preset="mobile",
+                                ),
                             ),
                             profile_name="ocr.recognize",
                             profile_args=profile_args,
@@ -1493,11 +1568,13 @@ def _run_or_restore_mobile_pass(
                             envelope.work,
                             run_profiled_executor(
                                 ocr_assemble_executor,
-                                lambda recognized=envelope.payload: (
-                                    staged_engine.assemble_ocr_batch(
-                                        recognized,
-                                        model_preset="mobile",
-                                    )
+                                lambda recognized=envelope.payload: _profile_model_work(
+                                    pipeline_profiler,
+                                    "model.ocr.assemble",
+                                    {"source_frames": len(envelope.work.frames), "candidate_frames": len(envelope.work.missing)},
+                                    lambda: staged_engine.assemble_ocr_batch(
+                                        recognized, model_preset="mobile",
+                                    ),
                                 ),
                                 profiler=pipeline_profiler,
                                 name="ocr.assemble",
@@ -1669,12 +1746,14 @@ def _run_or_restore_mobile_pass(
                     skill_input,
                     skill_envelopes,
                     raid_tracker.skill_analyzer,
+                    batch_size=raid_skill_yolo_batch_size,
                     profiler=pipeline_profiler,
                 ),
                 _run_skill_arcface_node(
                     skill_envelopes,
                     skill_output,
                     raid_tracker.skill_analyzer,
+                    batch_size=raid_skill_arcface_batch_size,
                     profiler=pipeline_profiler,
                 ),
                 _run_frame_join_node(
@@ -1981,62 +2060,45 @@ async def _publish_mobile_ocr_batch(
         )
 
 
-def _cost_owner_factory(layer: Any):
+def _cost_owner_factory(
+    layer: Any,
+    profiler: PipelineProfiler | None = None,
+):
     from .battle_cost_recognition import BattleCostModelLayer
 
     if isinstance(layer, BattleCostModelLayer):
-        config = layer.config
-        return lambda: BattleCostModelLayer(config)
+        # The CLI-created layer is transferred to this executor.  Recreating
+        # it here would retain a second live ORT/TensorRT allocation until the
+        # original object is collected.
+        def create() -> BattleCostModelLayer:
+            layer.claim_runtime_owner()
+            layer._profiler = profiler
+            return layer
+
+        return create
     return lambda: layer
 
 
-def _skill_yolo_owner_factory(analyzer: Any):
-    from .inference_layers import YOLOModelLayer
+def _skill_yolo_owner_factory(
+    analyzer: Any,
+    profiler: PipelineProfiler | None = None,
+):
     from .raid_skills import RaidSkillAnalyzer
 
     if not isinstance(analyzer, RaidSkillAnalyzer):
         return lambda: analyzer
-    detector_config = analyzer.detector.config
-    config = analyzer.config
-    original_skill_layer = analyzer.skill_layer
-    original_recognizer = analyzer.recognizer
-
-    return lambda: RaidSkillAnalyzer(
-        YOLOModelLayer(detector_config),
-        original_skill_layer,
-        original_recognizer,
-        config,
-    )
+    return lambda: analyzer.create_detection_owner(profiler=profiler)
 
 
-def _skill_arcface_owner_factory(analyzer: Any):
-    from .inference_layers import SkillArcFaceLayer
+def _skill_arcface_owner_factory(
+    analyzer: Any,
+    profiler: PipelineProfiler | None = None,
+):
     from .raid_skills import RaidSkillAnalyzer
-    from .skill_recognition import SkillRecognizer
 
     if not isinstance(analyzer, RaidSkillAnalyzer):
         return lambda: analyzer
-    skill_config = analyzer.skill_layer.config
-    recognizer_index = analyzer.recognizer.index
-    recognizer_config = analyzer.recognizer.config
-    config = analyzer.config
-    original_detector = analyzer.detector
-
-    def create() -> RaidSkillAnalyzer:
-        skill_layer = SkillArcFaceLayer(skill_config)
-        recognizer = SkillRecognizer(
-            skill_layer,
-            recognizer_index,
-            recognizer_config,
-        )
-        return RaidSkillAnalyzer(
-            original_detector,
-            skill_layer,
-            recognizer,
-            config,
-        )
-
-    return create
+    return lambda: analyzer.create_recognition_owner(profiler=profiler)
 
 
 async def _run_cost_node(
@@ -2048,8 +2110,9 @@ async def _run_cost_node(
 ) -> None:
     owner = _SingleOwnerModelExecutor(
         name="kronos-cost-model",
-        factory=_cost_owner_factory(layer),
+        factory=_cost_owner_factory(layer, profiler),
         profiler=profiler,
+        release_runtime_session=True,
     )
     batch: list[_CostFrameWork] = []
 
@@ -2089,6 +2152,7 @@ async def _run_cost_node(
             )
 
     try:
+        await owner.start()
         while True:
             item = await input_queue.get()
             if item is None:
@@ -2109,12 +2173,16 @@ async def _run_skill_yolo_node(
     output_queue: BoundedCloseableQueue[_SkillDetectionEnvelope],
     analyzer: Any,
     *,
+    batch_size: int = SKILL_YOLO_BATCH_SIZE,
     profiler: PipelineProfiler | None = None,
 ) -> None:
+    if not 1 <= batch_size <= 8:
+        raise ValueError("invalid skill yolo batch size")
     owner = _SingleOwnerModelExecutor(
         name="kronos-skill-yolo",
-        factory=_skill_yolo_owner_factory(analyzer),
+        factory=_skill_yolo_owner_factory(analyzer, profiler),
         profiler=profiler,
+        release_runtime_session=True,
     )
     batch: list[_SkillFrameWork] = []
 
@@ -2150,6 +2218,7 @@ async def _run_skill_yolo_node(
         )
 
     try:
+        await owner.start()
         while True:
             item = await input_queue.get()
             if item is None:
@@ -2157,7 +2226,7 @@ async def _run_skill_yolo_node(
                     await flush(batch)
                 return
             batch.append(item)
-            if len(batch) == SKILL_YOLO_BATCH_SIZE:
+            if len(batch) == batch_size:
                 await flush(batch)
                 batch = []
     finally:
@@ -2170,14 +2239,19 @@ async def _run_skill_arcface_node(
     output_queue: BoundedCloseableQueue[_ModelResult],
     analyzer: Any,
     *,
+    batch_size: int = SKILL_ARCFACE_BATCH_SIZE,
     profiler: PipelineProfiler | None = None,
 ) -> None:
+    if not 1 <= batch_size <= 32:
+        raise ValueError("invalid skill arcface batch size")
     owner = _SingleOwnerModelExecutor(
         name="kronos-skill-arcface",
-        factory=_skill_arcface_owner_factory(analyzer),
+        factory=_skill_arcface_owner_factory(analyzer, profiler),
         profiler=profiler,
+        release_runtime_session=True,
     )
     try:
+        await owner.start()
         while True:
             envelope = await input_queue.get()
             if envelope is None:
@@ -2194,7 +2268,7 @@ async def _run_skill_arcface_node(
                 values = await owner.call(
                     lambda owner_analyzer: owner_analyzer.recognize_detected_frames(
                         [detected for _, detected in candidates],
-                        card_batch_size=SKILL_ARCFACE_BATCH_SIZE,
+                        card_batch_size=batch_size,
                     ),
                     profile_name="skill.arcface",
                     profile_args={
@@ -2634,6 +2708,13 @@ def _fresh_tracker(
         cost_classifier=source.cost_classifier,
         cost_classifier_roi=source.cost_classifier_roi,
         cost_source=source.cost_source,
+        cost_gauge_tracker=(
+            type(source.cost_gauge_tracker)(config=source.cost_gauge_tracker.config,
+                                           layout=source.cost_gauge_tracker.layout,
+                                           flash_experiment=source.cost_gauge_tracker.flash_experiment)
+            if source.cost_gauge_tracker is not None and profile_category != "raid_extract.prepare"
+            else None
+        ),
         timer_max_ms=source.timer_max_ms,
         profiler=profiler,
         profile_category=profile_category,
@@ -2677,9 +2758,21 @@ class _AsyncVideoReader:
         )
 
     async def materialize(self, frame: Any) -> Any:
+        def materialize() -> Any:
+            with profile_span(
+                self._profiler,
+                "video",
+                "video.materialize.copy_to_cpu",
+                {
+                    "frame_index": int(frame.frame_index),
+                    "video_time_ms": int(frame.video_time_ms),
+                },
+            ):
+                return frame.materialize_image()
+
         return await run_profiled_executor(
             self._executor,
-            frame.materialize_image,
+            materialize,
             profiler=self._profiler,
             name="video.materialize",
             args={
@@ -2713,7 +2806,8 @@ class _AsyncVideoReader:
 
     def _next_profiled_sync(self) -> Any | None:
         started_ns = time.perf_counter_ns()
-        result = self._next_sync()
+        with profile_span(self._profiler, "video", "video.decode.iterator"):
+            result = self._next_sync()
         self._decode_profile_events.append(
             (
                 "service",

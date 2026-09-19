@@ -35,6 +35,15 @@ from .skill_card_use_inference import (
     SkillCardUseInferenceConfig,
     infer_video_skill_card_uses,
 )
+from .cost_correction import (
+    CostCorrectionRules,
+    CostObservation,
+    ResolvedCostPoint,
+    RosterCostContext,
+    load_cost_correction_rules,
+    resolve_scene_observation_costs,
+    resolve_team_costs,
+)
 from .raid_skills import (
     RaidSkillAnalyzer,
     RaidSkillArtifactMetadata,
@@ -115,11 +124,15 @@ __all__ = [
     "Detection",
     "CostBadgeROIConfig",
     "CostDecision",
+    "CostCorrectionRules",
+    "CostObservation",
     "LoadedVideoAnalysis",
     "SeasonBuildResult",
     "SeasonVideoInput",
     "SkillCardUse",
     "SkillCardUseInferenceConfig",
+    "ResolvedCostPoint",
+    "RosterCostContext",
     "OCRModelLayer",
     "RaidSkillAnalyzer",
     "RaidBossDefinition",
@@ -164,6 +177,7 @@ __all__ = [
     "default_canonical_embedding_cache_path",
     "load_canonical_embedding_cache",
     "load_video_analysis",
+    "load_cost_correction_rules",
     "load_raid_boss_catalog",
     "normalize_analysis_database",
     "resolve_raid_boss",
@@ -173,5 +187,7 @@ __all__ = [
     "write_thumbnail_analysis_artifact",
     "upgrade_analysis_artifact",
     "infer_video_skill_card_uses",
+    "resolve_scene_observation_costs",
+    "resolve_team_costs",
     "main",
 ]

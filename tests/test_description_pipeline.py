@@ -55,7 +55,7 @@ def test_classifier_prompt_explains_weak_member_rows() -> None:
 
     assert "Known student aliases" not in classification_prompt
     assert "plausible student-name span and has any build token is member_start" in classification_prompt
-    assert "Be cautious before the first team_begin" in classification_prompt
+    assert "Be cautious before the first actual roster header (team_begin)" in classification_prompt
     assert "require stronger evidence for member_start" in classification_prompt
     assert "Rotation/timeline/action-order lines are irrelevant" in classification_prompt
     assert "team_hint is the 1-based team index" in classification_prompt
@@ -793,7 +793,7 @@ def test_deepseek_thinking_enabled_for_repair_with_expanded_tokens(monkeypatch) 
 
     result, trace = parse_team_compositions(
         "イオリ",
-        ParserConfig(model_alias="deepseek-v4-flash", max_tokens=8192, include_thoughts=True),
+        ParserConfig(model_alias="deepseek-flash", max_tokens=8192, include_thoughts=True),
         student_alias_index=extract.build_student_alias_index(["Iori"], search_tags_by_name={"Iori": ["イオリ"]}),
     )
 
@@ -843,14 +843,14 @@ def test_openai_compat_recovers_json_from_reasoning_when_content_empty(monkeypat
 
 
 def test_deepseek_extra_body_maps_thinking_controls() -> None:
-    assert _openai_compat_extra_body(ParserConfig(model_alias="deepseek-v4-flash")) == {
+    assert _openai_compat_extra_body(ParserConfig(model_alias="deepseek-flash")) == {
         "thinking": {"type": "disabled"}
     }
-    assert _openai_compat_extra_body(ParserConfig(model_alias="deepseek-v4-flash", include_thoughts=True)) == {
+    assert _openai_compat_extra_body(ParserConfig(model_alias="deepseek-flash", include_thoughts=True)) == {
         "thinking": {"type": "enabled"}
     }
     assert _openai_compat_extra_body(
-        ParserConfig(model_alias="deepseek-v4-flash", include_thoughts=True, thinking_level="xhigh")
+        ParserConfig(model_alias="deepseek-flash", include_thoughts=True, thinking_level="xhigh")
     ) == {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}
     assert _openai_compat_extra_body(ParserConfig(model_alias="gpt-4.1", base_url="https://api.openai.com/v1")) == {}
 

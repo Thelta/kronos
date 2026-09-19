@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 import statistics
-from typing import Iterable
+from typing import Iterable, Literal, Mapping, Sequence
 
 from .analysis_reader import load_video_analysis
 from .config import RAID_SKILL_CONFIG
+from .cost_correction import ResolvedCostPoint, resolve_scene_observation_costs
 from .phase_normalization import aggregate_observations
-from .session_aggregator import SceneObservation, parse_raid_timer_ms
+from .session_aggregator import SceneObservation, SessionSummary, parse_raid_timer_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,16 +25,19 @@ class SkillCardUseInferenceConfig:
     cost_max_value: int = 11
     cost_min_observations: int = 2
     raised_group_gap_ms: int = 400
-    raised_min_observations: int = 2
     cost_lookback_ms: int = 2_000
-    replacement_horizon_ms: int = 20_000
+    # Last raised frame -> replacement card is typically 400-900 ms on S89 footage.
+    replacement_horizon_ms: int = 1_000
+    rio_replacement_horizon_ms: int = 4_400
+    skill_recognition_fps: int = 5
 
     def __post_init__(self) -> None:
         positive = (
             "identity_confirmation_window_ms", "identity_min_observations",
             "cost_confirmation_window_ms", "cost_min_observations",
-            "raised_group_gap_ms", "raised_min_observations",
+            "raised_group_gap_ms",
             "cost_lookback_ms", "replacement_horizon_ms",
+            "rio_replacement_horizon_ms", "skill_recognition_fps",
         )
         for name in positive:
             if getattr(self, name) <= 0:
@@ -55,9 +60,9 @@ class SkillCardUse:
     x_slot: int
     skill_card_id: str
     character_id: str | None
-    cost_before: int | None
-    cost_after: int | None
-    inferred_use_cost: int | None
+    cost_before: float | None
+    cost_after: float | None
+    inferred_use_cost: float | None
     evidence_start_frame_index: int
     evidence_start_video_time_ms: int
     evidence_end_frame_index: int
@@ -89,11 +94,12 @@ class _StateChange:
 
 @dataclass(frozen=True, slots=True)
 class _CostPoint:
-    value: int
+    value: float
     frame_index: int
     video_time_ms: int
     evidence_start_frame_index: int
     evidence_start_video_time_ms: int
+    continuity_run: int = 0
 
 
 @dataclass(slots=True)
@@ -114,6 +120,13 @@ class _RaisedGroup:
 
 
 @dataclass(slots=True)
+class _SlotState:
+    identity: _Identity
+    started: SceneObservation
+    raised: _RaisedGroup | None = None
+
+
+@dataclass(slots=True)
 class _MatchedUse:
     identity: _Identity
     slot: int
@@ -130,20 +143,54 @@ def infer_video_skill_card_uses(
     path: str | Path,
     *,
     config: SkillCardUseInferenceConfig | None = None,
+    resolved_costs_by_team: Mapping[tuple[int, int], Sequence[ResolvedCostPoint]] | None = None,
+    cost_policy: Literal["corrected", "legacy_badge"] = "corrected",
+    observations: Sequence[SceneObservation] | None = None,
+    summaries: Sequence[SessionSummary] | None = None,
 ) -> tuple[SkillCardUse, ...]:
-    """Infer only fully reconciled uses from one schema-v5 artifact."""
+    """Infer reconciled uses from an artifact or already-loaded analysis.
+
+    ``observations`` and ``summaries`` must be supplied together.  Reviewed
+    export can pass the values it already loaded to avoid reading and
+    aggregating the same artifact a second time.
+    """
     effective = config or SkillCardUseInferenceConfig()
-    loaded = load_video_analysis(path)
-    summaries = aggregate_observations(loaded.observations)
+    if cost_policy not in {"corrected", "legacy_badge"}:
+        raise ValueError(f"Unsupported cost policy: {cost_policy}")
+    if resolved_costs_by_team is not None and cost_policy == "legacy_badge":
+        raise ValueError("resolved_costs_by_team cannot be combined with legacy_badge")
+    if (observations is None) != (summaries is None):
+        raise ValueError("observations and summaries must be supplied together")
+    if observations is None:
+        loaded = load_video_analysis(path)
+        if config is None:
+            effective = replace(effective, skill_recognition_fps=loaded.analysis_fps)
+        effective_observations: Sequence[SceneObservation] = loaded.observations
+        effective_summaries: Sequence[SessionSummary] = aggregate_observations(
+            loaded.observations
+        )
+    else:
+        effective_observations = observations
+        assert summaries is not None
+        effective_summaries = summaries
     uses: list[SkillCardUse] = []
-    raids = [item for item in loaded.observations if item.scene == "raid" and item.raid is not None]
-    for summary in summaries:
+    raids = [
+        item for item in effective_observations
+        if item.scene == "raid" and item.raid is not None
+    ]
+    for summary in effective_summaries:
         for team in summary.team_segments:
             team_raids = [
                 item for item in raids
                 if team.started_at_frame_index <= item.frame_index <= team.ended_at_frame_index
             ]
-            uses.extend(_infer_team(team_raids, summary.attempt_index, team.segment_index, effective))
+            uses.extend(_infer_team(
+                team_raids, summary.attempt_index, team.segment_index, effective,
+                resolved_costs=(resolved_costs_by_team or {}).get(
+                    (summary.attempt_index, team.segment_index)
+                ),
+                use_legacy_badge=cost_policy == "legacy_badge",
+            ))
     return tuple(sorted(uses, key=lambda item: (item.video_time_ms, item.frame_index, item.x_slot)))
 
 
@@ -152,20 +199,18 @@ def _infer_team(
     attempt_index: int,
     team_index: int,
     config: SkillCardUseInferenceConfig,
+    resolved_costs: Sequence[ResolvedCostPoint] | None = None,
+    use_legacy_badge: bool = False,
 ) -> list[SkillCardUse]:
     if not raids:
         return []
     raids.sort(key=lambda item: (item.video_time_ms, item.frame_index))
-    state_changes = _reconcile_identities(raids, config)
-    cost_points = _reconcile_costs(raids, config)
-    episodes = _cost_episodes(cost_points, raids[-1])
-    raised_groups = _raised_groups(raids, config)
-    matched, used_changes = _match_raised(
-        raised_groups, state_changes, raids, config,
+    cost_points = _reconcile_costs(
+        raids, config, resolved_costs=resolved_costs,
+        use_legacy_badge=use_legacy_badge,
     )
-    matched.extend(_match_cost_fallbacks(
-        episodes, state_changes, used_changes, raids, config,
-    ))
+    episodes = _cost_episodes(cost_points, raids[-1])
+    matched = _track_slot_uses(raids, episodes, config)
     _attach_unique_cost_evidence(matched, episodes, cost_points, config)
     matched = [item for item in matched if item.raised or item.cost_episode is not None]
     return [
@@ -175,6 +220,32 @@ def _infer_team(
 
 
 def _reconcile_identities(
+    raids: Iterable[SceneObservation], config: SkillCardUseInferenceConfig,
+) -> list[_StateChange]:
+    # Raw per-frame identities turn single-frame misreads into replacements.
+    if True:
+        return _reconcile_confirmed_identities(raids, config)
+    current: dict[int, _Identity] = {}
+    changes: list[_StateChange] = []
+    for observation in raids:
+        for skill in observation.raid.skills if observation.raid else ():
+            if skill.x_slot not in (0, 1, 2) or skill.empty_flag or not skill.skill_card_id:
+                continue
+            identity = _Identity(skill.skill_card_id, skill.character_id)
+            old = current.get(skill.x_slot)
+            if old == identity:
+                continue
+            changes.append(_StateChange(
+                slot=skill.x_slot, old=old, new=identity,
+                frame_index=observation.frame_index, video_time_ms=observation.video_time_ms,
+                evidence_start_frame_index=observation.frame_index,
+                evidence_start_video_time_ms=observation.video_time_ms,
+            ))
+            current[skill.x_slot] = identity
+    return changes
+
+
+def _reconcile_confirmed_identities(
     raids: Iterable[SceneObservation], config: SkillCardUseInferenceConfig,
 ) -> list[_StateChange]:
     windows: dict[int, list[tuple[SceneObservation, _Identity]]] = defaultdict(list)
@@ -240,7 +311,35 @@ def _collapse_identity_flicker(
 
 def _reconcile_costs(
     raids: Iterable[SceneObservation], config: SkillCardUseInferenceConfig,
+    *, resolved_costs: Sequence[ResolvedCostPoint] | None = None,
+    use_legacy_badge: bool = False,
 ) -> list[_CostPoint]:
+    raids = list(raids)
+    explicitly_resolved = resolved_costs is not None
+    if not use_legacy_badge:
+        resolved = tuple(resolved_costs) if explicitly_resolved else resolve_scene_observation_costs(raids)
+        points: list[_CostPoint] = []
+        continuity_run = 0
+        previous_was_safe = False
+        for item in resolved:
+            safe = (
+                item.value is not None and item.safe_for_inference
+            )
+            if not safe:
+                previous_was_safe = False
+                continue
+            if not previous_was_safe:
+                continuity_run += 1
+            points.append(_CostPoint(
+                value=float(item.value), frame_index=item.frame_index,
+                video_time_ms=item.video_time_ms,
+                evidence_start_frame_index=item.frame_index,
+                evidence_start_video_time_ms=item.video_time_ms,
+                continuity_run=continuity_run,
+            ))
+            previous_was_safe = True
+        return points
+    # Explicit compatibility mode for v2 analysis-only season databases.
     window: list[tuple[SceneObservation, int]] = []
     current: int | None = None
     points: list[_CostPoint] = []
@@ -276,10 +375,20 @@ def _cost_episodes(points: list[_CostPoint], last: SceneObservation) -> list[_Co
     active: _CostEpisode | None = None
     previous: _CostPoint | None = None
     for point in points:
+        if previous is not None and point.continuity_run != previous.continuity_run:
+            if active is not None:
+                active.end_frame_index = previous.frame_index
+                active.end_video_time_ms = previous.video_time_ms
+                episodes.append(active)
+                active = None
+            previous = point
+            continue
         if previous is None:
             previous = point
             continue
-        if point.value < previous.value:
+        # Gauge values are unrounded and naturally noisy. A sub-unit reversal
+        # is not enough evidence for an EX spend.
+        if previous.value - point.value >= 0.75:
             if active is None:
                 active = _CostEpisode(
                     before=previous, minimum=point,
@@ -304,176 +413,154 @@ def _cost_episodes(points: list[_CostPoint], last: SceneObservation) -> list[_Co
     return episodes
 
 
-def _raised_groups(
-    raids: list[SceneObservation], config: SkillCardUseInferenceConfig,
-) -> list[_RaisedGroup]:
-    by_slot: dict[int, list[SceneObservation]] = defaultdict(list)
-    for observation in raids:
-        skills = [
-            skill for skill in (observation.raid.skills if observation.raid else ())
-            if skill.x_slot in (0, 1, 2)
-        ]
-        if len(skills) < 2:
-            continue
-        ordered = sorted(skills, key=lambda item: item.box_xyxy[1])
-        heights = [item.box_xyxy[3] - item.box_xyxy[1] for item in skills]
-        positive = [height for height in heights if height > 0]
-        if not positive:
-            continue
-        ratio = (ordered[1].box_xyxy[1] - ordered[0].box_xyxy[1]) / statistics.median(positive)
-        if ratio >= RAID_SKILL_CONFIG.raised_card_top_offset_ratio:
-            by_slot[ordered[0].x_slot].append(observation)
-    groups: list[_RaisedGroup] = []
-    for slot, observations in by_slot.items():
-        current: list[SceneObservation] = []
-        for observation in observations:
-            if current and observation.video_time_ms - current[-1].video_time_ms > config.raised_group_gap_ms:
-                groups.append(_RaisedGroup(slot, current))
-                current = []
-            current.append(observation)
-        if current:
-            groups.append(_RaisedGroup(slot, current))
-    for group in groups:
-        start = group.observations[0].video_time_ms - config.raised_group_gap_ms
-        end = group.observations[-1].video_time_ms + config.raised_group_gap_ms
-        group.brightness = any(
-            item.raid is not None
-            and item.raid.brightness_darkened_triggered
-            and start <= item.video_time_ms <= end
-            for item in raids
-        )
-    return [
-        group for group in groups
-        if len(group.observations) >= config.raised_min_observations or group.brightness
-    ]
 
 
-def _state_at(changes: list[_StateChange], time_ms: int) -> dict[int, _Identity]:
-    state: dict[int, _Identity] = {}
-    for change in changes:
-        if change.video_time_ms > time_ms:
-            break
-        state[change.slot] = change.new
-    return state
 
 
-def _other_slots_retained(
-    before: dict[int, _Identity], after: dict[int, _Identity], changed_slot: int,
-) -> bool:
-    return all(after.get(slot) == identity for slot, identity in before.items() if slot != changed_slot)
 
 
-def _match_raised(
-    groups: list[_RaisedGroup],
-    changes: list[_StateChange],
+@lru_cache(maxsize=1)
+def _rio_card_ids() -> frozenset[str]:
+    from .roster_review.join import load_join
+
+    join = load_join()
+    rio = join.sid_for_portrait("Skill_Portrait_rio")
+    return frozenset(card for card, student in join.portraits.items()
+                     if rio is not None and student.sid == rio.sid)
+
+
+def _within_replacement_cutoff(
+    anchor: SceneObservation,
+    change: _StateChange,
     raids: list[SceneObservation],
     config: SkillCardUseInferenceConfig,
-) -> tuple[list[_MatchedUse], set[int]]:
-    candidates: list[tuple[_RaisedGroup, _Identity, dict[int, _Identity]]] = []
-    for group in groups:
-        anchor = group.observations[0]
-        state = _state_at(changes, anchor.video_time_ms - 1)
-        if group.slot in state:
-            candidates.append((group, state[group.slot], state))
-    matched: list[_MatchedUse] = []
-    used_groups: set[int] = set()
-    used_changes: set[int] = set()
-    for change_index, change in enumerate(changes):
-        if change.old is None or change.old == change.new:
-            continue
-        compatible = [
-            (index, value) for index, value in enumerate(candidates)
-            if index not in used_groups
-            and value[0].slot == change.slot
-            and value[1] == change.old
-            and 0 < change.video_time_ms - value[0].observations[0].video_time_ms <= config.replacement_horizon_ms
-        ]
-        if not compatible:
-            continue
-        candidate_index, (group, identity, _) = max(
-            compatible, key=lambda item: item[1][0].observations[0].video_time_ms,
-        )
-        used_groups.add(candidate_index)
-        used_changes.add(change_index)
-        anchor = group.observations[0]
-        matched.append(_MatchedUse(
-            identity=identity, slot=group.slot, anchor=anchor, replacement=change,
-            evidence_start_frame_index=anchor.frame_index,
-            evidence_start_video_time_ms=anchor.video_time_ms,
-            raised=True, brightness=group.brightness,
-        ))
-    # A concurrent activation may legitimately replace another slot.  Accept
-    # that changed state only when a separately reconciled raised use explains
-    # it; otherwise the candidate remains ambiguous and is discarded.
-    valid: list[_MatchedUse] = []
-    for use in matched:
-        before = _state_at(changes, use.anchor.video_time_ms)
-        after = _state_at(changes, use.replacement.video_time_ms)
-        unexplained = []
-        for slot, identity in before.items():
-            if slot == use.slot or after.get(slot) == identity:
-                continue
-            explained = any(
-                other is not use
-                and other.slot == slot
-                and use.anchor.video_time_ms <= other.anchor.video_time_ms
-                and other.replacement.video_time_ms <= use.replacement.video_time_ms
-                for other in matched
-            )
-            if not explained:
-                unexplained.append(slot)
-        if not unexplained:
-            valid.append(use)
-    valid_change_ids = {
-        index for index, change in enumerate(changes)
-        if any(use.replacement is change for use in valid)
-    }
-    return valid, valid_change_ids
+) -> bool:
+    """Bound replacement onset by game time, or recognition sample count."""
+    start_key = (anchor.video_time_ms, anchor.frame_index)
+    end_key = (change.evidence_start_video_time_ms, change.evidence_start_frame_index)
+    if end_key <= start_key:
+        return False
+    interval = [item for item in raids
+                if start_key <= (item.video_time_ms, item.frame_index) <= end_key]
+    if not interval or (interval[-1].video_time_ms, interval[-1].frame_index) != end_key:
+        return False
+    cutoff = (
+        config.rio_replacement_horizon_ms
+        if change.old is not None and change.old.skill_card_id in _rio_card_ids()
+        else config.replacement_horizon_ms
+    )
+    timers = [parse_raid_timer_ms(item.raid.timer or "") if item.raid else None
+              for item in interval]
+    reliable = all(
+        timer is not None and item.timer_validation_status in (None, "valid")
+        and item.timer_resolution_method != "held_previous"
+        for item, timer in zip(interval, timers)
+    )
+    if reliable:
+        values = [value for value in timers if value is not None]
+        if all(before >= after for before, after in zip(values, values[1:])):
+            return values[0] - values[-1] <= cutoff
+    # Count recognition samples, not source-video frame_index values.
+    samples = sum(bool(item.raid and item.raid.skills) for item in interval[1:])
+    return samples > 0 and samples * 1_000 <= cutoff * config.skill_recognition_fps
 
 
-def _match_cost_fallbacks(
-    episodes: list[_CostEpisode],
-    changes: list[_StateChange],
-    used_changes: set[int],
-    raids: list[SceneObservation],
+
+
+
+
+def _raised_slot(observation: SceneObservation) -> int | None:
+    """Geometry only; ownership is assigned by the slot state machine."""
+    skills = [skill for skill in observation.raid.skills if skill.x_slot in (0, 1, 2)] if observation.raid else []
+    heights = [skill.box_xyxy[3] - skill.box_xyxy[1] for skill in skills
+               if skill.box_xyxy[3] > skill.box_xyxy[1]]
+    if len(skills) < 2 or not heights:
+        return None
+    ordered = sorted(skills, key=lambda skill: skill.box_xyxy[1])
+    offset = (ordered[1].box_xyxy[1] - ordered[0].box_xyxy[1]) / statistics.median(heights)
+    return ordered[0].x_slot if offset >= RAID_SKILL_CONFIG.raised_card_top_offset_ratio else None
+
+
+def _track_slot_uses(
+    raids: list[SceneObservation], episodes: list[_CostEpisode],
     config: SkillCardUseInferenceConfig,
 ) -> list[_MatchedUse]:
-    by_episode: dict[int, list[int]] = defaultdict(list)
-    by_change: dict[int, list[int]] = defaultdict(list)
-    for episode_index, episode in enumerate(episodes):
-        before_state = _state_at(changes, episode.start_video_time_ms)
-        for change_index, change in enumerate(changes):
-            if change_index in used_changes or change.old is None or change.old == change.new:
-                continue
-            if not (episode.start_video_time_ms < change.video_time_ms <= episode.start_video_time_ms + config.replacement_horizon_ms):
-                continue
-            if before_state.get(change.slot) != change.old:
-                continue
-            if not _other_slots_retained(before_state, _state_at(changes, change.video_time_ms), change.slot):
-                continue
-            by_episode[episode_index].append(change_index)
-            by_change[change_index].append(episode_index)
-    results: list[_MatchedUse] = []
-    for episode_index, candidates in by_episode.items():
-        if len(candidates) != 1:
+    """Follow each card occupancy through raising and replacement in its slot.
+
+    Replacements close the outgoing occupancy BEFORE the incoming card's
+    geometry is processed. Unknown recognition never creates a replacement or
+    extends a known card's raised evidence. Optional confirmation is handled by
+    _reconcile_identities; confirmed changes are replayed at their evidence onset.
+    """
+    changes_at: dict[tuple[int, int], list[_StateChange]] = defaultdict(list)
+    for change in _reconcile_identities(raids, config):
+        changes_at[(change.evidence_start_video_time_ms, change.evidence_start_frame_index)].append(change)
+    by_frame = {(item.video_time_ms, item.frame_index): item for item in raids}
+    states: dict[int, _SlotState] = {}
+    uses: list[_MatchedUse] = []
+    unraised: list[tuple[_StateChange, SceneObservation]] = []
+    for observation in raids:
+        key = (observation.video_time_ms, observation.frame_index)
+        for change in changes_at.get(key, ()):
+            previous = states.get(change.slot)
+            if previous is not None and previous.identity == change.old and change.old != change.new:
+                group = previous.raised
+                if group is not None:
+                    if _within_replacement_cutoff(group.observations[-1], change, raids, config):
+                        anchor = group.observations[0]
+                        uses.append(_MatchedUse(
+                            identity=previous.identity, slot=change.slot, anchor=anchor,
+                            replacement=change, evidence_start_frame_index=anchor.frame_index,
+                            evidence_start_video_time_ms=anchor.video_time_ms,
+                            raised=True, brightness=group.brightness,
+                        ))
+                    # A late raised activation cannot bypass its deadline through cost fallback.
+                else:
+                    unraised.append((change, previous.started))
+            states[change.slot] = _SlotState(change.new, observation)
+
+        raised_slot = _raised_slot(observation)
+        if raised_slot is None or raised_slot not in states or observation.raid is None:
             continue
-        change_index = candidates[0]
-        if len(by_change[change_index]) != 1:
+        state = states[raised_slot]
+        detected = next((skill for skill in observation.raid.skills
+                         if skill.x_slot == raised_slot and not skill.empty_flag), None)
+        if detected is None or detected.skill_card_id != state.identity.skill_card_id:
             continue
-        episode = episodes[episode_index]
-        change = changes[change_index]
-        anchor = next(
-            item for item in raids
-            if item.frame_index == episode.start_frame_index
-            and item.video_time_ms == episode.start_video_time_ms
-        )
-        results.append(_MatchedUse(
+        group = state.raised
+        if group is None or observation.video_time_ms - group.observations[-1].video_time_ms > config.raised_group_gap_ms:
+            group = _RaisedGroup(raised_slot, [])
+            state.raised = group
+        group.observations.append(observation)
+        group.brightness |= observation.raid.brightness_darkened_triggered
+
+    # An unraised replacement is only a candidate. Cost can support it when
+    # exactly one drop belongs to that occupancy and exactly one replacement
+    # belongs to the drop. Other slots do not invalidate occupancy transitions.
+    candidates: dict[int, list[int]] = defaultdict(list)
+    reverse: dict[int, list[int]] = defaultdict(list)
+    for index, (change, started) in enumerate(unraised):
+        for episode_index, episode in enumerate(episodes):
+            if episode.start_video_time_ms < started.video_time_ms:
+                continue
+            anchor = by_frame[(episode.start_video_time_ms, episode.start_frame_index)]
+            if _within_replacement_cutoff(anchor, change, raids, config):
+                candidates[index].append(episode_index)
+                reverse[episode_index].append(index)
+    for index, episode_indexes in candidates.items():
+        if len(episode_indexes) != 1 or len(reverse[episode_indexes[0]]) != 1:
+            continue
+        change, _ = unraised[index]
+        episode = episodes[episode_indexes[0]]
+        anchor = by_frame[(episode.start_video_time_ms, episode.start_frame_index)]
+        assert change.old is not None
+        uses.append(_MatchedUse(
             identity=change.old, slot=change.slot, anchor=anchor, replacement=change,
-            evidence_start_frame_index=episode.start_frame_index,
-            evidence_start_video_time_ms=episode.start_video_time_ms,
+            evidence_start_frame_index=anchor.frame_index,
+            evidence_start_video_time_ms=anchor.video_time_ms,
             raised=False, brightness=False, cost_episode=episode,
         ))
-    return results
+    return uses
 
 
 def _attach_unique_cost_evidence(
@@ -507,9 +594,16 @@ def _attach_unique_cost_evidence(
         if len(reverse[episode_index]) != 1:
             continue
         use = uses[use_index]
-        before = _latest_cost_before(points, use.anchor.video_time_ms, config.cost_lookback_ms)
+        episode = episodes[episode_index]
+        run = episode.before.continuity_run
+        before = _latest_cost_before(
+            points, use.anchor.video_time_ms, config.cost_lookback_ms,
+            continuity_run=run,
+        )
         minimum = min(
-            (point for point in points if use.anchor.video_time_ms <= point.video_time_ms <= use.replacement.video_time_ms),
+            (point for point in points
+             if point.continuity_run == run
+             and use.anchor.video_time_ms <= point.video_time_ms <= use.replacement.video_time_ms),
             key=lambda item: item.value,
             default=None,
         )
@@ -518,10 +612,14 @@ def _attach_unique_cost_evidence(
         use.cost_episode = episodes[episode_index]
 
 
-def _latest_cost_before(points: list[_CostPoint], time_ms: int, lookback_ms: int) -> _CostPoint | None:
+def _latest_cost_before(
+    points: list[_CostPoint], time_ms: int, lookback_ms: int,
+    *, continuity_run: int | None = None,
+) -> _CostPoint | None:
     return next((
         point for point in reversed(points)
         if time_ms - lookback_ms <= point.video_time_ms <= time_ms
+        and (continuity_run is None or point.continuity_run == continuity_run)
     ), None)
 
 
@@ -532,14 +630,20 @@ def _public_use(
     points: list[_CostPoint],
     config: SkillCardUseInferenceConfig,
 ) -> SkillCardUse:
-    before: int | None = None
-    after: int | None = None
-    inferred: int | None = None
+    before: float | None = None
+    after: float | None = None
+    inferred: float | None = None
     if use.cost_episode is not None:
+        run = use.cost_episode.before.continuity_run
         if use.raised:
-            before_point = _latest_cost_before(points, use.anchor.video_time_ms, config.cost_lookback_ms)
+            before_point = _latest_cost_before(
+                points, use.anchor.video_time_ms, config.cost_lookback_ms,
+                continuity_run=run,
+            )
             minimum = min(
-                (point for point in points if use.anchor.video_time_ms <= point.video_time_ms <= use.replacement.video_time_ms),
+                (point for point in points
+                 if point.continuity_run == run
+                 and use.anchor.video_time_ms <= point.video_time_ms <= use.replacement.video_time_ms),
                 key=lambda item: item.value,
                 default=None,
             )
@@ -548,7 +652,9 @@ def _public_use(
             minimum = use.cost_episode.minimum
         if before_point is not None and minimum is not None and before_point.value > minimum.value:
             before, after = before_point.value, minimum.value
-            inferred = before - after
+            # The endpoints retain full gauge precision. The derived net spend
+            # is rounded only to suppress meaningless floating-point tails.
+            inferred = round(before - after, 2)
     raid = use.anchor.raid
     timer_text = raid.timer if raid and raid.timer else None
     return SkillCardUse(
@@ -564,7 +670,7 @@ def _public_use(
         evidence_end_video_time_ms=use.replacement.video_time_ms,
         raised_evidence=use.raised, brightness_evidence=use.brightness,
         cost_evidence=inferred is not None,
-        evidence_status="confirmed" if inferred is not None else "cost_unresolved",
+        evidence_status="confirmed",
     )
 
 

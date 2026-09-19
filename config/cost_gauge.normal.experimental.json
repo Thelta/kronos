@@ -1,0 +1,14 @@
+{
+  "auto_artwork_width": 284.0,
+  "auto_artwork_height": 134.0,
+  "auto_artwork_scale": 1.0008001,
+  "gauge_left_from_auto_center": -903.6267596141693,
+  "gauge_top_from_auto_center": 12.099976,
+  "gauge_width": 747.0530792283386,
+  "gauge_height": 40.0,
+  "ocr_width_multiplier": 1.5645967505947076,
+  "ocr_center_offset_x_units": -1.8651981588614133,
+  "ocr_center_offset_y_units": -1.159254145268276,
+  "padding_x_units": 4.0,
+  "padding_y_units": 3.0
+}
