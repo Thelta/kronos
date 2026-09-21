@@ -22,7 +22,7 @@ from typing import Any, Iterable
 from .cost_correction import DEFAULT_COST_CORRECTION_RULES
 from .downstream import CORRECTION_POLICY_VERSION, apply_cost_corrections
 from .hp_continuity import assess_team_continuity
-from .skill_card_use_inference import infer_video_skill_card_uses
+from .skill_card_use_inference import infer_video_skill_card_uses_detailed
 from .roster_review.join import StudentJoin
 from .roster_review.slots import SlotAssignment, assign_role_slots
 from .roster_review.stars import decode as decode_star
@@ -71,14 +71,17 @@ def build_reviewed_season_database(
     temp_name: str | None = None
     timeline_target = output_path.parent / "timelines"
     validation_target = output_path.parent / "validation.json"
-    if not output_path.exists() and (timeline_target.exists() or validation_target.exists()):
+    skill_target = output_path.parent / "skill-inference"
+    if not output_path.exists() and (timeline_target.exists() or validation_target.exists() or skill_target.exists()):
         raise FileExistsError(
             "release sidecars already exist without the target database; choose an empty output directory"
         )
     timeline_stage = Path(tempfile.mkdtemp(prefix=".timelines-", dir=output_path.parent))
+    skill_stage = Path(tempfile.mkdtemp(prefix=".skill-inference-", dir=output_path.parent))
     validation_stage: Path | None = None
     timeline_backup: Path | None = None
     validation_backup: Path | None = None
+    skill_backup: Path | None = None
     diagnostics: list[dict[str, Any]] = []
     score_evidence: list[dict[str, Any]] = []
     try:
@@ -105,7 +108,7 @@ def build_reviewed_season_database(
                         raise ValueError("All analysis artifacts in one reviewed season must use the same raid boss and timer limit")
                     supplied_ids.add(item.youtube_video_id)
                     _export_video(target, review, student_join, item, loaded, summaries,
-                                  skill_use_config, metadata, timeline_stage,
+                                  skill_use_config, metadata, timeline_stage, skill_stage,
                                   diagnostics, score_evidence)
                 _export_missing_inputs(
                     target, review,
@@ -129,8 +132,11 @@ def build_reviewed_season_database(
         # previously coherent release.
         timeline_backup = output_path.parent / f".{output_path.name}.timelines.backup"
         validation_backup = output_path.parent / f".{output_path.name}.validation.backup"
-        if timeline_backup.exists() or validation_backup.exists():
+        skill_backup = output_path.parent / f".{output_path.name}.skill-inference.backup"
+        if timeline_backup.exists() or validation_backup.exists() or skill_backup.exists():
             raise FileExistsError("stale release backup blocks atomic publication")
+        skill_moved = False
+        skill_published = False
         timeline_moved = False
         validation_moved = False
         timeline_published = False
@@ -142,6 +148,11 @@ def build_reviewed_season_database(
             if validation_target.exists():
                 os.replace(validation_target, validation_backup)
                 validation_moved = True
+            if skill_target.exists():
+                os.replace(skill_target, skill_backup)
+                skill_moved = True
+            os.replace(skill_stage, skill_target)
+            skill_published = True
             os.replace(timeline_stage, timeline_target)
             timeline_published = True
             os.replace(validation_stage, validation_target)
@@ -149,6 +160,10 @@ def build_reviewed_season_database(
             os.replace(temp_name, output_path)
         except Exception:
             import shutil
+            if skill_published and skill_target.exists():
+                shutil.rmtree(skill_target)
+            if skill_moved and skill_backup.exists():
+                os.replace(skill_backup, skill_target)
             if timeline_published and timeline_target.exists():
                 shutil.rmtree(timeline_target)
             if timeline_moved and timeline_backup.exists():
@@ -164,10 +179,15 @@ def build_reviewed_season_database(
         if timeline_backup.exists():
             shutil.rmtree(timeline_backup)
         validation_backup.unlink(missing_ok=True)
+        if skill_backup.exists():
+            shutil.rmtree(skill_backup)
     finally:
         review.close()
         if temp_name is not None:
             Path(temp_name).unlink(missing_ok=True)
+        if skill_stage.exists():
+            import shutil
+            shutil.rmtree(skill_stage)
         if timeline_stage.exists():
             import shutil
             shutil.rmtree(timeline_stage)
@@ -293,7 +313,7 @@ def _review_rows(review: Any, video_id: str) -> dict[tuple[int, int], dict[str, 
 
 def _export_video(db: Any, review: Any, join: StudentJoin, item: Any, loaded: Any,
                   summaries: list[Any], skill_use_config: Any, metadata: dict,
-                  timeline_dir: Path, diagnostics: list[dict[str, Any]],
+                  timeline_dir: Path, skill_dir: Path, diagnostics: list[dict[str, Any]],
                   score_evidence: list[dict[str, Any]]) -> None:
     status = review.execute(
         "SELECT status,reason,note FROM video_status_current WHERE video_id=?",
@@ -396,11 +416,12 @@ def _export_video(db: Any, review: Any, join: StudentJoin, item: Any, loaded: An
     if unresolved_cards:
         _diagnostic(diagnostics, item.youtube_video_id, "roster_skill_unresolved",
                     f"{len(unresolved_cards)} card detections lack a unique supported roster match")
-    uses = infer_video_skill_card_uses(
+    inference = infer_video_skill_card_uses_detailed(
         loaded.path, config=replace(skill_use_config, skill_recognition_fps=loaded.analysis_fps),
         resolved_costs_by_team=resolved_by_team,
         observations=roster_observations, summaries=summaries,
     )
+    uses = inference.uses
     timeline_rows: list[list[Any]] = []
 
     all_counts = Counter(
@@ -450,6 +471,21 @@ def _export_video(db: Any, review: Any, join: StudentJoin, item: Any, loaded: An
         if re.fullmatch(r"[A-Za-z0-9_-]+", item.youtube_video_id) is None:
             raise ValueError(f"Video ID is unsafe for a timeline filename: {item.youtube_video_id!r}")
         _write_video_timeline(timeline_dir / f"{item.youtube_video_id}.parquet", timeline_rows)
+        evidence = inference.to_dict()
+        exported_bounds = {(int(row[0]), int(row[1])) for row in db.execute(
+            "SELECT start_frame, end_frame FROM teams WHERE video_id=?", [item.youtube_video_id]
+        ).fetchall()}
+        evidence["teams"] = [team for team in evidence["teams"]
+                             if (team["start_frame"], team["end_frame"]) in exported_bounds]
+        eligible_keys = {(team["attempt_index"], team["team_index"]) for team in evidence["teams"]}
+        evidence["uses"] = [use for use in evidence["uses"]
+                            if (use["attempt_index"], use["team_index"]) in eligible_keys]
+        for team in evidence["teams"]:
+            team["team_id"] = _team_id(item.youtube_video_id, team["start_frame"], team["end_frame"])
+        evidence["video_id"] = item.youtube_video_id
+        (skill_dir / f"{item.youtube_video_id}.json").write_text(
+            json.dumps(evidence, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8",
+        )
 
 
 def _insert_team(db: Any, join: StudentJoin, video_id: str, sequence_id: str,

@@ -76,3 +76,18 @@ Without cost evidence, the timestamp is the last outgoing raised frame, marked
 onset. Selection-start time is preserved separately. Public uses remain
 `confirmed`; their evidence flags and diagnostic timing method distinguish cost
 from position support. Consumers requiring exact timing must inspect diagnostics.
+
+## Export and diagnostics
+
+The release database schema is unchanged. Its existing
+`skill_use_inference_config_json` records `algorithm_version: change-first-v2`.
+Old incremental season databases with incompatible inference configuration must
+be rebuilt rather than mixing algorithms.
+
+Each exported video has `skill-inference/<video_id>.json`, containing the effective
+config, uses, exported-team identifiers, occupancies, gaps, all raised bursts,
+individual deductions, and every transition decision. Decisions identify
+confirmation, ambiguity, or missing evidence, with selection time and execution
+bounds. These sidecars are staged and rolled back with the database/timelines and
+included in ZIP bundles. Raw observations need not be reprocessed to inspect why
+a candidate was excluded.

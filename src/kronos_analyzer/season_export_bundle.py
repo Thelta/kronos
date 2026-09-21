@@ -188,6 +188,10 @@ def write_export_bundle(database: str | Path, output: str | Path) -> Path:
             if timeline_dir.is_dir():
                 for timeline in sorted(timeline_dir.glob("*.parquet")):
                     archive.write(timeline, f"{base}timelines/{timeline.name}")
+            skill_dir = database.parent / "skill-inference"
+            if skill_dir.is_dir():
+                for diagnostic in sorted(skill_dir.glob("*.json")):
+                    archive.write(diagnostic, f"{base}skill-inference/{diagnostic.name}")
             # Query column metadata even for empty tables so their CSV is usable.
             import duckdb
             with duckdb.connect(str(database), read_only=True) as connection:
@@ -202,7 +206,7 @@ def write_export_bundle(database: str | Path, output: str | Path) -> Path:
                     archive.writestr(f"{base}csv/{name}.csv", stream.getvalue())
             archive.writestr(f"{base}README.txt", "Reviewed season export\n\nOpen report.html for the review report.\n"
                              "dataset.json contains tables with members nested under teams.\n"
-                             "Per-video timelines are Parquet files in timelines/.\n"
+                             "Per-video timelines are Parquet files in timelines/.\nSkill transitions and evidence are in skill-inference/.\n"
                              "validation.json contains warnings and exclusions outside the release database.\n"
                              "CSV empty cells represent unknown values. groggy and extras are reserved.\n")
         os.replace(temporary, output)
