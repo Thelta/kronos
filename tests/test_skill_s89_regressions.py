@@ -11,6 +11,7 @@ from kronos_analyzer.skill_card_use_inference import SkillCardUseInferenceConfig
 
 CASES = json.loads((Path(__file__).parent / "fixtures/skill_inference_s89.json").read_text(encoding="utf-8"))["cases"]
 CASES += json.loads((Path(__file__).parent / "fixtures/skill_inference_6w_team1.json").read_text(encoding="utf-8"))["cases"]
+CASES += json.loads((Path(__file__).parent / "fixtures/skill_inference_team2_selections.json").read_text(encoding="utf-8"))["cases"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.get("case_id", case["video_id"]))

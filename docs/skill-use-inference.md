@@ -1,6 +1,6 @@
 # Skill-use inference
 
-`change-first-v2` records card occupancies and every observed identity transition
+`change-first-v4-restored-v2-selection-attempts` records card occupancies and every observed identity transition
 before deciding whether a card was used. Short-lived cards are retained; no
 one-second flicker collapse deletes intermediate identities. Initial population
 is not a use. Unknown, missing, and empty observations remain explicit gaps and
@@ -11,6 +11,8 @@ roster. Portrait variants remain distinct. Raw analysis and human review decisio
 are never rewritten. Supported global matches are reused; saved embeddings can
 be re-ranked using a compatible canonical cache when necessary. Unsupported
 identities remain unresolved.
+
+The current implementation restores the original v2 badge, geometry, and outgoing-identity fixes and includes the subsequent [selection-attempt fix](selection-attempt-matching.md).
 
 ## Evidence and matching
 
@@ -80,7 +82,7 @@ from position support. Consumers requiring exact timing must inspect diagnostics
 ## Export and diagnostics
 
 The release database schema is unchanged. Its existing
-`skill_use_inference_config_json` records `algorithm_version: change-first-v2`.
+`skill_use_inference_config_json` records `algorithm_version: change-first-v4-restored-v2-selection-attempts`.
 Old incremental season databases with incompatible inference configuration must
 be rebuilt rather than mixing algorithms.
 
