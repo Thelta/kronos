@@ -91,3 +91,25 @@ confirmation, ambiguity, or missing evidence, with selection time and execution
 bounds. These sidecars are staged and rolled back with the database/timelines and
 included in ZIP bundles. Raw observations need not be reprocessed to inspect why
 a candidate was excluded.
+
+## Comparing a frozen reviewed release
+
+`tools/replay_skill_inference.py` replays local source artifacts against the exact
+rosters and team boundaries in a baseline release. It does not require opening
+the live review store. Choose a separate output directory; the baseline is read
+only. The replay database retains baseline team/review metadata, replaces uses,
+and writes diagnostics plus `comparison.json` and `comparison.md`. It is a
+comparison artifact, not a regenerated full release bundle.
+
+```powershell
+.\.venv\Scripts\python.exe tools/replay_skill_inference.py `
+  --baseline C:/Users/atilh/Downloads/reviewed-export/S89/season.duckdb `
+  --analysis-dir outputs/youtube/S89/analysis `
+  --output outputs/skill-inference-change-first/S89/season.duckdb
+```
+
+Use repeated `--video` arguments for focused replays, or `--compare-only` for an
+already generated replay. Comparison uses time-aware chronological alignment: same-card matches within
+10 seconds and candidate identity substitutions within one second. Timing
+proximity disambiguates repeated card cycles.
+Added/removed counts and timing shifts are diagnostics, not accuracy scores.
