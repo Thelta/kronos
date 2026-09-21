@@ -202,7 +202,7 @@ class SkillCardUseInferenceTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as directory:
             use = infer_video_skill_card_uses(_artifact(directory, rows), cost_policy="legacy_badge")[0]
-        self.assertEqual((use.video_time_ms, use.skill_card_id, use.inferred_use_cost), (600, "A", 6))
+        self.assertEqual((use.video_time_ms, use.skill_card_id, use.inferred_use_cost), (800, "A", 6))
         self.assertTrue(use.raised_evidence)
         self.assertFalse(use.brightness_evidence)
 
@@ -263,8 +263,8 @@ class SkillCardUseInferenceTests(unittest.TestCase):
             (0, None, ("A", "B", "C"), None, False),
             (200, None, ("A", "B", "C"), None, False),
             (400, None, ("A", "B", "C"), None, False),
-            (600, None, ("wrong", "B", "C"), 0, False),
-            (800, None, ("wrong", "B", "C"), 0, False),
+            (600, None, ("A", "B", "C"), 0, False),
+            (800, None, ("A", "B", "C"), 0, False),
             (1000, None, ("A", "B", "C"), None, False),
             (1200, None, ("D", "B", "C"), None, False),
             (1400, None, ("D", "B", "C"), None, False),
@@ -275,7 +275,7 @@ class SkillCardUseInferenceTests(unittest.TestCase):
             ResolvedCostPoint(2, 200, 200, 5.1, None, 5.1, "gauge", "ok", True),
             ResolvedCostPoint(3, 400, 400, None, None, None, "unresolved", "gap", False),
             ResolvedCostPoint(4, 600, 600, None, None, None, "unresolved", "gap", False),
-            ResolvedCostPoint(5, 800, 800, 5, None, 5, "gauge", "ok", True),
+            ResolvedCostPoint(5, 800, 800, None, None, None, "unresolved", "gap", False),
             ResolvedCostPoint(6, 1000, 1000, 1, None, 1, "gauge", "ok", True),
         ]
         with tempfile.TemporaryDirectory() as directory:

@@ -1,44 +1,78 @@
 # Skill-use inference
 
-Reviewed export constrains saved skill-card evidence to the confirmed or corrected
-roster for each eligible team segment before inferring uses. Portrait-to-student
-mapping retains distinct card variants. Raw analysis artifacts are not modified.
+`change-first-v2` records card occupancies and every observed identity transition
+before deciding whether a card was used. Short-lived cards are retained; no
+one-second flicker collapse deletes intermediate identities. Initial population
+is not a use. Unknown, missing, and empty observations remain explicit gaps and
+do not create replacements or extend raised evidence.
 
-An in-roster winner in the stored global top matches is also the best roster
-match. If no unique match is present, saved embeddings are compared against a
-compatible canonical cache, restricted to roster members. The default cache is
-`skill_embeddings.duckdb` beside the canonical shard recorded in the matches;
-`reconcile_roster_skills` also accepts an explicit cache path. Model and canonical
-source hashes must match the analysis. Without supported evidence, the identity
-is cleared and reviewed export emits a `roster_skill_unresolved` diagnostic.
-Legacy artifacts can retain an existing in-roster identity. Analysis-only
-inference has no reviewed roster and continues to use original detections.
+Reviewed export first restricts saved card evidence to the team's reviewed
+roster. Portrait variants remain distinct. Raw analysis and human review decisions
+are never rewritten. Supported global matches are reused; saved embeddings can
+be re-ranked using a compatible canonical cache when necessary. Unsupported
+identities remain unresolved.
 
-Each fixed slot tracks its current card occupancy and pending raised activation.
-A replacement closes the outgoing occupancy before the incoming card's raised
-geometry is processed. Thus a raised incoming B never extends outgoing A's
-activation. A single recognized raised observation followed by replacement is
-enough; brightness and positive cost drops are not required. Other slots' identity
-changes do not veto that transition. Unknown identities preserve occupancy but
-do not extend raised evidence. A raised burst separated from the preceding one
-by more than 400 ms of video time replaces the pending burst within that occupancy.
+## Evidence and matching
 
-Replacement matching uses at most 400 ms of countdown elapsed time after the
-outgoing card's last raised observation, or 4,400 ms for `Skill_Portrait_rio`
-(including its mapped `Skill_Portrait_CH0158` alias, but not `Skill_Portrait_rio_battle`). Unraised replacements remain candidates until
-a unique cost-drop episode supports them within the same deadline from the drop.
-A late raised activation cannot bypass its deadline through cost fallback.
-Frozen game time is valid; missing, held, invalid, or increasing timers use recognition
-sample count divided by recognition FPS instead. Reviewed export supplies the
-artifact's analysis FPS; the standalone configuration defaults to 5 FPS.
+Each slot occupancy retains its recognized observations, confirmation time, and
+all raised bursts. Three observations within 1,000 ms confirm an identity by
+default. Confirmation determines evidence strength rather than whether a
+transition exists. An incoming card's movement never supports its predecessor.
+A short, unconfirmed replacement can establish a use only with both compatible
+outgoing movement and a uniquely assigned deduction. After initial population,
+an unconfirmed outgoing identity also needs both position and cost support;
+a brief animation misread cannot establish a position-only use. Raised geometry
+compares the highest card with the lowest resting card, so another card lowering
+does not hide a new selection.
 
-Identity confirmation is currently disabled. In `_reconcile_identities`, change
-the `if False` branch to `if True` to restore temporal voting and flicker
-collapse. Matching then checks the first supporting replacement observation,
-even when its identity was confirmed later. No CLI flag is required.
+Cost evidence consists of individual adjacent safe decreases of at least 0.75
+units. Unsafe observations split continuity. Deductions are searched within the
+outgoing occupancy, including the replacement-onset frame. There is no cost-
+supported replacement horizon and no Rio-specific deadline. A raised burst is
+compatible when it overlaps the observed interval between the pre-deduction and
+deduction samples, allowing geometry to first appear one recognition sample
+after the deduction; an old canceled selection cannot claim a later deduction.
 
-Raised-card uses retain their first raised observation as the reported use
-timestamp. A unique cost episode supplies the observed net gauge decrease.
-Every emitted use is `confirmed`; `cost_evidence` and nullable cost values record
-whether cost could be resolved independently. A flat or rising gauge does not
-veto a raised-and-replaced use, and does not imply a known zero skill cost.
+A deduction belongs to at most one transition. Compatible outgoing raised
+geometry takes precedence, followed by a unique outgoing slot disappearance
+(missing or empty immediately around the deduction); otherwise temporal
+ownership must be unique.
+Competing assignments stay ambiguous. Consecutive uniquely owned decreases can
+be combined for one transition. Separated decreases within one occupancy are
+not forced into a single use.
+
+Position-only confirmation requires a confirmed incoming identity and a latest
+outgoing raised observation within `position_only_proximity_ms` (default 1,000)
+of replacement onset. Valid nonincreasing game time is used, including frozen
+time. Missing, held, invalid, or increasing timers fall back to recognition
+sample count divided by analysis FPS. A distant match remains in diagnostics.
+Flat, rising, and unavailable costs do not veto position-supported uses and do
+not establish zero spend. Form changes are treated like other transitions;
+Toki-specific exceptions are deliberately deferred.
+
+At a gauge-to-badge source barrier, independent adjacent reliable classifier
+badge readings can establish a decrease. The lower reading must repeat, the
+preceding safe gauge must corroborate the higher integer badge, and the only
+correction barrier must be the explicit reliable-fallback source switch.
+Unresolved costs and other barriers remain excluded. This never subtracts a
+badge from a gauge value. Diagnostics distinguish `reliable_badge` deductions
+from `resolved` deductions; the corrected gauge timeline is unchanged.
+
+## Timing and public API
+
+`infer_video_skill_card_uses` retains its tuple return type.
+`infer_video_skill_card_uses_detailed` returns `SkillCardUseInferenceResult` with
+uses, per-team diagnostics, and the effective config. Both support already-loaded
+observations/summaries and externally corrected costs.
+
+Cost-supported timestamps use the first matched deduction frame. `cost_before`
+is the preceding safe value in the matched evidence source; `cost_after` is the last grouped deduction
+value. `inferred_use_cost` is the observed net gauge or badge decrease, not a claim about
+an exact skill price. The timing interval spans the preceding observation through
+the deduction sample.
+
+Without cost evidence, the timestamp is the last outgoing raised frame, marked
+`position_estimate` in diagnostics. Its interval extends through replacement
+onset. Selection-start time is preserved separately. Public uses remain
+`confirmed`; their evidence flags and diagnostic timing method distinguish cost
+from position support. Consumers requiring exact timing must inspect diagnostics.

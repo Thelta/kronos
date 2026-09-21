@@ -33,6 +33,8 @@ from .season_database import SeasonBuildResult, SeasonVideoInput, build_season_d
 from .skill_card_use_inference import (
     SkillCardUse,
     SkillCardUseInferenceConfig,
+    SkillCardUseInferenceResult,
+    infer_video_skill_card_uses_detailed,
     infer_video_skill_card_uses,
 )
 from .cost_correction import (
@@ -187,6 +189,8 @@ __all__ = [
     "write_thumbnail_analysis_artifact",
     "upgrade_analysis_artifact",
     "infer_video_skill_card_uses",
+    "infer_video_skill_card_uses_detailed",
+    "SkillCardUseInferenceResult",
     "resolve_scene_observation_costs",
     "resolve_team_costs",
     "main",

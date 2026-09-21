@@ -121,7 +121,7 @@ def test_roster_reranking_drives_use_identity(tmp_path):
     path = artifact(tmp_path, [(row.frame_index, [match("Off", .99), match("A" if i < 3 else "D", .8)], None)
                                for i, row in enumerate(raw)])
     corrected, _ = reconcile_roster_skills(path, raw, {(0, 36): ("1", "2")}, make_join())
-    uses = _infer_team(list(corrected), 1, 1, SkillCardUseInferenceConfig())
+    uses = _infer_team(list(corrected), 1, 1, SkillCardUseInferenceConfig(identity_min_observations=1))
     assert len(uses) == 1
     assert uses[0].skill_card_id == "A"
     assert uses[0].raised_evidence

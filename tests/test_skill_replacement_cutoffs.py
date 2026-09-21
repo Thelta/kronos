@@ -10,9 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from kronos_analyzer.raid import RaidResult, RaidSkillResult
 from kronos_analyzer.session_aggregator import SceneObservation
 from kronos_analyzer.skill_card_use_inference import (
-    SkillCardUseInferenceConfig, _infer_team, _reconcile_identities,
-    _reconcile_confirmed_identities, _within_replacement_cutoff,
+    SkillCardUseInferenceConfig, _infer_team_detailed,
 )
+from kronos_analyzer.cost_correction import ResolvedCostPoint
+
 
 
 def observation(index, timer_ms, card="A", raised=False, cost=None):
@@ -30,64 +31,52 @@ def observation(index, timer_ms, card="A", raised=False, cost=None):
     ))
 
 
-class ReplacementCutoffTests(unittest.TestCase):
-    def test_single_observation_is_enough_and_confirmation_is_preserved(self):
-        rows = [observation(i, 120000 - i * 200) for i in range(3)]
-        rows.append(observation(3, 119400, "D"))
-        config = SkillCardUseInferenceConfig()
-        self.assertEqual(_reconcile_identities(rows, config)[-1].new.skill_card_id, "D")
-        self.assertFalse(any(c.new.skill_card_id == "D" for c in _reconcile_confirmed_identities(rows, config)))
+class PositionProximityTests(unittest.TestCase):
+    def result(self, rows, **config):
+        return _infer_team_detailed(rows, 1, 1, SkillCardUseInferenceConfig(**config))
 
-    def test_game_timer_boundaries_and_rio_variant(self):
-        for card, elapsed, expected in [("A", 400, True), ("A", 401, False),
-                                        ("Skill_Portrait_rio", 4400, True),
-                                        ("Skill_Portrait_rio", 4401, False),
-                                        ("Skill_Portrait_rio_battle", 401, False),
-                                        ("A", 0, True)]:
-            with self.subTest(card=card, elapsed=elapsed):
-                rows = [observation(0, 120000, card), observation(1, 120000 - elapsed, "D")]
-                config = SkillCardUseInferenceConfig()
-                change = _reconcile_identities(rows, config)[-1]
-                self.assertEqual(_within_replacement_cutoff(rows[0], change, rows, config), expected)
+    def rows(self, elapsed, card="A"):
+        rows = [observation(0, 120200, card), observation(1, 120000, card, raised=True)]
+        rows.extend(observation(i, 120000 - elapsed, "D") for i in range(2, 5))
+        return rows
 
-    def test_missing_timer_uses_recognition_intervals_not_video_frame_indices(self):
-        for card, intervals, expected in [("A", 2, True), ("A", 3, False),
-                                           ("Skill_Portrait_rio", 22, True),
-                                           ("Skill_Portrait_rio", 23, False)]:
-            with self.subTest(card=card, intervals=intervals):
-                rows = [observation(i, None, card) for i in range(intervals)]
-                rows.append(observation(intervals, None, "D"))
-                config = SkillCardUseInferenceConfig()
-                self.assertEqual(_within_replacement_cutoff(rows[0], _reconcile_identities(rows, config)[-1], rows, config), expected)
+    def test_position_only_boundary_is_generic_including_rio(self):
+        for card in ("A", "Skill_Portrait_rio", "Skill_Portrait_CH0158"):
+            for elapsed, accepted in ((1000, True), (1001, False)):
+                with self.subTest(card=card, elapsed=elapsed):
+                    result = self.result(self.rows(elapsed, card))
+                    self.assertEqual(bool(result.uses), accepted)
+                    self.assertEqual(len(result.diagnostics[0]["transitions"]), 1)
+                    if not accepted:
+                        self.assertEqual(result.diagnostics[0]["transitions"][0]["reason"], "position_too_distant")
 
-    def test_unreliable_and_increasing_timer_fall_back_to_samples(self):
-        for invalid in (True, False):
-            rows = [observation(i, 120000 if invalid else 120000 + i * 200) for i in range(3)]
-            rows.append(observation(3, 120000 if invalid else 120600, "D"))
-            if invalid:
-                rows = [replace(row, timer_validation_status="missing") for row in rows]
-            config = SkillCardUseInferenceConfig()
-            self.assertFalse(_within_replacement_cutoff(rows[0], _reconcile_identities(rows, config)[-1], rows, config))
+    def test_missing_held_and_increasing_timers_use_sample_count(self):
+        for mode in ("missing", "held", "increasing"):
+            for count, accepted in ((5, True), (6, False)):
+                rows = [observation(i, None if mode == "missing" else 120000 + i * 200,
+                                    "A" if i <= count else "D", raised=i == 1)
+                        for i in range(count + 4)]
+                if mode == "held":
+                    rows = [replace(row, timer_resolution_method="held_previous") for row in rows]
+                self.assertEqual(bool(self.result(rows).uses), accepted, (mode, count))
 
-    def test_raised_deadline_starts_at_last_raised_sample(self):
-        rows = [observation(i, 120000 - i * 200, raised=i in (1, 2, 3)) for i in range(4)]
-        rows.append(observation(4, 119200, "D"))
-        uses = _infer_team(rows, 1, 1, SkillCardUseInferenceConfig())
-        self.assertEqual(len(uses), 1)
-        self.assertTrue(uses[0].raised_evidence)
-        self.assertEqual(uses[0].skill_card_id, "A")
+    def test_frozen_valid_game_time_is_allowed(self):
+        rows = [observation(i, 120000, "A" if i < 12 else "D", raised=i == 1) for i in range(15)]
+        self.assertEqual(len(self.result(rows).uses), 1)
 
-    def test_cost_only_obeys_same_cutoff(self):
-        for card, elapsed, expected in [("A", 400, 1), ("A", 401, 0),
-                                        ("Skill_Portrait_rio", 4400, 1),
-                                        ("Skill_Portrait_rio", 4401, 0)]:
-            with self.subTest(card=card, elapsed=elapsed):
-                rows = [observation(0, 120200, card, cost=5),
-                        observation(1, 120000, card, cost=1),
-                        observation(2, 120000 - elapsed, "D", cost=1)]
-                config = SkillCardUseInferenceConfig(cost_min_observations=1)
-                uses = _infer_team(rows, 1, 1, config, use_legacy_badge=True)
-                self.assertEqual(len(uses), expected)
+    def test_cost_supported_replacement_has_no_horizon(self):
+        rows = [observation(i, 120000 - i * 200, "A" if i < 30 else "D", raised=i == 1)
+                for i in range(33)]
+        points = [ResolvedCostPoint(row.frame_index, row.video_time_ms, row.video_time_ms,
+                                   value, None, value, "gauge", "ok", True)
+                  for row, value in zip(rows, [5, 5, 1] + [1] * 30)]
+        result = _infer_team_detailed(rows, 1, 1, SkillCardUseInferenceConfig(), points)
+        self.assertEqual(len(result.uses), 1)
+        self.assertEqual(result.uses[0].video_time_ms, 400)
+        self.assertTrue(result.uses[0].cost_evidence)
+
+    def test_configurable_position_threshold(self):
+        self.assertEqual(len(self.result(self.rows(1400), position_only_proximity_ms=1500).uses), 1)
 
 
 if __name__ == "__main__":
