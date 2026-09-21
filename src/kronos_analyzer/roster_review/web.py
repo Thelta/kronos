@@ -204,10 +204,12 @@ select.star { font: inherit; font-size: .74rem; padding: .1rem .2rem;
               color: CanvasText; }
 /* l1_roster read the same badge differently. Amber and never auto-applied: the
    two signals disagree systematically and which one is biased is still open, so
-   this reports the dissent and nothing here picks a winner. */
-.star-alt { font-size: .68rem; color: #d95; border: 1px solid #d956;
-            border-radius: 3px; padding: 0 .25rem; white-space: nowrap;
-            cursor: help; }
+   this reports the dissent and lets the reviewer explicitly choose that value. */
+button.star-alt { font: inherit; font-size: .68rem; color: #d95;
+                  border: 1px solid #d956; border-radius: 3px;
+                  padding: 0 .25rem; white-space: nowrap; cursor: pointer;
+                  background: transparent; }
+button.star-alt:hover, button.star-alt:focus-visible { background: #d956; }
 
 /* A claimed student is a button: clicking toggles them into the verdict roster,
    which is the common case (the signals usually proposed the right people) and
@@ -403,12 +405,18 @@ function starRow(form, sid) {
   wrap.appendChild(sel);
   if (d.l1 !== null && d.l1 !== undefined) {
     const hit = STAR_OPTS.find(o => o[0] === d.l1);
-    const alt = document.createElement('span');
+    const alt = document.createElement('button');
+    alt.type = 'button';
     alt.className = 'star-alt';
+    alt.dataset.star = d.l1;
     alt.textContent = 'l1: ' + (hit ? hit[1] : '?');
     alt.title = 'l1_roster read this badge differently from thumbnail. '
-      + 'Shown, not resolved \\u2014 pick what the evidence shows.'
+      + 'Click to select this value.'
       + (d.raw ? ' (raw: ' + d.raw + ')' : '');
+    alt.addEventListener('click', () => {
+      sel.value = sid + ':' + d.l1;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
     wrap.appendChild(alt);
   }
   return wrap;
@@ -458,7 +466,15 @@ function wireClaims(seg) {
   });
 }
 function wire(form) {
-  form.querySelectorAll('.member button').forEach(b => {
+  form.querySelectorAll('button.star-alt').forEach(button => {
+    button.addEventListener('click', () => {
+      const sel = button.closest('.star-row')?.querySelector('select.star');
+      if (!sel) return;
+      sel.value = sel.dataset.sid + ':' + button.dataset.star;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  });
+  form.querySelectorAll('.member > button').forEach(b => {
     b.onclick = () => removeMember(b.closest('.member'));
   });
   const input = form.querySelector('input[type=search]');
@@ -1071,11 +1087,10 @@ def _prefill_for(
 class StarProposal:
     """What the signals say about one student's star, before the reviewer rules.
 
-    ``prefill`` is what the dropdown opens on. It is ``thumbnail``'s reading, or
-    the stored verdict's when one exists -- never ``l1_roster``'s, even when
-    ``thumbnail`` is silent. Filling the box from whichever signal happens to
-    have spoken would be reconciliation by default, and the whole point of this
-    field is that the reviewer is the one who decides between them.
+    ``prefill`` is what the dropdown opens on. A stored verdict wins; otherwise
+    ``thumbnail`` wins when it read a value, with ``l1_roster`` as the fallback
+    when it is the only signal to read one. That preserves visible disagreements
+    for review without making an L1-only reading needlessly manual.
     """
 
     sid: str
@@ -1133,10 +1148,12 @@ def _star_proposals(
         # blanking their dropdowns would make re-reviewing one mean retyping six
         # stars by hand. Fall through to the thumbnail in that case.
         saved = stored.get(sid)
+        thumbnail_star = thumbnail.get(sid)
         proposals[sid] = StarProposal(
             sid=sid,
-            prefill=saved if saved is not None else thumbnail.get(sid),
-            thumbnail=thumbnail.get(sid),
+            prefill=(saved if saved is not None else
+                     thumbnail_star if thumbnail_star is not None else l1.get(sid)),
+            thumbnail=thumbnail_star,
             l1_roster=l1.get(sid),
             l1_raw=l1_raw.get(sid, ""),
             from_verdict=saved is not None,
@@ -1165,10 +1182,11 @@ def _star_select(sid: str, proposal: StarProposal | None) -> str:
     if proposal is not None and proposal.shows_l1:
         state = decode_star(proposal.l1_roster)
         title = ("l1_roster read this badge differently from thumbnail. "
-                 "Shown, not resolved — pick what the evidence shows."
+                 "Click to select this value."
                  + (f" (raw: {proposal.l1_raw})" if proposal.l1_raw else ""))
-        note = (f'<span class="star-alt" title="{_e(title)}">l1: '
-                f'{_e(state.label if state else "?")}</span>')
+        note = (f'<button type="button" class="star-alt" '
+                f'data-star="{proposal.l1_roster}" title="{_e(title)}">l1: '
+                f'{_e(state.label if state else "?")}</button>')
     return (f'<select class="star" name="star" data-sid="{_e(sid)}">'
             f'{"".join(options)}</select>{note}')
 

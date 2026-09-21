@@ -27,7 +27,12 @@ from kronos_analyzer.roster_review.truth import (
     resolve_status,
     write_truth,
 )
-from kronos_analyzer.roster_review.web import _star_pairs
+from kronos_analyzer.roster_review.web import (
+    StarProposal,
+    _star_pairs,
+    _star_proposals,
+    _star_select,
+)
 
 
 def test_nine_states_in_progression_order():
@@ -83,6 +88,43 @@ def test_star_pairs_drops_junk_without_losing_the_roster():
     # nothing, so it is dropped rather than raised on.
     assert _star_pairs(["10053:15", "10064:22"]) == {"10053": 15, "10064": 22}
     assert _star_pairs(["10053:99", "garbage", ":15", "10053:0"]) == {}
+
+
+def test_l1_star_is_a_button_that_carries_its_selectable_value():
+    rendered = _star_select(
+        "10053",
+        StarProposal(
+            sid="10053", prefill=15, thumbnail=15, l1_roster=22,
+            l1_raw="yellow=5 blue=2"),
+    )
+
+    assert '<button type="button" class="star-alt" data-star="22"' in rendered
+    assert '>l1: blue 2</button>' in rendered
+    assert 'Click to select this value.' in rendered
+
+
+def test_l1_star_prefills_only_when_thumbnail_has_no_reading():
+    l1_only = _star_proposals(
+        {
+            "thumbnail": [{"sid": "10053", "evidence_json":
+                           '{"star_value":null,"star_color":null}'}],
+            "l1_roster": [{"sid": "10053", "evidence_json":
+                           '{"star_yellow":"5","star_blue":"2"}'}],
+        },
+        verdict=None,
+    )
+    assert l1_only["10053"].prefill == 22
+
+    with_thumbnail = _star_proposals(
+        {
+            "thumbnail": [{"sid": "10053", "evidence_json":
+                           '{"star_value":4,"star_color":"yellow"}'}],
+            "l1_roster": [{"sid": "10053", "evidence_json":
+                           '{"star_yellow":"5","star_blue":"2"}'}],
+        },
+        verdict=None,
+    )
+    assert with_thumbnail["10053"].prefill == 14
 
 
 def test_star_only_change_is_corrected_and_an_accepted_prefill_is_not():
