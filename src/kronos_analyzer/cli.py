@@ -377,6 +377,12 @@ def build_parser() -> argparse.ArgumentParser:
     review_serve.add_argument("--port", type=int, default=8731)
     review_serve.set_defaults(handler=handle_review_serve)
 
+    skill_review = subparsers.add_parser("skill-review-serve", help="Prepare, review, and export skill training crops in one local web app.")
+    skill_review.add_argument("--workspace", type=Path, default=Path("outputs/skill-review"))
+    skill_review.add_argument("--host", default="127.0.0.1")
+    skill_review.add_argument("--port", type=int, default=8732)
+    skill_review.set_defaults(handler=handle_skill_review_serve)
+
     season_parser = subparsers.add_parser(
         "build-season-db",
         help="Import normalized YouTube analysis artifacts into a Plana-stats season DuckDB.",
@@ -994,6 +1000,12 @@ def _print_review_summary(summary: Any, join: Any) -> None:
         print(f"UNRESOLVED portrait ids ({len(summary.unresolved_portraits)}):")
         for portrait in summary.unresolved_portraits:
             print(f"    {portrait}")
+
+
+def handle_skill_review_serve(args: argparse.Namespace) -> int:
+    from .skill_review.web import serve
+    serve(args.workspace, host=args.host, port=args.port)
+    return 0
 
 
 def handle_review_serve(args: argparse.Namespace) -> int:
