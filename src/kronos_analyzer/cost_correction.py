@@ -12,6 +12,8 @@ import json
 import math
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
+from .cost_gauge_capacity import GaugeSample, bar_from_gauge_diagnostics, refit_team_gauge
+
 
 CostSource = Literal["gauge", "temporal_repair", "badge_fallback", "unresolved"]
 
@@ -325,8 +327,13 @@ def resolve_team_costs(
 
 
 def observations_from_scene_raids(raids: Sequence[Any]) -> tuple[CostObservation, ...]:
-    """Adapt SceneObservation-like values without importing runtime-heavy code."""
+    """Adapt SceneObservation-like values without importing runtime-heavy code.
+
+    The gauge value is refit to one capacity for the whole team (see
+    ``cost_gauge_capacity``); the tracker's own value stays in the raw column.
+    """
     staged: list[tuple[Any, int | None, bool, bool, float | None]] = []
+    samples: list[GaugeSample] = []
     for item in raids:
         raid = getattr(item, "raid", None)
         if raid is None:
@@ -356,22 +363,33 @@ def observations_from_scene_raids(raids: Sequence[Any]) -> tuple[CostObservation
         )
         timer_ms = _parse_timer_ms(getattr(raid, "timer", ""))
         staged.append((item, timer_ms, badge_reliable, gauge_reliable, gauge_capacity))
+        badge = _finite(getattr(raid, "cost", None))
+        samples.append(GaugeSample(
+            raw=_finite(getattr(raid, "cost_gauge_raw", None)) if gauge_reliable else None,
+            badge=None if badge is None else int(round(badge)),
+            bar=bar_from_gauge_diagnostics(gauge_diagnostics) if gauge_reliable else None,
+        ))
+    refit = refit_team_gauge(samples)
     maximum_timer = max(
         (timer for _, timer, _, _, _ in staged if timer is not None), default=None,
     )
     result: list[CostObservation] = []
-    for item, timer_ms, badge_reliable, gauge_reliable, gauge_capacity in staged:
+    for position, (item, timer_ms, badge_reliable, gauge_reliable, gauge_capacity) in enumerate(staged):
         raid = item.raid
         elapsed_ms = (
             maximum_timer - timer_ms
             if maximum_timer is not None and timer_ms is not None
             else None
         )
+        gauge_value = getattr(raid, "cost_gauge_raw", None)
+        if samples[position].bar is not None and refit.capacity is not None:
+            gauge_value = refit.values[position]
+            gauge_capacity = refit.capacity
         result.append(CostObservation(
             frame_index=int(item.frame_index),
             video_time_ms=int(item.video_time_ms),
             battle_time_ms=elapsed_ms,
-            gauge_value=getattr(raid, "cost_gauge_raw", None),
+            gauge_value=gauge_value,
             badge_value=getattr(raid, "cost", None),
             badge_reliable=badge_reliable,
             gauge_reliable=gauge_reliable,

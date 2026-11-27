@@ -28,6 +28,23 @@ separator contrast validation and fill measurement. Endpoint support is logged
 with `endpoint_check_enabled=false`, but does not reject a reading or increment
 the cache failure count. The acquisition reader's endpoint scoring is unchanged.
 
+Separator support is a gate only while the lattice is unproven. Empty segments
+are navy on navy in dark scenes (the second phase of Hieronymus), so a missing
+lattice does not mean a missing bar. The gate rejects a weak-support frame
+(`separator_gate="rejected"`, issue `cached_geometry_unverified`, counted toward
+the twelve misses) unless the lattice has already matched at full support once
+since acquisition and the raid tracker reports a cost badge on the same frame
+(`badge_present`); then the frame is read and `separator_gate="advisory"`. Callers
+that pass no badge information keep the old behavior. On frames where the lattice
+matches, the cached left edge is moved to where the visible separators are, at
+most every `CostGaugeTrackingConfig.geometry_shift_interval_ms`: the median
+offset of at least three visible separators, ignored beyond
+`geometry_shift_limit` of a segment; pitch and capacity never change, and
+`geometry_shift_px` records the move. This follows a bar that drifts by a few
+pixels without a new search (about 1 ms). Set
+`separator_support_advisory_with_badge=False` and the interval to 0 for the
+previous behavior.
+
 The cache is cleared by the raid tracker's existing team-timer reset signal,
 character-select/result boundaries, and frame-size changes. These are online
 signals; final normalized team assignments are produced later. A brief missing
@@ -46,6 +63,22 @@ Geometry is packaged in `data/cost_gauge.normal.experimental.json`; matching
 and retry policy are in `CostGaugeTrackingConfig`. The native texture is packaged
 with provenance. The standalone probes remain available for calibration.
 
+## Team capacity
+
+The cost bar has a fixed physical width; capacity (10, plus 0.5 per special unit
+on the team) only sets the segment pitch, so the tracker's `raw_value` scales with
+whichever capacity its one-frame lattice fit chose (10, 10.5 or 11). The fit is
+unreliable when empty separators are invisible and can flip inside one team.
+`cost_gauge_capacity.refit_team_gauge` decides one capacity per team instead:
+the capacity whose `floor(fraction * capacity)` agrees with the badge most often
+over frames with badge 3-9 (an inconclusive vote keeps the tracker's most common
+capacity). It runs inside `cost_correction.observations_from_scene_raids`, which
+is already team-local, from the stored `capacity`, `bar_quad_xy`, `region_xyxy`
+and `fill_front_x`; the stored raw column is untouched. A reading whose bar width
+or position disagrees with the team's median bar (more than 3% wide or a tenth of
+a segment shifted) is re-measured against that bar, or dropped when its fill
+front is unknown. Frames without geometry diagnostics pass through unchanged.
+
 ## Validation and limits
 
 Repeated reads of the two requested Desktop screenshots take roughly 1–2 ms
@@ -59,7 +92,8 @@ round-trip through finalization/normalization, and compatibility readers.
 
 This remains the normal-layout experiment. It inherits the current geometry
 reader's capacity/sign limitations; the washed 0012 frame still has weak color
-evidence. Caching does not correct an initially mistaken capacity. Sustained
-geometry changes can trigger reacquisition, but this is not an independent
-capacity-change detector. Use diagnostics and the original cost column when
-evaluating agreement before promoting the experimental output.
+evidence. The tracker itself does not correct a mistaken capacity or a bad first
+lattice; the team refit corrects capacity and an off-size or off-position
+lattice, but a team whose only acquisition is wrong in the same way for every
+frame is undetectable from that team alone. Use diagnostics and the original
+cost column when evaluating agreement before promoting the experimental output.

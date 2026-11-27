@@ -257,6 +257,12 @@ class BattleCostModelLayer:
         del session, binding
         gc.collect()
 
+    def release_runtime_owner(self) -> None:
+        """Hand the loaded session to a later owner thread, from the current owner."""
+
+        self._assert_runtime_owner()
+        self._runtime_owner_thread_id = None
+
     def claim_runtime_owner(self) -> None:
         """Bind all future inference and cleanup to this thread."""
 

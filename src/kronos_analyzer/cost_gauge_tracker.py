@@ -1,15 +1,16 @@
 """Team-local experimental gauge geometry and unrounded per-frame readings."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.resources import files
 import json
+import math
 from time import perf_counter
 from typing import Any
 
 from .config import CostGaugeTrackingConfig
 from .cost_gauge_localization import CostGaugeLayout
-from .cost_bar_recognition import (detect_cost_bar, geometry_from_detection,
+from .cost_bar_recognition import (CostBarConfig, detect_cost_bar, geometry_from_detection,
                                     read_cost_bar_geometry)
 from .raid import find_auto_line, bounds_from_box
 
@@ -29,6 +30,10 @@ class CostGaugeTracker:
     _geometry: Any = field(default=None, init=False)
     _native: Any = field(default=None, init=False, repr=False)
     _misses: int = field(default=0, init=False)
+    # Set once separators have matched the cached lattice at full strength; an
+    # unverified lattice may come from a dark, empty bar and stays gated.
+    _verified: bool = field(default=False, init=False)
+    _last_shift_ms: int | None = field(default=None, init=False)
     _last_acquisition_ms: int | None = field(default=None, init=False)
     _sequence_ms: int = field(default=0, init=False)
     _last_timer_ms: int | None = field(default=None, init=False)
@@ -37,12 +42,15 @@ class CostGaugeTracker:
     def reset(self) -> None:
         self._shape = self._crop = self._geometry = None
         self._misses = 0
+        self._verified = False
+        self._last_shift_ms = None
         self._last_acquisition_ms = None
         self._last_timer_ms = None
         self._timer_started = False
 
     def read(self, image: Any, dump: Any, *, video_time_ms: int | None,
-             timer_ms: int | None = None) -> tuple[float | None, dict]:
+             timer_ms: int | None = None,
+             badge_present: bool | None = None) -> tuple[float | None, dict]:
         started = perf_counter()
         if self._shape != image.shape[:2]:
             self.reset()
@@ -88,6 +96,8 @@ class CostGaugeTracker:
                 self._crop = region
                 self._geometry = geometry_from_detection(result)
                 self._misses = 0
+                self._verified = False
+                self._last_shift_ms = now
                 if self.flash_experiment:
                     result = self._read_geometry(image[t:b,l:r], evidence)
         else:
@@ -97,7 +107,22 @@ class CostGaugeTracker:
             evidence["separator_support"] = support
             evidence["endpoint_support"] = endpoints
             evidence["endpoint_check_enabled"] = False
-            if support < self.config.separator_support_ratio:
+            weak_support = support < self.config.separator_support_ratio
+            self._verified = self._verified or not weak_support
+            # An unknown badge (None) or an unverified lattice keeps the check mandatory.
+            advisory = (self.config.separator_support_advisory_with_badge
+                        and badge_present is True and self._verified)
+            evidence["separator_gate"] = ("passed" if not weak_support
+                                          else "advisory" if advisory else "rejected")
+            if self._last_shift_ms is None:
+                self._last_shift_ms = now
+            interval = self.config.geometry_shift_interval_ms
+            if not weak_support and interval > 0 and now-self._last_shift_ms >= interval:
+                self._last_shift_ms = now
+                shift = self._shift_geometry(crop)
+                if shift:
+                    evidence["geometry_shift_px"] = shift
+            if weak_support and not advisory:
                 self._misses += 1
                 if self._misses >= self.config.reacquire_after_misses:
                     self._geometry = self._crop = None
@@ -113,6 +138,42 @@ class CostGaugeTracker:
                         elapsed_ms=(perf_counter()-started)*1000)
         # Preserve full estimator precision; never persist the rounded `value`.
         return result.raw_value if result.accepted else None, evidence
+
+    def _shift_geometry(self, crop: Any) -> float:
+        """Follow a small shift of the bar by moving the cached lattice's left edge.
+
+        Takes the median offset of the separators that are visible from where the
+        lattice expects them. Pitch and capacity never change, an offset beyond
+        ``geometry_shift_limit`` segments is ignored, and fewer than three visible
+        separators change nothing. Returns the shift applied in pixels.
+        """
+        import cv2
+        import numpy as np
+        g = self._geometry
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+        change = cv2.GaussianBlur(np.linalg.norm(np.diff(lab, axis=1), axis=2), (3, 1), 0.65)
+        sigma = crop.shape[1] / max(CostBarConfig().allowed_capacities) * 0.22
+        change = change / (cv2.GaussianBlur(change, (0, 0), sigma, sigmaY=0.01) + 1.0)
+        profile = change[g.top:g.bottom].mean(axis=0)
+        radius = max(1, int(round(g.pitch * 0.14)))
+        offsets = []
+        for index in range(1, int(math.ceil(g.capacity))):
+            expected = g.left + index*g.pitch
+            centre = int(round(expected))
+            lo, hi = max(0, centre-radius), min(profile.size, centre+radius+1)
+            if hi - lo < 2:
+                continue
+            weights = np.maximum(0, profile[lo:hi] - np.percentile(profile[lo:hi], 30))
+            total = float(weights.sum())
+            if total > 0.5:
+                offsets.append(float(np.sum((np.arange(lo, hi) + 0.5) * weights) / total) - expected)
+        if len(offsets) < 3:
+            return 0.0
+        shift = float(np.median(offsets))
+        if abs(shift) > self.config.geometry_shift_limit * g.pitch:
+            return 0.0
+        self._geometry = replace(g, left=g.left + shift, right=g.right + shift)
+        return shift
 
     def _read_geometry(self, crop: Any, evidence: dict) -> Any:
         if self.flash_experiment:

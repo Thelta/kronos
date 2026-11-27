@@ -152,6 +152,120 @@ def test_database_preserves_raw_double_through_normalization_and_reload():
         store.finalize()
         with duckdb.connect(str(path),read_only=True) as db:
             assert db.execute("select cost_gauge_raw, typeof(cost_gauge_raw) from frame_events").fetchone() == (raw,"DOUBLE")
-            assert db.execute("select schema_version from analysis_run").fetchone()[0] == 10
+            assert db.execute("select schema_version from analysis_run").fetchone()[0] == 11
         loaded = load_video_analysis(path,use_normalized=False)
         assert loaded.observations[0].raid.cost_gauge_raw == raw
+
+
+def _cached_tracker(image, **config):
+    tracker = CostGaugeTracker(config=CostGaugeTrackingConfig(**config))
+    tracker._shape = image.shape[:2]
+    tracker._crop = (0,0,image.shape[1],image.shape[0])
+    tracker._geometry = geometry_from_detection(detect_cost_bar(image))
+    tracker._timer_started = True
+    return tracker
+
+
+def test_weak_separator_support_is_advisory_only_when_a_badge_is_present():
+    image = _render_crop(padding=(20,12,20,12), capacity=10, cost=3.73)
+    dump = OCRDump("test",0,"",[])
+    tracker = _cached_tracker(image)
+    with patch.object(tracker,"_geometry_support",return_value=(1.0,1.0)):
+        raw,evidence = tracker.read(image,dump,video_time_ms=0,badge_present=True)
+        assert raw is not None and evidence["separator_gate"] == "passed"
+    with patch.object(tracker,"_geometry_support",return_value=(0.0,0.0)):
+        for index in range(30):
+            raw,evidence = tracker.read(image,dump,video_time_ms=index*200,badge_present=True)
+            assert raw is not None
+            assert evidence["separator_support"] == 0.0
+            assert evidence["separator_gate"] == "advisory"
+        assert tracker._misses == 0 and tracker._geometry is not None
+        for badge in (False, None):
+            raw,evidence = tracker.read(image,dump,video_time_ms=0,badge_present=badge)
+            assert raw is None
+            assert evidence["issue"] == "cached_geometry_unverified"
+            assert evidence["separator_gate"] == "rejected"
+        assert tracker._misses == 2
+
+
+def test_a_lattice_never_seen_at_full_support_stays_gated_even_with_a_badge():
+    image = _render_crop(padding=(20,12,20,12), capacity=10, cost=3.73)
+    tracker = _cached_tracker(image, reacquire_after_misses=3)
+    with patch.object(tracker,"_geometry_support",return_value=(0.0,0.0)):
+        for index in range(3):
+            raw,evidence = tracker.read(image,OCRDump("test",0,"",[]),video_time_ms=index*200,badge_present=True)
+            assert raw is None and evidence["separator_gate"] == "rejected"
+    assert tracker._geometry is None and not tracker._verified
+
+
+def test_missing_badge_keeps_dropping_unverified_geometry():
+    image = _render_crop(padding=(20,12,20,12), capacity=10, cost=3.73)
+    dump = OCRDump("test",0,"",[])
+    tracker = _cached_tracker(image, reacquire_after_misses=3)
+    with patch.object(tracker,"_geometry_support",return_value=(0.0,0.0)):
+        for index in range(3):
+            tracker.read(image,dump,video_time_ms=index*200,badge_present=False)
+    assert tracker._geometry is None
+
+
+def test_advisory_separator_support_can_be_disabled():
+    image = _render_crop(padding=(20,12,20,12), capacity=10, cost=3.73)
+    tracker = _cached_tracker(image, separator_support_advisory_with_badge=False)
+    tracker._verified = True
+    with patch.object(tracker,"_geometry_support",return_value=(0.0,0.0)):
+        raw,evidence = tracker.read(image,OCRDump("test",0,"",[]),video_time_ms=0,badge_present=True)
+    assert raw is None and evidence["separator_gate"] == "rejected"
+
+
+def test_raid_tracker_reports_badge_presence_to_the_gauge():
+    from kronos_analyzer.offline_analyzer import _fresh_tracker
+    source = RaidTracker(cost_gauge_tracker=CostGaugeTracker())
+    reduce = _fresh_tracker(source,profile_category="raid_extract.reduce")
+    dump = OCRDump("test",0,"",[])
+    for cost, expected in ((3, True), (None, False)):
+        with patch.object(reduce, "_extract_classifier_cost", return_value=RaidResult(None,None,"",cost=cost)), \
+             patch.object(reduce.cost_gauge_tracker,"read",return_value=(1.0,{"accepted":True})) as read:
+            reduce.extract(dump,np.zeros((10,10,3),dtype=np.uint8),None)
+        assert read.call_args.kwargs["badge_present"] is expected
+
+
+def _shift_case(shift_px, **config):
+    """A cached tracker plus a frame whose bar sits ``shift_px`` to the right of it."""
+    base = _render_crop(padding=(20,12,20,12), capacity=10, cost=8.5)
+    tracker = _cached_tracker(base, **config)
+    moved = _render_crop(padding=(20+shift_px,12,20-shift_px,12), capacity=10, cost=8.5)
+    return tracker, moved
+
+
+def test_cached_lattice_follows_a_small_shift_of_the_bar():
+    tracker, moved = _shift_case(3, geometry_shift_interval_ms=1000)
+    before = tracker._geometry
+    dump = OCRDump("test",0,"",[])
+    with patch.object(tracker,"_geometry_support",return_value=(1.0,1.0)):
+        _, first = tracker.read(moved,dump,video_time_ms=0,badge_present=True)
+        assert "geometry_shift_px" not in first  # the interval starts at the first cached frame
+        _, due = tracker.read(moved,dump,video_time_ms=1000,badge_present=True)
+    assert abs(due["geometry_shift_px"] - 3.0) < 1.0
+    after = tracker._geometry
+    assert abs((after.left - before.left) - due["geometry_shift_px"]) < 1e-9
+    assert abs((after.right - before.right) - due["geometry_shift_px"]) < 1e-9
+    assert (after.pitch, after.capacity) == (before.pitch, before.capacity)
+
+
+def test_a_shift_beyond_the_limit_or_without_visible_separators_changes_nothing():
+    # 3 px is more than 0.05 of a 38 px segment
+    tracker, moved = _shift_case(3, geometry_shift_interval_ms=1000, geometry_shift_limit=0.05)
+    before = tracker._geometry
+    assert tracker._shift_geometry(moved) == 0.0 and tracker._geometry is before
+    assert tracker._shift_geometry(np.zeros_like(moved)) == 0.0 and tracker._geometry is before
+
+
+def test_shift_waits_for_matching_separators_and_can_be_disabled():
+    dump = OCRDump("test",0,"",[])
+    for support, interval in ((0.0, 1000), (1.0, 0)):
+        tracker, moved = _shift_case(3, geometry_shift_interval_ms=interval)
+        tracker._verified = True
+        with patch.object(tracker,"_geometry_support",return_value=(support,1.0)), \
+             patch.object(tracker,"_shift_geometry",side_effect=AssertionError("shifted")):
+            tracker.read(moved,dump,video_time_ms=0,badge_present=True)
+            tracker.read(moved,dump,video_time_ms=60000,badge_present=True)
