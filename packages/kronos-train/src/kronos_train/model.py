@@ -4,11 +4,17 @@ import math
 from typing import Any
 
 
-def compose_star_state_logits(digit_logits: Any, color_logits: Any) -> Any:
+def compose_star_state_logits(digit_logits: Any, color_logits: Any, unknown_logits: Any | None = None) -> Any:
     """Combine independent color (2-way) and digit (5-way) logits into the
-    10-way star-state layout consumed downstream: index = color * 5 + digit."""
+    10-way star-state layout consumed downstream: index = color * 5 + digit.
+    With unknown logits, index 10 is the unreadable star-switch state."""
+    import torch
+
     batch_size = digit_logits.shape[0]
-    return (color_logits.unsqueeze(2) + digit_logits.unsqueeze(1)).reshape(batch_size, 10)
+    states = (color_logits.unsqueeze(2) + digit_logits.unsqueeze(1)).reshape(batch_size, 10)
+    if unknown_logits is None:
+        return states
+    return torch.cat([states, unknown_logits.reshape(batch_size, 1)], dim=1)
 
 
 class ArcMarginProduct:
@@ -86,6 +92,41 @@ def build_model(config: Any, num_classes: int) -> Any:
         def forward(self, images: Any) -> Any:
             return self.features(images)
 
+    class BlurPool(nn.Module):
+        """Fixed binomial low-pass then stride 2 (Zhang 2019): downsampling
+        without aliasing, so a sub-pixel input shift moves features smoothly."""
+
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            taps = torch.tensor([1.0, 2.0, 1.0])
+            kernel = (taps[:, None] * taps[None, :]) / 16.0
+            self.register_buffer("kernel", kernel.expand(channels, 1, 3, 3).clone())
+            self.channels = channels
+
+        def forward(self, x: Any) -> Any:
+            return F.conv2d(F.pad(x, (1, 1, 1, 1), mode="reflect"), self.kernel, stride=2, groups=self.channels)
+
+    class AntiAliasedRoiEncoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+
+            def block(cin: int, cout: int) -> list[Any]:
+                return [nn.Conv2d(cin, cout, kernel_size=3, padding=1), nn.BatchNorm2d(cout), nn.ReLU(inplace=True)]
+
+            self.features = nn.Sequential(
+                *block(3, 32), BlurPool(32),
+                *block(32, 64), BlurPool(64),
+                *block(64, 128), BlurPool(128),
+                *block(128, 128),
+            )
+
+        def forward(self, images: Any) -> Any:
+            return self.features(images)
+
+    star_encoders = {"pixel": PixelRoiEncoder, "antialiased": AntiAliasedRoiEncoder}
+    if config.model.star_classifier not in star_encoders:
+        raise ValueError(f"model.star_classifier must be one of {sorted(star_encoders)}")
+
     class MobileNetArcFaceModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -115,7 +156,17 @@ def build_model(config: Any, num_classes: int) -> Any:
             self.star_locator_input_size = int(config.model.star_locator_input_size)
             self.star_locator_encoder = PixelRoiEncoder()
             self.star_locator_head = nn.Linear(128, 4)
-            self.star_classifier_encoder = PixelRoiEncoder()
+            self.star_classifier_encoder = star_encoders[config.model.star_classifier]()
+            self.star_unknown_head = (
+                nn.Sequential(nn.Linear(128, empty_hidden), nn.ReLU(inplace=True), nn.Linear(empty_hidden, 1))
+                if config.model.star_unknown_state
+                else None
+            )
+            self.star_consistency = float(config.losses.star_consistency_weight) > 0.0
+            # Set by the trainer when only star modules train: the frozen
+            # identity, empty and assist branches are then not evaluated.
+            self.star_only = False
+            self.star_consistency_shift = float(config.losses.star_consistency_shift)
             self.star_digit_head = nn.Sequential(
                 nn.Linear(128, hidden),
                 nn.ReLU(inplace=True),
@@ -202,16 +253,16 @@ def build_model(config: Any, num_classes: int) -> Any:
             )
             return F.grid_sample(images, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
-        def classify_star(self, star_crops: Any) -> tuple[Any, Any]:
+        def classify_star(self, star_crops: Any) -> tuple[Any, Any, Any | None]:
             features = F.adaptive_avg_pool2d(self.star_classifier_encoder(star_crops), output_size=1).flatten(1)
-            return self.star_digit_head(features), self.star_color_head(features)
+            unknown = self.star_unknown_head(features).squeeze(1) if self.star_unknown_head is not None else None
+            return self.star_digit_head(features), self.star_color_head(features), unknown
 
         def star_forward(self, images: Any) -> tuple[Any, Any]:
             """Inference star path: locate, zoom, classify. Returns the composed
             10-way state logits and the predicted normalized box."""
             box = self.locate_star(images)
-            digit_logits, color_logits = self.classify_star(self.crop_star(images, box))
-            return compose_star_state_logits(digit_logits, color_logits), box
+            return compose_star_state_logits(*self.classify_star(self.crop_star(images, box))), box
 
         def forward(
             self,
@@ -221,22 +272,31 @@ def build_model(config: Any, num_classes: int) -> Any:
             star_boxes: Any | None = None,
             return_debug: bool = False,
         ) -> dict[str, Any]:
-            feature_map = self.backbone.forward_features(images)
-            if isinstance(feature_map, (list, tuple)):
-                feature_map = feature_map[-1]
-            if feature_map.ndim != 4:
-                raise ValueError(
-                    f"Expected backbone.forward_features() to return a 4D feature map, got shape {tuple(feature_map.shape)}."
-                )
-            pooled_features = self.backbone.forward_head(feature_map, pre_logits=True)
-            if isinstance(pooled_features, (list, tuple)):
-                pooled_features = pooled_features[-1]
-            if pooled_features.ndim > 2:
-                pooled_features = torch.flatten(pooled_features, 1)
+            if self.star_only:
+                # Frozen branches cannot change, so their outputs are constant
+                # placeholders and their losses carry no gradient.
+                batch_size = images.shape[0]
+                normalized_embedding = images.new_zeros((batch_size, self.embedding_layer.out_features))
+                identity_logits = images.new_zeros((batch_size, self.arcface.weight.shape[0]))
+                empty_logits = images.new_zeros(batch_size)
+            else:
+                feature_map = self.backbone.forward_features(images)
+                if isinstance(feature_map, (list, tuple)):
+                    feature_map = feature_map[-1]
+                if feature_map.ndim != 4:
+                    raise ValueError(
+                        f"Expected backbone.forward_features() to return a 4D feature map, got shape {tuple(feature_map.shape)}."
+                    )
+                pooled_features = self.backbone.forward_head(feature_map, pre_logits=True)
+                if isinstance(pooled_features, (list, tuple)):
+                    pooled_features = pooled_features[-1]
+                if pooled_features.ndim > 2:
+                    pooled_features = torch.flatten(pooled_features, 1)
 
-            embedding = self.embedding_bn(self.embedding_layer(pooled_features))
-            normalized_embedding = F.normalize(embedding, dim=1)
-            identity_logits = self.arcface(normalized_embedding, labels)
+                embedding = self.embedding_bn(self.embedding_layer(pooled_features))
+                normalized_embedding = F.normalize(embedding, dim=1)
+                identity_logits = self.arcface(normalized_embedding, labels)
+                empty_logits = self.empty_head(pooled_features).squeeze(1)
             # Star branch: locate the badge, zoom into it at input resolution, and
             # classify the crop. The localizer is supervised against the annotated
             # star_box (see compute_losses); during training the crop is teacher-
@@ -271,20 +331,37 @@ def build_model(config: Any, num_classes: int) -> Any:
                 )
                 crop_boxes = torch.where(use_gt[:, None], jittered, crop_boxes)
             star_crops = self.crop_star(images, crop_boxes)
-            star_digit_logits, star_color_logits = self.classify_star(star_crops)
+            star_digit_logits, star_color_logits, star_unknown_logits = self.classify_star(star_crops)
+            consistency_outputs = {}
+            if self.training and self.star_consistency:
+                # A second view of the same badge, shifted within the box, gives
+                # the consistency loss something to hold stable.
+                offset = (torch.rand_like(crop_boxes[:, :2]) - 0.5) * (2.0 * self.star_consistency_shift)
+                alt_boxes = torch.cat([crop_boxes[:, :2] + offset * crop_boxes[:, 2:], crop_boxes[:, 2:]], dim=1)
+                alt_digit_logits, alt_color_logits, alt_unknown_logits = self.classify_star(self.crop_star(images, alt_boxes))
+                consistency_outputs = {
+                    "star_digit_logits_alt": alt_digit_logits,
+                    "star_color_logits_alt": alt_color_logits,
+                    "star_state_logits_alt": compose_star_state_logits(alt_digit_logits, alt_color_logits, alt_unknown_logits),
+                }
 
-            assist_images = self.crop_roi(images, card_boxes, self.assist_roi)
-            assist_feature_map = self.assist_encoder(assist_images)
-            assist_features = F.adaptive_avg_pool2d(assist_feature_map, output_size=1).flatten(1)
+            if self.star_only:
+                assist_logits = images.new_zeros(images.shape[0])
+            else:
+                assist_images = self.crop_roi(images, card_boxes, self.assist_roi)
+                assist_feature_map = self.assist_encoder(assist_images)
+                assist_features = F.adaptive_avg_pool2d(assist_feature_map, output_size=1).flatten(1)
+                assist_logits = self.assist_head(assist_features).squeeze(1)
             outputs = {
                 "embedding": normalized_embedding,
                 "identity_logits": identity_logits,
-                "empty_logits": self.empty_head(pooled_features).squeeze(1),
-                "star_state_logits": compose_star_state_logits(star_digit_logits, star_color_logits),
+                "empty_logits": empty_logits,
+                "star_state_logits": compose_star_state_logits(star_digit_logits, star_color_logits, star_unknown_logits),
                 "star_digit_logits": star_digit_logits,
                 "star_color_logits": star_color_logits,
                 "star_box_pred": star_box_pred,
-                "assist_logits": self.assist_head(assist_features).squeeze(1),
+                "assist_logits": assist_logits,
+                **consistency_outputs,
             }
             if return_debug:
                 outputs["star_crops"] = star_crops

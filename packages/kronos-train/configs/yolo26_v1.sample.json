@@ -31,7 +31,7 @@
     "batch": 16,
     "patience": 15,
     "device": "cuda",
-    "project": "D:/projects/kronos/training_runs/yolo",
+    "project": "F:/projects/kronos/training_runs/yolo",
     "name": "portrait_merged_yolo26n",
     "save": true,
     "plots": true,

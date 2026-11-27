@@ -1,8 +1,12 @@
 {
   "data": {
     "manifest_path": "",
-    "webdataset_shards": ["D:\\kronos-training\\skill_cls\\skill-classification-*.tar"],
-    "canonical_gallery_webdataset_shards": ["D:\\kronos-training\\skill_canonical\\skill-canonical-*.tar"],
+    "webdataset_shards": [
+      "D:\\kronos-training\\skill_cls\\skill-classification-*.tar"
+    ],
+    "canonical_gallery_webdataset_shards": [
+      "D:\\kronos-training\\skill_canonical\\skill-canonical-*.tar"
+    ],
     "image_size": 224,
     "batch_size": 128,
     "inference_batch_size": 512,
@@ -32,7 +36,8 @@
   },
   "losses": {
     "identity_weight": 1.0,
-    "empty_weight": 0.2
+    "state_weight": 0.2,
+    "copy_weight": 0.2
   },
   "trainer": {
     "epochs": 100,
@@ -41,5 +46,6 @@
     "output_dir": "training_runs/kronos_skill_arcface",
     "resume_from": null,
     "seed": 7
-  }
+  },
+  "skill_state_contract_version": 1
 }

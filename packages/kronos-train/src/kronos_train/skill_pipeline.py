@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kronos_shared.skill_state import NATIVE_SKILL_STATES, NATIVE_SKILL_STATE_COUNT, EMPTY_SKILL_STATE_INDEX, SKILL_STATE_CONTRACT_VERSION
 from kronos_shared import GalleryArtifact, GalleryPrototype, SkillClassificationRow, save_gallery_artifact
 
 from .skill_data import (
@@ -15,6 +16,7 @@ from .skill_data import (
     build_identity_index,
     collate_samples,
     ensure_empty_examples,
+    native_label_coverage,
     filter_rows,
     is_empty_row,
     load_rows,
@@ -110,6 +112,7 @@ def build_loaders(config: SkillTrainConfig, *, use_training_gallery: bool = True
         "image_size": config.data.image_size,
         "image_store": image_store,
     }
+    print(json.dumps({"native_label_coverage": native_label_coverage(train_rows, require_complete=True)}))
     train_dataset = SkillClassificationDataset(rows=train_rows, augment=True, **common)
     val_dataset = SkillClassificationDataset(rows=val_rows, **common)
     gallery_dataset = SkillClassificationDataset(rows=gallery_rows, **common) if use_training_gallery else None
@@ -119,6 +122,9 @@ def build_loaders(config: SkillTrainConfig, *, use_training_gallery: bool = True
         "num_workers": config.data.num_workers,
         "pin_memory": config.data.pin_memory,
         "collate_fn": collate_samples,
+        # Windows spawns workers, re-pickling the in-memory image store each
+        # epoch unless they persist.
+        "persistent_workers": config.data.num_workers > 0,
     }
     if config.data.train_sampler == "balanced_identity_mode":
         train_loader = DataLoader(
@@ -161,6 +167,7 @@ def move_batch_to_device(batch: dict[str, Any], device: Any) -> dict[str, Any]:
         "empty_labels": batch["empty_labels"].to(device, non_blocking=True),
         "non_empty_mask": batch["non_empty_mask"].to(device, non_blocking=True),
         "card_boxes": batch["card_boxes"].to(device, non_blocking=True),
+        **{key: batch[key].to(device, non_blocking=True) for key in ("state_labels", "copy_labels", "state_mask", "copy_mask")},
         "rows": batch["rows"],
     }
 
@@ -168,18 +175,14 @@ def move_batch_to_device(batch: dict[str, Any], device: Any) -> dict[str, Any]:
 def compute_losses(config: SkillTrainConfig, outputs: dict[str, Any], batch: dict[str, Any]) -> tuple[Any, dict[str, float]]:
     import torch.nn.functional as F
 
-    non_empty_mask = batch["non_empty_mask"]
-    zero = outputs["empty_logits"].new_zeros(())
-    empty_loss = F.binary_cross_entropy_with_logits(outputs["empty_logits"], batch["empty_labels"])
-    if bool(non_empty_mask.any().item()):
-        identity_loss = F.cross_entropy(outputs["identity_logits"][non_empty_mask], batch["identity_indices"][non_empty_mask])
-    else:
-        identity_loss = zero
-    total = (config.losses.identity_weight * identity_loss) + (config.losses.empty_weight * empty_loss)
-    return total, {
-        "identity_loss": float(identity_loss.detach().cpu()),
-        "empty_loss": float(empty_loss.detach().cpu()),
-    }
+    zero = sum(outputs[key].sum() * 0.0 for key in ("identity_logits", "state_logits", "copy_logits"))
+    def masked_loss(key: str, targets: str, mask: Any, fn: Any) -> Any:
+        return fn(outputs[key][mask], batch[targets][mask]) if bool(mask.any().item()) else zero
+    identity_loss = masked_loss("identity_logits", "identity_indices", batch["non_empty_mask"], F.cross_entropy)
+    state_loss = masked_loss("state_logits", "state_labels", batch["state_mask"], F.cross_entropy)
+    copy_loss = masked_loss("copy_logits", "copy_labels", batch["copy_mask"], F.binary_cross_entropy_with_logits)
+    total = config.losses.identity_weight * identity_loss + config.losses.state_weight * state_loss + config.losses.copy_weight * copy_loss
+    return total, {name: float(value.detach().cpu()) for name, value in (("identity_loss", identity_loss), ("state_loss", state_loss), ("copy_loss", copy_loss))}
 
 
 def train_one_epoch(*, model: Any, loader: Any, optimizer: Any, device: Any, config: SkillTrainConfig) -> dict[str, float]:
@@ -187,15 +190,20 @@ def train_one_epoch(*, model: Any, loader: Any, optimizer: Any, device: Any, con
     import torch
 
     model.train()
-    use_fp16 = device.type == "cuda" and config.trainer.mixed_precision == "fp16"
+    precision = config.trainer.mixed_precision
+    if precision not in {"fp32", "fp16", "bf16"}:
+        raise ValueError(f"Unsupported mixed_precision {precision!r}; expected fp32, fp16 or bf16")
+    # bf16 has fp32 range, so it needs no loss scaling (Ampere and newer GPUs).
+    autocast_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(precision) if device.type == "cuda" else None
+    use_fp16 = autocast_dtype is torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16) if use_fp16 else None
     autocast_context = (
-        lambda: torch.autocast(device_type="cuda", dtype=torch.float16)
-        if use_fp16
+        lambda: torch.autocast(device_type="cuda", dtype=autocast_dtype)
+        if autocast_dtype is not None
         else contextlib.nullcontext()
     )
 
-    totals = {"loss": 0.0, "identity_loss": 0.0, "empty_loss": 0.0}
+    totals = {"loss": 0.0, "identity_loss": 0.0, "state_loss": 0.0, "copy_loss": 0.0}
     total_items = 0
     for batch in loader:
         batch = move_batch_to_device(batch, device)
@@ -216,7 +224,8 @@ def train_one_epoch(*, model: Any, loader: Any, optimizer: Any, device: Any, con
         total_items += batch_size
         totals["loss"] += float(loss.detach().cpu()) * batch_size
         totals["identity_loss"] += parts["identity_loss"] * batch_size
-        totals["empty_loss"] += parts["empty_loss"] * batch_size
+        totals["state_loss"] += parts["state_loss"] * batch_size
+        totals["copy_loss"] += parts["copy_loss"] * batch_size
 
     return {key: value / total_items for key, value in totals.items()}
 
@@ -425,6 +434,40 @@ def row_tags(row: Any) -> list[str]:
     return tags
 
 
+class NativeSkillMetrics:
+    def __init__(self) -> None:
+        self.confusion = [[0] * NATIVE_SKILL_STATE_COUNT for _ in NATIVE_SKILL_STATES]
+        self.copy_tp = self.copy_fp = self.copy_fn = self.copy_count = 0
+
+    def update(self, outputs: dict[str, Any], rows: list[SkillClassificationRow]) -> None:
+        from kronos_shared.skill_state import NATIVE_SKILL_STATES
+        predictions = outputs["state_logits"].argmax(dim=1).detach().cpu().tolist()
+        copy_predictions = (outputs["copy_logits"].sigmoid() >= 0.5).detach().cpu().tolist()
+        for row, prediction, copy_prediction in zip(rows, predictions, copy_predictions, strict=True):
+            if row.native_state is not None:
+                self.confusion[NATIVE_SKILL_STATES.index(row.native_state)][prediction] += 1
+            if not is_empty_row(row) and row.native_copy_state is not None:
+                copy_prediction = bool(copy_prediction) and prediction != EMPTY_SKILL_STATE_INDEX
+                self.copy_count += 1
+                self.copy_tp += int(copy_prediction and row.native_copy_state)
+                self.copy_fp += int(copy_prediction and not row.native_copy_state)
+                self.copy_fn += int(not copy_prediction and row.native_copy_state)
+
+    def result(self) -> dict[str, Any]:
+        from kronos_shared.skill_state import NATIVE_SKILL_STATES
+        def ratio(a: int, b: int) -> float:
+            return a / b if b else 0.0
+        per_class = {}
+        for i, state in enumerate(NATIVE_SKILL_STATES):
+            tp = self.confusion[i][i]
+            precision = ratio(tp, sum(row[i] for row in self.confusion))
+            recall = ratio(tp, sum(self.confusion[i]))
+            per_class[state] = {"support": sum(self.confusion[i]), "precision": precision, "recall": recall, "f1": ratio(2 * precision * recall, precision + recall)}
+        precision = ratio(self.copy_tp, self.copy_tp + self.copy_fp)
+        recall = ratio(self.copy_tp, self.copy_tp + self.copy_fn)
+        return {"native_state": {"states": list(NATIVE_SKILL_STATES), "confusion_matrix": self.confusion, "per_class": per_class}, "native_copy": {"count": self.copy_count, "precision": precision, "recall": recall, "f1": ratio(2 * precision * recall, precision + recall)}}
+
+
 def evaluate_retrieval(*, model: Any, gallery_loader: Any, query_loader: Any, identities: list[str], device: Any) -> dict[str, Any]:
     import torch
 
@@ -433,6 +476,7 @@ def evaluate_retrieval(*, model: Any, gallery_loader: Any, query_loader: Any, id
 
     model.eval()
     counters: dict[str, dict[str, float]] = {}
+    native_metrics = NativeSkillMetrics()
     empty_total = 0.0
     empty_correct = 0.0
     empty_true = 0.0
@@ -450,7 +494,8 @@ def evaluate_retrieval(*, model: Any, gallery_loader: Any, query_loader: Any, id
             outputs = model(batch["images"], None)
             similarities = outputs["embedding"] @ prototypes.T
             topk_indices = similarities.topk(k=min(3, len(identities)), dim=1).indices
-            empty_predictions = (outputs["empty_logits"].sigmoid() >= 0.5).long()
+            native_metrics.update(outputs, batch["rows"])
+            empty_predictions = (outputs["state_logits"].argmax(dim=1) == EMPTY_SKILL_STATE_INDEX).long()
 
             for item_index, row in enumerate(batch["rows"]):
                 row_is_empty = is_empty_row(row)
@@ -485,6 +530,7 @@ def evaluate_retrieval(*, model: Any, gallery_loader: Any, query_loader: Any, id
         "precision": (empty_true_positive / empty_predicted) if empty_predicted > 0 else 0.0,
         "recall": (empty_true_positive / empty_true) if empty_true > 0 else 0.0,
     }
+    metrics.update(native_metrics.result())
     metrics["gallery_sample_count"] = prototype_counts
     return metrics
 
@@ -503,6 +549,7 @@ def evaluate_retrieval_against_canonical(
 
     model.eval()
     counters: dict[str, dict[str, float]] = {}
+    native_metrics = NativeSkillMetrics()
     empty_total = 0.0
     empty_correct = 0.0
     empty_true = 0.0
@@ -519,7 +566,8 @@ def evaluate_retrieval_against_canonical(
             batch = move_batch_to_device(batch, device)
             outputs = model(batch["images"], None)
             similarities = outputs["embedding"] @ gallery_embeddings.T
-            empty_predictions = (outputs["empty_logits"].sigmoid() >= 0.5).long()
+            native_metrics.update(outputs, batch["rows"])
+            empty_predictions = (outputs["state_logits"].argmax(dim=1) == EMPTY_SKILL_STATE_INDEX).long()
 
             for item_index, row in enumerate(batch["rows"]):
                 row_is_empty = is_empty_row(row)
@@ -557,6 +605,7 @@ def evaluate_retrieval_against_canonical(
     metrics["gallery_type"] = "canonical_image"
     metrics["gallery_source"] = canonical_gallery.source
     metrics["gallery_image_count"] = len(records)
+    metrics.update(native_metrics.result())
     metrics["gallery_sample_count"] = gallery_counts
     return metrics
 
@@ -657,7 +706,7 @@ def analyze_retrieval_confusions(
             batch = move_batch_to_device(batch, device)
             outputs = model(batch["images"], None)
             similarity_batch = outputs["embedding"] @ prototypes.T
-            empty_predictions = (outputs["empty_logits"].sigmoid() >= 0.5).long()
+            empty_predictions = (outputs["state_logits"].argmax(dim=1) == EMPTY_SKILL_STATE_INDEX).long()
 
             for item_index, row in enumerate(batch["rows"]):
                 if is_empty_row(row) or bool(int(empty_predictions[item_index].detach().cpu())):
@@ -713,7 +762,7 @@ def analyze_retrieval_confusions_against_canonical(
             batch = move_batch_to_device(batch, device)
             outputs = model(batch["images"], None)
             similarity_batch = outputs["embedding"] @ gallery_embeddings.T
-            empty_predictions = (outputs["empty_logits"].sigmoid() >= 0.5).long()
+            empty_predictions = (outputs["state_logits"].argmax(dim=1) == EMPTY_SKILL_STATE_INDEX).long()
 
             for item_index, row in enumerate(batch["rows"]):
                 if is_empty_row(row) or bool(int(empty_predictions[item_index].detach().cpu())):
@@ -807,6 +856,8 @@ def save_checkpoint(
     output_dir.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
+            "skill_state_contract_version": SKILL_STATE_CONTRACT_VERSION,
+            "native_skill_states": list(NATIVE_SKILL_STATES),
             "epoch": epoch,
             "best_top1": best_top1,
             "config": config.to_dict(),
@@ -823,6 +874,8 @@ def load_checkpoint(checkpoint_path: Path, device: Any) -> tuple[SkillTrainConfi
     import torch
 
     payload = torch.load(checkpoint_path, map_location=device)
+    if payload.get("skill_state_contract_version") != SKILL_STATE_CONTRACT_VERSION or payload.get("native_skill_states") != list(NATIVE_SKILL_STATES):
+        raise ValueError("Obsolete skill checkpoint. Retrain with native state/copy labels, re-export ONNX, and regenerate canonical caches and analysis artifacts.")
     config = skill_config_from_dict(payload["config"])
     return config, list(payload["identities"]), payload
 
@@ -830,6 +883,7 @@ def load_checkpoint(checkpoint_path: Path, device: Any) -> tuple[SkillTrainConfi
 def train_skill_from_config(config: SkillTrainConfig, device_name: str, dry_run: bool = False) -> None:
     import torch
 
+    skill_config_from_dict(config.to_dict())
     set_seed(config.trainer.seed)
     canonical_shards = config.data.canonical_gallery_webdataset_shards
     use_canonical_gallery = bool(canonical_shards)
@@ -846,7 +900,7 @@ def train_skill_from_config(config: SkillTrainConfig, device_name: str, dry_run:
     optimizer, scheduler = build_optimizer(config, model)
     start_epoch = 0
     if config.trainer.resume_from:
-        payload = torch.load(config.trainer.resume_from, map_location=device)
+        _, _, payload = load_checkpoint(Path(config.trainer.resume_from), device)
         model.load_state_dict(payload["model_state"], strict=True)
         if "optimizer_state" in payload:
             optimizer.load_state_dict(payload["optimizer_state"])
@@ -934,7 +988,10 @@ def load_model_from_checkpoint(checkpoint_path: Path, device_name: str) -> tuple
     # pretrained-weight download while constructing it for inference/export.
     config.model.pretrained = False
     model = build_skill_model(config, len(identities)).to(device)
-    model.load_state_dict(payload["model_state"], strict=True)
+    try:
+        model.load_state_dict(payload["model_state"], strict=True)
+    except RuntimeError as exc:
+        raise ValueError("Skill checkpoint heads do not match the native state/copy contract. Retrain and re-export the model and regenerate caches.") from exc
     model.eval()
     return model, config, identities, device
 
@@ -1193,8 +1250,12 @@ def predict_skill_image(checkpoint_path: Path, image_path: Path, device_name: st
 
     with torch.no_grad():
         outputs = model(image_tensor, None)
-        empty_probability = float(outputs["empty_logits"].sigmoid().item())
-        predicted_empty = empty_probability >= 0.5
+        state_probabilities = outputs["state_logits"].softmax(dim=1)[0].tolist()
+        from kronos_shared.skill_state import NATIVE_SKILL_STATES
+        native_state = NATIVE_SKILL_STATES[int(outputs["state_logits"].argmax(dim=1).item())]
+        empty_probability = state_probabilities[EMPTY_SKILL_STATE_INDEX]
+        predicted_empty = native_state == "empty"
+        copy_probability = float(outputs["copy_logits"].sigmoid().item())
 
     if predicted_empty:
         print(
@@ -1204,6 +1265,8 @@ def predict_skill_image(checkpoint_path: Path, image_path: Path, device_name: st
                     "predicted_character_id": "empty",
                     "predicted_empty": True,
                     "predicted_empty_probability": empty_probability,
+                    "native_state": native_state, "state_probabilities": state_probabilities,
+                    "copy_probability": copy_probability, "copy_flag": copy_probability >= 0.5 and not predicted_empty,
                     "top_matches": [],
                 },
                 indent=2,
@@ -1237,6 +1300,8 @@ def predict_skill_image(checkpoint_path: Path, image_path: Path, device_name: st
                 "predicted_character_id": identities[int(top_indices[0].item())],
                 "predicted_empty": False,
                 "predicted_empty_probability": empty_probability,
+                    "native_state": native_state, "state_probabilities": state_probabilities,
+                    "copy_probability": copy_probability, "copy_flag": copy_probability >= 0.5 and not predicted_empty,
                 "top_matches": [
                     {
                         "character_id": identities[int(index.item())],

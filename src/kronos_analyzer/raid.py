@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
 
 from .schemas import OCRDump, OCRLine
 
@@ -37,6 +37,55 @@ class RaidSkillResult:
     rejection_reason: str | None = "pending_x_slot"
     raised_flag: bool = False
     raised_offset_ratio: float | None = None
+    native_state: str = field(kw_only=True)
+    state_probabilities: tuple[float, ...] = field(kw_only=True)
+    copy_probability: float = field(kw_only=True)
+    copy_flag: bool = field(kw_only=True)
+    # Mean luma of the card's centre. While a card is held to target, the
+    # screen dims except that card; None in analyses made before it was stored.
+    card_luma: float | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        from kronos_shared.skill_state import EMPTY_SKILL_STATE_INDEX, NATIVE_SKILL_STATES
+        import math
+        if self.native_state not in NATIVE_SKILL_STATES:
+            raise ValueError("Invalid native skill state")
+        probabilities = self.state_probabilities
+        if len(probabilities) != len(NATIVE_SKILL_STATES) or any(not math.isfinite(p) or not 0 <= p <= 1 for p in probabilities) or not math.isclose(sum(probabilities), 1.0, abs_tol=1e-5):
+            raise ValueError("Skill state probabilities must contain five finite probabilities summing to one")
+        state = NATIVE_SKILL_STATES[max(range(len(probabilities)), key=probabilities.__getitem__)]
+        if state != self.native_state or self.empty_flag != (state == "empty") or not math.isclose(self.empty_probability, probabilities[EMPTY_SKILL_STATE_INDEX], abs_tol=1e-6):
+            raise ValueError("Skill state, empty flag and probabilities disagree")
+        if type(self.copy_flag) is not bool or not math.isfinite(self.copy_probability) or not 0 <= self.copy_probability <= 1 or (self.empty_flag and self.copy_flag):
+            raise ValueError("Invalid native skill copy output")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), **self.native_flags}
+
+    @property
+    def native_flags(self) -> dict[str, bool]:
+        from kronos_shared.skill_state import derived_skill_flags
+        return derived_skill_flags(self.native_state)
+
+    @property
+    def full_color_normal(self) -> bool:
+        return self.native_state == "normal"
+
+    @property
+    def full_color_flash(self) -> bool:
+        return self.native_state == "flash"
+
+    @property
+    def full_color_clock(self) -> bool:
+        return self.native_state == "dim_gauge"
+
+    @property
+    def bw_clock(self) -> bool:
+        return self.native_state == "disabled_gauge"
+
+    @property
+    def empty(self) -> bool:
+        return self.native_state == "empty"
 
 
 @dataclass

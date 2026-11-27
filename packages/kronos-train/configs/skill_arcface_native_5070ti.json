@@ -1,0 +1,51 @@
+{
+  "data": {
+    "manifest_path": "",
+    "webdataset_shards": [
+      "F:\\kronos-training\\skill_cls_native_v2\\skill-classification-*.tar"
+    ],
+    "canonical_gallery_webdataset_shards": [
+      "F:\\kronos-training\\skill_canonical_native\\skill-canonical-*.tar"
+    ],
+    "image_size": 224,
+    "batch_size": 256,
+    "inference_batch_size": 512,
+    "num_workers": 6,
+    "train_sampler": "balanced_identity_mode",
+    "train_subset": "train",
+    "val_subset": "val",
+    "test_subset": "test",
+    "gallery_subset": "gallery",
+    "gallery_count_per_identity": 2,
+    "pin_memory": true
+  },
+  "model": {
+    "model_name": "mobilenetv4_conv_small.e2400_r224_in1k",
+    "pretrained": true,
+    "embedding_dim": 256,
+    "head_hidden_dim": 128
+  },
+  "arcface": {
+    "margin": 0.3,
+    "scale": 32.0
+  },
+  "optimizer": {
+    "lr": 0.0004,
+    "weight_decay": 0.0001,
+    "min_lr": 1e-05
+  },
+  "losses": {
+    "identity_weight": 1.0,
+    "state_weight": 0.2,
+    "copy_weight": 0.2
+  },
+  "trainer": {
+    "epochs": 100,
+    "patience": 8,
+    "mixed_precision": "bf16",
+    "output_dir": "training_runs/kronos_skill_arcface_native_v2",
+    "resume_from": null,
+    "seed": 7
+  },
+  "skill_state_contract_version": 1
+}

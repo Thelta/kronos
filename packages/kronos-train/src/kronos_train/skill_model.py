@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from kronos_shared.skill_state import NATIVE_SKILL_STATE_COUNT
+
 from .model import ArcMarginProduct
 
 
@@ -23,11 +25,12 @@ def build_skill_model(config: Any, num_classes: int) -> Any:
             hidden = max(1, int(config.model.head_hidden_dim))
             self.embedding_layer = nn.Linear(feature_dim, config.model.embedding_dim, bias=False)
             self.embedding_bn = nn.BatchNorm1d(config.model.embedding_dim)
-            self.empty_head = nn.Sequential(
+            self.state_head = nn.Sequential(
                 nn.Linear(feature_dim, hidden),
                 nn.ReLU(inplace=True),
-                nn.Linear(hidden, 1),
+                nn.Linear(hidden, NATIVE_SKILL_STATE_COUNT),
             )
+            self.copy_head = nn.Sequential(nn.Linear(feature_dim, hidden), nn.ReLU(inplace=True), nn.Linear(hidden, 1))
             self.arcface = ArcMarginProduct(
                 in_features=config.model.embedding_dim,
                 out_features=num_classes,
@@ -50,7 +53,8 @@ def build_skill_model(config: Any, num_classes: int) -> Any:
             return {
                 "embedding": normalized_embedding,
                 "identity_logits": self.arcface(normalized_embedding, labels),
-                "empty_logits": self.empty_head(pooled_features).squeeze(1),
+                "state_logits": self.state_head(pooled_features),
+                "copy_logits": self.copy_head(pooled_features).squeeze(1),
             }
 
     return SkillArcFaceModel()

@@ -32,6 +32,17 @@ class SyntheticClassificationRow:
     starter: bool = False
     leader: bool = False
     empty: bool = False
+    identity_only: bool = False
+    stars_only: bool = False
+    # Rendered inside the yellow/blue star-switch crossfade: no single star
+    # state is readable, so star_value/star_color are null.
+    star_unknown: bool = False
+    # Star-switch frames record both grades and their opacities, so training can
+    # derive how readable the dominant star is instead of trusting one cut-off.
+    star_yellow_value: int | None = None
+    star_blue_value: int | None = None
+    star_yellow_alpha: float | None = None
+    star_blue_alpha: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -68,6 +79,34 @@ class SkillClassificationRow:
     render_mode: str | None = None
     card_source: str | None = None
     costume_group_id: int | None = None
+
+    native_state: str | None = None
+    native_copy_state: bool | None = None
+
+    def __post_init__(self) -> None:
+        from .skill_state import NATIVE_SKILL_STATES
+        if self.native_state is not None and self.native_state not in NATIVE_SKILL_STATES:
+            raise ValueError(f"Unknown native_state {self.native_state!r}; expected {NATIVE_SKILL_STATES}")
+        if self.native_copy_state is not None and type(self.native_copy_state) is not bool:
+            raise ValueError("native_copy_state must be a boolean or null")
+        if type(self.empty) is not bool:
+            raise ValueError("empty must be a boolean")
+        ids = [value.strip().lower() for value in (self.skill_card_id, self.character_id) if value]
+        if (self.empty or "empty" in ids) and any(value != "empty" for value in ids):
+            raise ValueError("empty skill row cannot carry a nonempty identity")
+        identity_empty = self.identity_key.strip().lower() == "empty"
+        if self.empty and not identity_empty:
+            raise ValueError("empty skill row cannot carry a nonempty identity")
+        is_empty = self.empty or identity_empty
+        if self.native_state is not None and (self.native_state == "empty") != is_empty:
+            raise ValueError("native_state contradicts empty/identity labels")
+        if is_empty:
+            if self.native_copy_state is True:
+                raise ValueError("empty skill row cannot have native_copy_state=true")
+            # Emptiness fully determines the native state, so empty rows always
+            # supervise the state head (it is the runtime's only empty signal).
+            self.native_state = "empty"
+            self.native_copy_state = False
 
     @property
     def identity_key(self) -> str:

@@ -60,6 +60,7 @@ class SkillPipelineTests(unittest.TestCase):
                 "kronos_train.skill_pipeline.load_webdataset_rows",
                 return_value=(rows, image_store, Path("D:/skills")),
             ),
+            patch("kronos_train.skill_pipeline.native_label_coverage", return_value={}),
             patch("kronos_train.skill_pipeline.SkillClassificationDataset", side_effect=dataset_factory),
             patch("torch.utils.data.DataLoader", side_effect=lambda dataset, **kwargs: dataset),
         ):
@@ -90,6 +91,7 @@ class SkillPipelineTests(unittest.TestCase):
 
         with (
             patch("kronos_train.skill_pipeline.load_rows", return_value=rows),
+            patch("kronos_train.skill_pipeline.native_label_coverage", return_value={}),
             patch("kronos_train.skill_pipeline.SkillClassificationDataset", side_effect=dataset_factory),
             patch("torch.utils.data.DataLoader", side_effect=dataloader_factory),
             patch("kronos_train.skill_pipeline.prepare_runtime_subsets", side_effect=AssertionError("training gallery should not be prepared")),
@@ -130,7 +132,8 @@ class SkillPipelineTests(unittest.TestCase):
                 patch("kronos_train.skill_pipeline.load_model_from_checkpoint", return_value=(object(), config, ["Skill_A"], torch.device("cpu"))),
                 patch("kronos_train.skill_pipeline.load_training_source", return_value=(rows, object(), Path("D:/skills"))),
                 patch("kronos_train.skill_pipeline.prepare_runtime_subsets", side_effect=AssertionError("training gallery should not be prepared")),
-                patch("kronos_train.skill_pipeline.SkillClassificationDataset", return_value=object()),
+                patch("kronos_train.skill_pipeline.native_label_coverage", return_value={}),
+            patch("kronos_train.skill_pipeline.SkillClassificationDataset", return_value=object()),
                 patch("torch.utils.data.DataLoader", return_value=query_loader),
                 patch("kronos_train.skill_pipeline.load_canonical_gallery_webdataset_tensor_store", return_value=canonical_gallery),
                 patch(
@@ -158,7 +161,8 @@ class SkillPipelineTests(unittest.TestCase):
                 patch("kronos_train.skill_pipeline.load_model_from_checkpoint", return_value=(object(), config, ["Skill_A"], torch.device("cpu"))),
                 patch("kronos_train.skill_pipeline.load_training_source", return_value=(rows, object(), Path("D:/skills"))),
                 patch("kronos_train.skill_pipeline.prepare_runtime_subsets", side_effect=AssertionError("training gallery should not be prepared")),
-                patch("kronos_train.skill_pipeline.SkillClassificationDataset", return_value=object()),
+                patch("kronos_train.skill_pipeline.native_label_coverage", return_value={}),
+            patch("kronos_train.skill_pipeline.SkillClassificationDataset", return_value=object()),
                 patch("torch.utils.data.DataLoader", return_value=query_loader),
                 patch("kronos_train.skill_pipeline.load_canonical_gallery_webdataset_tensor_store", return_value=canonical_gallery),
                 patch(

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from kronos_shared import SkillClassificationRow, load_skill_rows
+from kronos_shared.skill_state import NATIVE_SKILL_STATES, NATIVE_SKILL_COMBINATIONS
 from kronos_shared.synthetic import skill_row_from_dict
 
 from .data import EMPTY_CHARACTER_ID, build_train_transforms, build_transforms, resolve_image_path, row_cleanliness_key
@@ -29,6 +30,19 @@ def is_empty_row(row: SkillClassificationRow) -> bool:
 def ensure_empty_examples(rows: list[SkillClassificationRow]) -> None:
     if not any(is_empty_row(row) for row in rows):
         raise ValueError("Manifest must contain at least one empty-labeled example.")
+
+
+def native_label_coverage(rows: list[SkillClassificationRow], *, require_complete: bool = False) -> dict[str, int]:
+    counts = {f"{state}:copy={str(copy).lower()}": 0 for state, copy in NATIVE_SKILL_COMBINATIONS}
+    for row in rows:
+        if row.native_state is not None and row.native_copy_state is not None:
+            counts[f"{row.native_state}:copy={str(row.native_copy_state).lower()}"] += 1
+    if require_complete:
+        states = {row.native_state for row in rows}
+        copies = {row.native_copy_state for row in rows if not is_empty_row(row)}
+        if not set(NATIVE_SKILL_STATES) <= states or not {False, True} <= copies:
+            raise ValueError(f"Training requires all five native states and both nonempty copy classes. Regenerate labeled training data. Coverage: {counts}")
+    return counts
 
 
 def build_identity_index(rows: list[SkillClassificationRow]) -> list[str]:
@@ -142,6 +156,8 @@ class SkillClassificationDataset:
             "image": self.transform(image),
             "identity_index": -1 if empty else self.identity_to_index[row.identity_key],
             "empty_label": 1.0 if empty else 0.0,
+            "state_label": NATIVE_SKILL_STATES.index(row.native_state) if row.native_state is not None else -1,
+            "copy_label": float(row.native_copy_state) if row.native_copy_state is not None else -1.0,
             "card_box": scaled_card_box,
             "row": row,
         }
@@ -156,6 +172,10 @@ def collate_samples(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "identity_indices": identity_indices,
         "empty_labels": torch.tensor([item["empty_label"] for item in batch], dtype=torch.float32),
         "non_empty_mask": identity_indices >= 0,
+        "state_labels": torch.tensor([item["state_label"] for item in batch], dtype=torch.long),
+        "copy_labels": torch.tensor([item["copy_label"] for item in batch], dtype=torch.float32),
+        "state_mask": torch.tensor([item["state_label"] >= 0 for item in batch], dtype=torch.bool),
+        "copy_mask": torch.tensor([item["copy_label"] >= 0 and item["identity_index"] >= 0 for item in batch], dtype=torch.bool),
         "card_boxes": torch.tensor([item["card_box"] for item in batch], dtype=torch.float32),
         "rows": [item["row"] for item in batch],
     }

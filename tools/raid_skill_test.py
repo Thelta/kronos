@@ -57,6 +57,10 @@ class QueryPrediction:
     predicted_skill_card_id: str | None
     predicted_character_id: str | None
     top_matches: list[dict[str, Any]]
+    native_state: str
+    state_probabilities: tuple[float, ...]
+    copy_probability: float
+    copy_flag: bool
     debug_stats: dict[str, Any] | None = None
 
 
@@ -322,6 +326,10 @@ def process_image(
                 "crop_path": str(crop_path.resolve()),
                 "predicted_empty": prediction.predicted_empty,
                 "predicted_empty_probability": prediction.predicted_empty_probability,
+                "native_state": prediction.native_state,
+                "state_probabilities": prediction.state_probabilities,
+                "copy_probability": prediction.copy_probability,
+                "copy_flag": prediction.copy_flag,
                 "predicted_skill_card_id": prediction.predicted_skill_card_id,
                 "predicted_character_id": prediction.predicted_character_id,
                 "top_matches": prediction.top_matches,
@@ -373,12 +381,18 @@ def crop_to_box(image: Any, box_xyxy: tuple[int, int, int, int]) -> Any:
 
 def predict_crop(crop_image: Any, runtime: SkillRuntime, canonical_index: CanonicalIndex, topk: int) -> QueryPrediction:
     import torch
+    from kronos_shared.skill_state import NATIVE_SKILL_STATES
 
     with torch.no_grad():
         tensor = runtime.transform(crop_image).unsqueeze(0).to(runtime.device)
         outputs = runtime.model(tensor, None)
-        empty_probability = float(outputs["empty_logits"].sigmoid().item())
-        if empty_probability >= 0.5:
+        probabilities = tuple(outputs["state_logits"].softmax(dim=1)[0].tolist())
+        state = NATIVE_SKILL_STATES[int(outputs["state_logits"].argmax(dim=1).item())]
+        empty_probability = probabilities[NATIVE_SKILL_STATES.index("empty")]
+        copy_probability = float(outputs["copy_logits"].sigmoid().item())
+        native = dict(native_state=state, state_probabilities=probabilities,
+                      copy_probability=copy_probability, copy_flag=state != "empty" and copy_probability >= 0.5)
+        if state == "empty":
             return QueryPrediction(
                 predicted_empty=True,
                 predicted_empty_probability=empty_probability,
@@ -386,6 +400,7 @@ def predict_crop(crop_image: Any, runtime: SkillRuntime, canonical_index: Canoni
                 predicted_character_id=None,
                 top_matches=[],
                 debug_stats={"status": "empty"},
+                **native,
             )
 
         similarities = torch.matmul(outputs["embedding"], canonical_index.embeddings.T).squeeze(0)
@@ -399,6 +414,7 @@ def predict_crop(crop_image: Any, runtime: SkillRuntime, canonical_index: Canoni
             predicted_character_id=best_match["character_id"] if best_match is not None else None,
             top_matches=top_matches,
             debug_stats=debug_stats,
+            **native,
         )
 
 

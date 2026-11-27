@@ -7,12 +7,16 @@ from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, Any, Mapping, Sequence, TypeVar
 
+from kronos_shared.skill_state import NATIVE_SKILL_STATES, NATIVE_SKILL_STATE_COUNT, EMPTY_SKILL_STATE_INDEX, SKILL_STATE_CONTRACT_VERSION
+
 from .ort_runtime import (
     OrtRuntimeConfig,
     OrtSessionBinding,
     TensorRTShapeProfile,
+    batch_range_profile,
     bind_ort_session,
     create_ort_session,
+    inspect_onnx_input,
 )
 from .pipeline_profiler import PipelineProfiler, profile_span
 
@@ -118,6 +122,50 @@ class OrtModelLayer:
             {self.input_names[0]: value}, output_names, profile_args=profile_args
         )
 
+    def run_torch_input(
+        self,
+        tensor: Any,
+        output_names: Sequence[str] | None = None,
+        *,
+        profile_args: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run one contiguous CUDA float32 tensor through IO binding, outputs on host."""
+
+        if len(self.input_names) != 1:
+            raise ValueError(
+                f"run_torch_input() requires one model input, found {self.input_names}"
+            )
+        self._assert_runtime_owner()
+        requested_outputs = tuple(output_names or self.output_names)
+        unknown_outputs = [name for name in requested_outputs if name not in self.output_names]
+        if unknown_outputs:
+            raise ValueError(f"Unknown ONNX model outputs: {unknown_outputs}")
+
+        def execute() -> list[Any]:
+            return self.binding.run_torch_input(
+                tensor,
+                input_name=self.input_names[0],
+                output_names=requested_outputs,
+            )
+
+        if self._profiler is None or self._profile_model_name is None:
+            values = execute()
+        else:
+            with profile_span(
+                self._profiler,
+                "model",
+                f"model.{self._profile_model_name}.session_run",
+                _model_run_args(
+                    {self.input_names[0]: tensor}, self.active_providers, profile_args
+                ),
+            ):
+                values = execute()
+        if len(values) != len(requested_outputs):
+            raise RuntimeError(
+                f"ORT returned {len(values)} outputs for {len(requested_outputs)} names"
+            )
+        return dict(zip(requested_outputs, values, strict=True))
+
     def warmup(
         self,
         feeds: Mapping[str, Any],
@@ -137,6 +185,12 @@ class OrtModelLayer:
         self.binding = None
         del binding
         gc.collect()
+
+    def release_runtime_owner(self) -> None:
+        """Hand the loaded session to a later owner thread, from the current owner."""
+
+        self._assert_runtime_owner()
+        self._runtime_owner_thread_id = None
 
     def claim_runtime_owner(self) -> None:
         """Bind all future inference and cleanup to this thread."""
@@ -218,6 +272,9 @@ class YOLOModelConfig:
     confidence_threshold: float = 0.25
     class_names: tuple[str, ...] = ()
     letterbox_value: int = 114
+    # Letterbox on the GPU when the ORT session runs on CUDA/TensorRT; the
+    # cv2 path stays as the fallback and as the parity reference.
+    gpu_preprocess: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_path", Path(self.model_path))
@@ -319,15 +376,20 @@ class YOLOModelLayer(OrtModelLayer):
 
         if not images:
             raise ValueError("YOLO predict_batch() requires at least one image")
+        use_cuda = self._use_cuda_preprocess()
         with profile_span(self._profiler, "model", "model.raid_skill.yolo.preprocess", {
             "items": len(images), "input_height": self.input_size[0], "input_width": self.input_size[1],
+            "device": "cuda" if use_cuda else "cpu",
         }):
-            prepared = [self.preprocess(image) for image in images]
-            tensor = np.concatenate([item[0] for item in prepared], axis=0)
+            if use_cuda:
+                tensor, transforms = self.preprocess_cuda(images)
+            else:
+                prepared = [self.preprocess(image) for image in images]
+                tensor = np.concatenate([item[0] for item in prepared], axis=0)
+                transforms = [item[1] for item in prepared]
+        run = self.run_torch_input if use_cuda else self.run_input
         raw = np.asarray(
-            self.run_input(
-                tensor, self.output_names, profile_args=profile_args
-            )[self.output_names[0]]
+            run(tensor, self.output_names, profile_args=profile_args)[self.output_names[0]]
         )
         if raw.ndim != 3 or raw.shape[0] != len(images) or raw.shape[2] != 6:
             raise ValueError(
@@ -337,7 +399,7 @@ class YOLOModelLayer(OrtModelLayer):
         with profile_span(self._profiler, "model", "model.raid_skill.yolo.postprocess", {"items": len(images)}):
             return tuple(
                 self.postprocess(rows, transform)
-                for rows, (_, transform) in zip(raw, prepared, strict=True)
+                for rows, transform in zip(raw, transforms, strict=True)
             )
 
     def preprocess(self, image: Any) -> tuple[np.ndarray, _LetterboxTransform]:
@@ -347,20 +409,16 @@ class YOLOModelLayer(OrtModelLayer):
         image = _validate_bgr_image(image)
         original_height, original_width = image.shape[:2]
         target_height, target_width = self.input_size
-        scale = min(target_width / original_width, target_height / original_height)
-        resized_width = max(1, min(target_width, int(round(original_width * scale))))
-        resized_height = max(1, min(target_height, int(round(original_height * scale))))
+        scale, resized_width, resized_height, left, top = self._letterbox_layout(
+            original_height, original_width
+        )
         resized = cv2.resize(
             image,
             (resized_width, resized_height),
             interpolation=cv2.INTER_LINEAR,
         )
-        remaining_width = target_width - resized_width
-        remaining_height = target_height - resized_height
-        left = remaining_width // 2
-        right = remaining_width - left
-        top = remaining_height // 2
-        bottom = remaining_height - top
+        right = target_width - resized_width - left
+        bottom = target_height - resized_height - top
         padded = cv2.copyMakeBorder(
             resized,
             top,
@@ -381,6 +439,102 @@ class YOLOModelLayer(OrtModelLayer):
             pad_x=left,
             pad_y=top,
         )
+
+    def preprocess_cuda(
+        self,
+        images: Sequence[Any],
+    ) -> tuple[Any, list[_LetterboxTransform]]:
+        """Letterbox a batch on the GPU, mirroring :meth:`preprocess` step for step.
+
+        Each uint8 BGR image is uploaded once; bilinear resize (no antialias,
+        half-pixel centres like ``cv2.INTER_LINEAR``), uint8 rounding, constant
+        padding, BGR->RGB, ``/255`` and NCHW layout all happen on the device.
+        """
+
+        import numpy as np
+        import torch
+        import torch.nn.functional as functional
+
+        target_height, target_width = self.input_size
+        device = torch.device("cuda", self.config.runtime.cuda_device_id)
+        pad_value = float(np.float32(self.config.letterbox_value))
+        transforms: list[_LetterboxTransform] = []
+        with torch.cuda.device(device):
+            batch = torch.full(
+                (len(images), 3, target_height, target_width),
+                pad_value,
+                dtype=torch.float32,
+                device=device,
+            )
+            for index, image in enumerate(images):
+                image = _validate_bgr_image(image)
+                original_height, original_width = image.shape[:2]
+                scale, resized_width, resized_height, left, top = self._letterbox_layout(
+                    original_height, original_width
+                )
+                source = torch.from_numpy(np.ascontiguousarray(image)).to(device)
+                # HWC BGR -> 1CHW RGB float, still on the 0..255 scale.
+                source = source.permute(2, 0, 1)[None].flip(1).float()
+                if (resized_height, resized_width) != (original_height, original_width):
+                    source = functional.interpolate(
+                        source,
+                        size=(resized_height, resized_width),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).round_().clamp_(0.0, 255.0)
+                batch[
+                    index : index + 1,
+                    :,
+                    top : top + resized_height,
+                    left : left + resized_width,
+                ] = source
+                transforms.append(
+                    _LetterboxTransform(
+                        original_height=original_height,
+                        original_width=original_width,
+                        scale=scale,
+                        pad_x=left,
+                        pad_y=top,
+                    )
+                )
+            # Pad cells hold the raw pad value; scale the whole batch once.
+            batch.div_(255.0)
+            # Make the profiled span cover the device work, not just the enqueue.
+            torch.cuda.current_stream(device).synchronize()
+        return batch, transforms
+
+    def _letterbox_layout(
+        self,
+        original_height: int,
+        original_width: int,
+    ) -> tuple[float, int, int, int, int]:
+        """Return ``(scale, resized_width, resized_height, left, top)`` for the letterbox."""
+
+        target_height, target_width = self.input_size
+        scale = min(target_width / original_width, target_height / original_height)
+        resized_width = max(1, min(target_width, int(round(original_width * scale))))
+        resized_height = max(1, min(target_height, int(round(original_height * scale))))
+        return (
+            scale,
+            resized_width,
+            resized_height,
+            (target_width - resized_width) // 2,
+            (target_height - resized_height) // 2,
+        )
+
+    def _use_cuda_preprocess(self) -> bool:
+        if not self.config.gpu_preprocess:
+            return False
+        if not any(
+            provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+            for provider in self.active_providers
+        ):
+            return False
+        try:
+            import torch
+        except ImportError:
+            return False
+        return bool(torch.cuda.is_available())
 
     def postprocess(
         self,
@@ -463,7 +617,14 @@ class ArcFaceModelConfig:
 @dataclass(frozen=True)
 class SkillArcFaceBatchOutput:
     embeddings: Any
-    empty_probabilities: Any
+    state_probabilities: Any
+    native_states: tuple[str, ...]
+    copy_probabilities: Any
+    copy_flags: Any
+
+    @property
+    def empty_probabilities(self) -> Any:
+        return self.state_probabilities[:, EMPTY_SKILL_STATE_INDEX]
 
 
 class _ArcFaceEmbeddingLayer(OrtModelLayer):
@@ -491,7 +652,7 @@ class _ArcFaceEmbeddingLayer(OrtModelLayer):
         if self.output_names != self.REQUIRED_OUTPUTS:
             raise ValueError(
                 f"{self.MODEL_KIND} ArcFace outputs must be {self.REQUIRED_OUTPUTS}, "
-                f"found {self.output_names}"
+                f"found {self.output_names}. Re-export the current model and regenerate caches and analysis artifacts."
             )
 
         self.metadata = _model_metadata(self.session)
@@ -578,36 +739,60 @@ class SkillArcFaceLayer(_ArcFaceEmbeddingLayer):
     """Skill-card ArcFace layer exposing embeddings and empty probabilities."""
 
     MODEL_KIND = "skill"
-    REQUIRED_OUTPUTS = ("embedding", "identity_logits", "empty_logits")
+    REQUIRED_OUTPUTS = ("embedding", "identity_logits", "state_logits", "copy_logits")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        from kronos_shared.skill_state import NATIVE_SKILL_STATES, SKILL_STATE_CONTRACT_VERSION
+        try:
+            state_names = json.loads(self.metadata.get("native_skill_states", "null"))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invalid skill state metadata. Re-export the native-state model and regenerate caches.") from exc
+        if self.metadata.get("skill_state_contract_version") != str(SKILL_STATE_CONTRACT_VERSION) or state_names != list(NATIVE_SKILL_STATES):
+            raise ValueError("Obsolete or invalid skill state ONNX metadata. Retrain and re-export the native-state model, then regenerate canonical caches and analysis artifacts.")
+        outputs = {item.name: item for item in self.session.get_outputs()}
+        state_shape = outputs["state_logits"].shape
+        copy_shape = outputs["copy_logits"].shape
+        if len(state_shape) != 2 or state_shape[1] != NATIVE_SKILL_STATE_COUNT or len(copy_shape) != 1:
+            raise ValueError("Skill ONNX requires state_logits (batch,5) and copy_logits (batch,). Re-export the native-state model.")
 
     def predict_batch(
         self,
         images: Sequence[Any],
         *,
         profile_args: Mapping[str, Any] | None = None,
+        copy_probability_threshold: float = 0.5,
     ) -> SkillArcFaceBatchOutput:
         import numpy as np
 
+        if not 0 <= copy_probability_threshold <= 1:
+            raise ValueError("Skill copy threshold must be between zero and one")
         with profile_span(self._profiler, "model", "model.skill.arcface.preprocess", {"items": len(images), "image_size": self.image_size}):
             tensor = self.preprocess(images)
         outputs = self.run_input(
-            tensor, ("embedding", "empty_logits"), profile_args=profile_args
+            tensor, ("embedding", "state_logits", "copy_logits"), profile_args=profile_args
         )
         with profile_span(self._profiler, "model", "model.skill.arcface.output_normalize", {"items": len(images)}):
             embeddings = self._normalize_embedding_batch(outputs["embedding"], len(images))
-            logits = np.asarray(outputs["empty_logits"], dtype=np.float32).reshape(-1)
-            if logits.shape != (len(images),):
-                raise ValueError(
-                    "Skill ArcFace empty logits must contain one value per image, "
-                    f"got {logits.shape} for batch {len(images)}"
-                )
-            if not np.isfinite(logits).all():
-                raise ValueError("Skill ArcFace empty logits contain non-finite values")
-            probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
+            from kronos_shared.skill_state import NATIVE_SKILL_STATES
+            state_logits = np.asarray(outputs["state_logits"], dtype=np.float32)
+            copy_logits = np.asarray(outputs["copy_logits"], dtype=np.float32)
+            if state_logits.shape != (len(images), NATIVE_SKILL_STATE_COUNT) or copy_logits.shape != (len(images),):
+                raise ValueError("Skill state/copy output shapes must be (batch,5) and (batch,)")
+            if not np.isfinite(state_logits).all() or not np.isfinite(copy_logits).all():
+                raise ValueError("Skill state/copy logits contain non-finite values")
+            exps = np.exp(state_logits - state_logits.max(axis=1, keepdims=True))
+            probabilities = exps / exps.sum(axis=1, keepdims=True)
+            copy_probabilities = np.ascontiguousarray(1.0 / (1.0 + np.exp(-np.clip(copy_logits, -80.0, 80.0))), dtype=np.float32)
+            copy_flags = (copy_probabilities >= copy_probability_threshold) & (probabilities.argmax(axis=1) != EMPTY_SKILL_STATE_INDEX)
             return SkillArcFaceBatchOutput(
                 embeddings=embeddings,
-                empty_probabilities=np.ascontiguousarray(probabilities, dtype=np.float32),
+                state_probabilities=np.ascontiguousarray(probabilities, dtype=np.float32),
+                native_states=tuple(NATIVE_SKILL_STATES[int(i)] for i in probabilities.argmax(axis=1)),
+                copy_probabilities=copy_probabilities,
+                copy_flags=copy_flags,
             )
+
 
 
 def _model_run_args(
@@ -690,6 +875,34 @@ def _required_float_triplet(
     return float(values[0]), float(values[1]), float(values[2])
 
 
+def yolo_batch_profile(
+    model_path: str | Path,
+    max_batch_size: int,
+    input_size: tuple[int, int] | None = None,
+) -> TensorRTShapeProfile:
+    """TensorRT profile for YOLO batches of 1..max at the model's input size."""
+
+    signature = inspect_onnx_input(model_path)
+    height, width = _resolve_yolo_input_size(input_size, signature.metadata, signature.shape)
+    channels = signature.shape[1] if len(signature.shape) == 4 else None
+    if not isinstance(channels, int) or channels <= 0:
+        raise ValueError(f"YOLO input must have a static channel count, got {signature.shape}")
+    return batch_range_profile(signature.name, (channels, height, width), max_batch_size)
+
+
+def static_image_batch_profile(model_path: str | Path, max_batch_size: int) -> TensorRTShapeProfile:
+    """TensorRT profile for batches of 1..max of a model with static item dims."""
+
+    signature = inspect_onnx_input(model_path)
+    item_shape = signature.shape[1:]
+    if not item_shape or not all(isinstance(value, int) and value > 0 for value in item_shape):
+        raise ValueError(
+            f"{model_path} input {signature.name!r} must be static apart from the batch axis, "
+            f"got {signature.shape}"
+        )
+    return batch_range_profile(signature.name, item_shape, max_batch_size)
+
+
 def _resolve_yolo_input_size(
     configured: tuple[int, int] | None,
     metadata: Mapping[str, str],
@@ -766,4 +979,6 @@ __all__ = [
     "SkillArcFaceBatchOutput",
     "YOLOModelConfig",
     "YOLOModelLayer",
+    "static_image_batch_profile",
+    "yolo_batch_profile",
 ]

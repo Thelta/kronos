@@ -86,9 +86,9 @@ def _skill_export_wrapper(model: Any) -> Any:
             super().__init__()
             self.model = model
 
-        def forward(self, images: Any) -> tuple[Any, Any, Any]:
+        def forward(self, images: Any) -> tuple[Any, Any, Any, Any]:
             outputs = self.model(images, None)
-            return outputs["embedding"], outputs["identity_logits"], outputs["empty_logits"]
+            return outputs["embedding"], outputs["identity_logits"], outputs["state_logits"], outputs["copy_logits"]
 
     return SkillExportWrapper()
 
@@ -165,7 +165,9 @@ def _arcface_metadata(
     output_names: list[str],
     checkpoint_path: Path,
 ) -> dict[str, Any]:
+    from kronos_shared.skill_state import NATIVE_SKILL_STATES, SKILL_STATE_CONTRACT_VERSION
     return {
+        **({"skill_state_contract_version": SKILL_STATE_CONTRACT_VERSION, "native_skill_states": list(NATIVE_SKILL_STATES)} if kind == "skill" else {}),
         "model_kind": kind,
         "image_size": config.data.image_size,
         "batch_size": config.data.inference_batch_size,
@@ -209,7 +211,7 @@ def export_arcface_onnx(
 
         model, config, identities, device = load_model_from_checkpoint(checkpoint_path, device_name)
         wrapper = _skill_export_wrapper(model)
-        output_names = ["embedding", "identity_logits", "empty_logits"]
+        output_names = ["embedding", "identity_logits", "state_logits", "copy_logits"]
 
     output_path = _require_onnx_path(output_path)
     wrapper = wrapper.to(device).eval()

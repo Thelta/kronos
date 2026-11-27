@@ -26,6 +26,20 @@ class DataConfig:
     tiny_card_sizes: list[list[int]] = field(
         default_factory=lambda: [[63, 50], [75, 60], [76, 59], [62, 58], [90, 72], [110, 88]]
     )
+    # JPEG quality range [low, high] applied inside the tiny-card branch at the
+    # shrunken scale, before enlarging (4:2:0). null or [] turns it off and
+    # reproduces the older resize-only augmentation.
+    tiny_card_jpeg_quality: list[int] | None = field(default_factory=lambda: [42, 82])
+    # Deterministic capture-scale validation slice: readable synthetic cards
+    # shrunk to each width, JPEG'd at one quality, and scored beside native.
+    capture_val_widths: list[int] = field(default_factory=lambda: [55, 90])
+    capture_val_quality: int = 60
+    capture_val_count: int = 512
+    capture_val_seed: int = 20261027
+    # Star-switch readability: the dominant star's opacity at which a frame is
+    # fully unknown (low) and fully readable (high), with a smoothstep between.
+    star_readable_low: float = 0.5
+    star_readable_high: float = 0.8
 
 
 @dataclass
@@ -42,6 +56,11 @@ class ModelConfig:
     roi_input_size: int = 192
     star_crop_size: int = 48
     star_locator_input_size: int = 96
+    # "pixel" is the original stride-2 encoder; "antialiased" blurs before each
+    # downsample so sub-pixel crop shifts cannot flip the digit read.
+    star_classifier: str = "pixel"
+    # Adds an 11th star state, "unknown", for star-switch crossfade frames.
+    star_unknown_state: bool = False
 
 
 @dataclass
@@ -67,6 +86,10 @@ class LossConfig:
     # Supervises the star-box localizer against the annotated star_box so the
     # head finds the badge itself instead of relying on a fixed crop.
     star_box_weight: float = 0.5
+    # Two crops of the same card, shifted by up to star_consistency_shift of the
+    # box size, must agree; trains the stability that single-crop reads lacked.
+    star_consistency_weight: float = 0.0
+    star_consistency_shift: float = 0.08
 
 
 @dataclass
@@ -77,6 +100,17 @@ class TrainerConfig:
     resume_from: str | None = None
     seed: int = 7
     patience: int = 0
+    # Fine-tune from a checkpoint (non-strict, so new heads start fresh) and
+    # train only parameters under these module prefixes; the rest stay frozen.
+    init_from: str | None = None
+    train_only: list[str] = field(default_factory=list)
+    # "combined" ranks checkpoints by retrieval + star accuracy; "identity" by
+    # retrieval alone; "star" by star accuracy minus the val flip rate under
+    # small crop shifts.
+    selection: str = "combined"
+    # "star" selection subtracts capture_val_weight times the mean error over
+    # the capture-scale validation slices; 0 disables the term.
+    capture_val_weight: float = 1.0
 
 
 @dataclass

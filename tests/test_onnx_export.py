@@ -61,11 +61,13 @@ class OnnxExportTests(unittest.TestCase):
                 )
             ),
             identities=["Skill_A"],
-            output_names=["embedding", "identity_logits", "empty_logits"],
+            output_names=["embedding", "identity_logits", "state_logits", "copy_logits"],
             checkpoint_path=Path("best.pt"),
         )
 
         self.assertEqual(metadata["batch_size"], 512)
+        self.assertEqual(metadata["skill_state_contract_version"], 1)
+        self.assertEqual(metadata["native_skill_states"], ["normal", "flash", "dim_gauge", "disabled_gauge", "empty"])
 
     def test_roi_slices_match_character_crop_rounding(self) -> None:
         y_slice, x_slice = _roi_slices((0.0, 0.68, 0.38, 1.0), 224)

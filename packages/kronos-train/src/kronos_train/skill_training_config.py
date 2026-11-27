@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kronos_shared.skill_state import SKILL_STATE_CONTRACT_VERSION
+
 from .training_config import ArcFaceConfig, OptimizerConfig, TrainerConfig, apply_overrides, load_json
 
 
@@ -36,11 +38,13 @@ class SkillModelConfig:
 @dataclass
 class SkillLossConfig:
     identity_weight: float = 1.0
-    empty_weight: float = 0.2
+    state_weight: float = 0.2
+    copy_weight: float = 0.2
 
 
 @dataclass
 class SkillTrainConfig:
+    skill_state_contract_version: int = SKILL_STATE_CONTRACT_VERSION
     data: SkillDataConfig = field(default_factory=lambda: SkillDataConfig(manifest_path=""))
     model: SkillModelConfig = field(default_factory=SkillModelConfig)
     arcface: ArcFaceConfig = field(default_factory=ArcFaceConfig)
@@ -58,7 +62,10 @@ def load_skill_config(config_path: Path, overrides: list[str]) -> SkillTrainConf
 
 
 def skill_config_from_dict(payload: dict[str, Any]) -> SkillTrainConfig:
+    if payload.get("skill_state_contract_version") != SKILL_STATE_CONTRACT_VERSION or "empty_weight" in payload.get("losses", {}):
+        raise ValueError(f"Obsolete skill config/checkpoint. Regenerate config with skill_state_contract_version={SKILL_STATE_CONTRACT_VERSION}, state_weight and copy_weight; retrain and re-export the model and caches.")
     return SkillTrainConfig(
+        skill_state_contract_version=SKILL_STATE_CONTRACT_VERSION,
         data=SkillDataConfig(**payload["data"]),
         model=SkillModelConfig(**payload["model"]),
         arcface=ArcFaceConfig(**payload["arcface"]),

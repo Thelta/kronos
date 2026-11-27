@@ -134,6 +134,8 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                 predict_crop_fn=lambda crop, runtime, canonical_index, topk: QueryPrediction(
                     predicted_empty=True,
                     predicted_empty_probability=0.9,
+                    native_state="empty", state_probabilities=(0.1, 0., 0., 0., 0.9),
+                    copy_probability=0., copy_flag=False,
                     predicted_skill_card_id=None,
                     predicted_character_id=None,
                     top_matches=[],
@@ -202,6 +204,8 @@ class RaidSkillTestScriptTests(unittest.TestCase):
                 predict_crop_fn=lambda crop, runtime, canonical_index, topk: QueryPrediction(
                     predicted_empty=False,
                     predicted_empty_probability=0.1,
+                    native_state="normal", state_probabilities=(0.9, 0., 0., 0., 0.1),
+                    copy_probability=0., copy_flag=False,
                     predicted_skill_card_id="Skill_A",
                     predicted_character_id="Skill_A",
                     top_matches=[

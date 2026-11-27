@@ -14,6 +14,9 @@
     "pin_memory": true,
     "tiny_card_degrade_prob": 0.7,
     "tiny_card_size_jitter": 0.12,
+    "tiny_card_jpeg_quality": [42, 82],
+    "capture_val_widths": [55, 90],
+    "capture_val_quality": 60,
     "tiny_card_sizes": [[63, 50], [75, 60], [76, 59], [62, 58], [90, 72], [110, 88]]
   },
   "model": {
