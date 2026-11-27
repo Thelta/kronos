@@ -147,10 +147,11 @@ class ModelTests(unittest.TestCase):
         inner = (slice(None), slice(None), slice(1, -1), slice(1, -1))
         self.assertTrue(torch.allclose(blur(stripes)[inner], blur(shifted)[inner], atol=1e-6))
 
-    def test_skill_model_forward_with_empty_head(self) -> None:
+    def test_skill_model_forward_with_state_and_copy_heads(self) -> None:
         if find_spec("torch") is None:
             self.skipTest("torch is not installed in this environment")
         import torch
+        from kronos_shared.skill_state import NATIVE_SKILL_STATE_COUNT
 
         config = SkillTrainConfig()
         config.model.pretrained = False
@@ -159,7 +160,8 @@ class ModelTests(unittest.TestCase):
 
         self.assertEqual(tuple(outputs["embedding"].shape), (3, 256))
         self.assertEqual(tuple(outputs["identity_logits"].shape), (3, 7))
-        self.assertEqual(tuple(outputs["empty_logits"].shape), (3,))
+        self.assertEqual(tuple(outputs["state_logits"].shape), (3, NATIVE_SKILL_STATE_COUNT))
+        self.assertEqual(tuple(outputs["copy_logits"].shape), (3,))
 
 
 if __name__ == "__main__":

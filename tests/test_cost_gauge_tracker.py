@@ -7,6 +7,7 @@ import numpy as np
 
 from kronos_analyzer.cost_bar_recognition import detect_cost_bar, geometry_from_detection, read_cost_bar_geometry
 from kronos_analyzer.cost_gauge_tracker import CostGaugeTracker
+from kronos_analyzer.analysis_store import ANALYSIS_STORE_SCHEMA_VERSION
 from kronos_analyzer.config import CostGaugeTrackingConfig
 from kronos_analyzer.raid import RaidResult
 from kronos_analyzer.raid_tracker import RaidTracker
@@ -152,7 +153,7 @@ def test_database_preserves_raw_double_through_normalization_and_reload():
         store.finalize()
         with duckdb.connect(str(path),read_only=True) as db:
             assert db.execute("select cost_gauge_raw, typeof(cost_gauge_raw) from frame_events").fetchone() == (raw,"DOUBLE")
-            assert db.execute("select schema_version from analysis_run").fetchone()[0] == 11
+            assert db.execute("select schema_version from analysis_run").fetchone()[0] == ANALYSIS_STORE_SCHEMA_VERSION
         loaded = load_video_analysis(path,use_normalized=False)
         assert loaded.observations[0].raid.cost_gauge_raw == raw
 
