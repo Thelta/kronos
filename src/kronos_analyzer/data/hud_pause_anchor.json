@@ -1,0 +1,11 @@
+{
+  "description": "In-battle pause button used as the HUD dim anchor. The card-hold overlay darkens it; battlefield effects never reach it. Coordinates are fractions of the decoded frame; sizes are the template height as a fraction of frame height.",
+  "template": "hud_pause_native.png",
+  "search_region_normalized": {"x_min": 0.55, "x_max": 1.0, "y_min": 0.0, "y_max": 0.45},
+  "template_height_fraction": {"min": 0.04, "max": 0.1, "coarse_steps": 13, "refine_steps": 9},
+  "min_match_score": 0.9,
+  "min_verify_score": 0.7,
+  "reacquire_after_misses": 15,
+  "search_interval_ms": 1000,
+  "measure": "mean Rec.601 luma over the template's opaque white plate (alpha > 200 and native grey > 200)"
+}

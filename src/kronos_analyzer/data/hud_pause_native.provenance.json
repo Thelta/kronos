@@ -1,0 +1,13 @@
+{
+  "asset": "hud_pause_native.png",
+  "sprite": "Common_Btn_BG + 2x Common_Square_Bg (NGUI composite of UIBattle TopWidget/BtnPause/Btn; there is no single pause sprite)",
+  "atlas": "Combat (Common_Btn_BG plate), Common (Common_Square_Bg bars)",
+  "composite": true,
+  "native_size": [156, 126],
+  "sha256": "b249fd1640fed38ecc01edd45324185805786e0575dafe522a6d3ce69117d370",
+  "client_revision": "r95_1pjjwb27x4peoufj5iyn",
+  "source": "F:/projects/shittim/output/hud_pause/pause_native.png, rendered at 1 px per UI unit by shittim lib/synthetic_cards/ngui.py from UIBattle.prefab TopWidget/BtnPause/Btn",
+  "revision_check": "r96 atlases repacked with the same sprite sizes (compression-level pixel differences); r97 not verified",
+  "ui_reference_size": [2960, 1440],
+  "usage": "Per-video template match of the in-battle pause button (hud_anchor.py); its brightness marks card-hold dims"
+}

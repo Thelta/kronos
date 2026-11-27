@@ -1,0 +1,9 @@
+{
+  "description": "Raid AUTO button region for goldness measurement. AUTO on is gold; AUTO off is grey or white. Coordinates are fractions of the full frame width (x) and height (y).",
+  "reference_resolution": [1920, 1080],
+  "reference_pixel_box_xyxy": [1730, 1005, 1860, 1050],
+  "region_normalized": {"x_min": 0.901, "x_max": 0.969, "y_min": 0.931, "y_max": 0.972},
+  "measure": "mean((R + G) / 2 - B) over the region",
+  "threshold": 40.0,
+  "reference_values": {"auto_on_range": [130, 170], "auto_off_range": [-11, 5]}
+}

@@ -10,13 +10,13 @@ import shutil
 from typing import Any, Sequence
 from uuid import uuid4
 
-from .config import RAID_SKILL_CONFIG, RaidSkillConfig
+from .config import RAID_SKILL_CONFIG, BurstSamplingConfig, RaidSkillConfig
 from .raid_skill_postprocessing import RaidSkillSelectionSummary
 from .raid_skills import RaidSkillArtifactMetadata, RaidSkillFrameDetection
 from .raid_boss_catalog import resolve_raid_boss
 
 
-ANALYSIS_STORE_SCHEMA_VERSION = 10
+ANALYSIS_STORE_SCHEMA_VERSION = 12
 
 
 def _record_lifecycle(output_path: Path, phase: str, **details: Any) -> None:
@@ -48,6 +48,7 @@ class VideoAnalysisStore:
         battle_cost_artifact: dict[str, Any] | None = None,
         raid_boss: str = "Decagrammaton: Binah",
         flush_frame_interval: int = 512,
+        burst_sampling: BurstSamplingConfig | None = None,
     ) -> None:
         if flush_frame_interval <= 0:
             raise ValueError("flush_frame_interval must be positive")
@@ -60,11 +61,16 @@ class VideoAnalysisStore:
         self._analysis_fps = int(analysis_fps)
         self._config = config
         self._battle_cost_artifact = battle_cost_artifact
+        self._frame_sampling_policy = {
+            "base_fps": self._analysis_fps,
+            "burst": asdict(burst_sampling) if burst_sampling is not None and burst_sampling.enabled else None,
+        }
         self._connection: Any | None = None
         self._flush_frame_interval = flush_frame_interval
         self._pending_event_rows: list[list[Any]] = []
         self._pending_detection_rows: list[list[Any]] = []
         self._pending_embeddings: list[Any] = []
+        self._frame_luma_rows: list[tuple[int, int, float, float | None, float | None]] = []
         self._sampled_frame_count = 0
         self._resolved_event_count = 0
         self._detection_count = 0
@@ -82,6 +88,7 @@ class VideoAnalysisStore:
         ocr_lines: Sequence[Any] = (),
         scene_diagnostics: dict[str, Any] | None = None,
         detections: Sequence[RaidSkillFrameDetection] = (),
+        sampling_reason: str = "base",
         frame_brightness: float | None = None,
         brightness_state: str | None = None,
         brightness_darkened_triggered: bool = False,
@@ -108,6 +115,7 @@ class VideoAnalysisStore:
                 brightness_state,
                 bool(brightness_darkened_triggered), bool(brightness_recovery_triggered),
                 scene_payload.get("cost_gauge_raw") if scene_payload is not None and scene == "raid" else None,
+                sampling_reason,
             ]
         )
         for detection in detections:
@@ -126,6 +134,8 @@ class VideoAnalysisStore:
                     json.dumps(detection.top_matches, ensure_ascii=False),
                     result.selected, result.x_slot, result.rejection_reason,
                     result.raised_flag, result.raised_offset_ratio,
+                    result.native_state, list(result.state_probabilities), result.copy_probability, result.copy_flag,
+                    result.card_luma,
                 ]
             )
         self._sampled_frame_count += 1
@@ -171,10 +181,68 @@ class VideoAnalysisStore:
             selected_detection_count=summary.selected_detection_count,
         )
 
+    def record_frame_luma(
+        self,
+        frame_index: int,
+        video_time_ms: int,
+        luma: float,
+        auto_goldness: float | None = None,
+        hud_luma: float | None = None,
+    ) -> None:
+        """Buffer per-decoded-frame luma, AUTO-button goldness and pause-button
+        brightness; written in one batch by finalize().
+
+        Pure in-memory append so the decode coroutine never touches DuckDB.
+        """
+        self._frame_luma_rows.append(
+            (
+                int(frame_index),
+                int(video_time_ms),
+                float(luma),
+                float(auto_goldness) if auto_goldness is not None else None,
+                float(hud_luma) if hud_luma is not None else None,
+            )
+        )
+
+    def _write_frame_luma(self, connection: Any) -> None:
+        if not self._frame_luma_rows:
+            return
+        import pyarrow as pa
+
+        # Sort key avoids comparing None goldness or HUD values against floats.
+        rows = sorted(
+            set(self._frame_luma_rows),
+            key=lambda r: (r[0], r[1], r[2], r[3] is not None, r[3] or 0.0, r[4] is not None, r[4] or 0.0),
+        )
+        batch = pa.Table.from_arrays(
+            [
+                pa.array([r[0] for r in rows], type=pa.int64()),
+                pa.array([r[1] for r in rows], type=pa.int64()),
+                pa.array([r[2] for r in rows], type=pa.float32()),
+                pa.array([r[3] for r in rows], type=pa.float32()),
+                pa.array([r[4] for r in rows], type=pa.float32()),
+            ],
+            names=["frame_index", "video_time_ms", "luma", "auto_goldness", "hud_luma"],
+        )
+        connection.register("_frame_luma_batch", batch)
+        try:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO frame_luma
+                    (frame_index, video_time_ms, luma, auto_goldness, hud_luma)
+                SELECT frame_index, video_time_ms, luma, auto_goldness, hud_luma
+                FROM _frame_luma_batch
+                """
+            )
+        finally:
+            connection.unregister("_frame_luma_batch")
+        self._frame_luma_rows = []
+
     def finalize(self) -> Path:
         _record_lifecycle(self.output_path, "finalize_started")
         self._flush_pending_rows()
         connection = self._ensure_open()
+        self._write_frame_luma(connection)
         connection.execute(
             """
             UPDATE analysis_run SET sampled_frame_count = ?, resolved_event_count = ?,
@@ -198,6 +266,7 @@ class VideoAnalysisStore:
         _record_lifecycle(self.output_path, "normalization_started")
         normalize_analysis_database(self.temp_path, raid_boss=self.raid_boss.label)
         _record_lifecycle(self.output_path, "normalization_completed")
+        _compact_artifact(self.temp_path, lifecycle_path=self.output_path)
         os.replace(self.temp_path, self.output_path)
         _record_lifecycle(self.output_path, "artifact_promoted")
         return self.output_path
@@ -288,7 +357,7 @@ class VideoAnalysisStore:
             self._connection.execute(
                 """
                 INSERT INTO analysis_run VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
@@ -318,6 +387,7 @@ class VideoAnalysisStore:
                     self.raid_boss.label,
                     self.raid_boss.timer_max_ms,
                     "{}",
+                    json.dumps(self._frame_sampling_policy, sort_keys=True),
                 ],
             )
             _record_lifecycle(
@@ -352,7 +422,16 @@ class VideoAnalysisStore:
                 resolved_event_count BIGINT NOT NULL, detection_count BIGINT NOT NULL,
                 selected_detection_count BIGINT NOT NULL, selected_x_centers_json VARCHAR NOT NULL,
                 raid_boss VARCHAR NOT NULL, raid_timer_max_ms BIGINT NOT NULL,
-                raid_normalization_config_json VARCHAR NOT NULL
+                raid_normalization_config_json VARCHAR NOT NULL,
+                frame_sampling_policy_json VARCHAR NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE frame_luma (
+                frame_index BIGINT PRIMARY KEY, video_time_ms BIGINT NOT NULL,
+                luma FLOAT NOT NULL, auto_goldness FLOAT, hud_luma FLOAT
             )
             """
         )
@@ -366,7 +445,7 @@ class VideoAnalysisStore:
                 scene_payload_json VARCHAR, frame_brightness FLOAT,
                 brightness_state VARCHAR, brightness_darkened_triggered BOOLEAN NOT NULL,
                 brightness_recovery_triggered BOOLEAN NOT NULL,
-                cost_gauge_raw DOUBLE
+                cost_gauge_raw DOUBLE, sampling_reason VARCHAR NOT NULL
             )
             """
         )
@@ -386,6 +465,9 @@ class VideoAnalysisStore:
                 similarity_margin FLOAT, top_matches_json VARCHAR NOT NULL,
                 selected BOOLEAN NOT NULL, x_slot INTEGER, rejection_reason VARCHAR,
                 raised_flag BOOLEAN NOT NULL, raised_offset_ratio FLOAT,
+                native_state VARCHAR NOT NULL, state_probabilities FLOAT[5] NOT NULL,
+                copy_probability FLOAT NOT NULL, copy_flag BOOLEAN NOT NULL,
+                card_luma FLOAT,
                 PRIMARY KEY (frame_index, detection_index)
             )
             """
@@ -508,6 +590,7 @@ def recover_completed_analysis(
             from .analysis_normalization import normalize_analysis_database
 
             normalize_analysis_database(staging, raid_boss=expected_boss)
+            _compact_artifact(staging, lifecycle_path=output)
             os.replace(staging, output)
         finally:
             staging.unlink(missing_ok=True)
@@ -518,6 +601,25 @@ def recover_completed_analysis(
         )
         return output
     return None
+
+
+def _compact_artifact(path: Path, *, lifecycle_path: Path) -> None:
+    """Reclaim space left by incremental flushes; keep the original on failure."""
+
+    from .duckdb_compaction import compact_in_place
+
+    _record_lifecycle(lifecycle_path, "compaction_started")
+    try:
+        before, after = compact_in_place(path)
+    except Exception as error:
+        _record_lifecycle(lifecycle_path, "compaction_failed", error=repr(error))
+        return
+    _record_lifecycle(
+        lifecycle_path,
+        "compaction_completed",
+        bytes_before=before,
+        bytes_after=after,
+    )
 
 
 def _event_arrow_table(rows: list[list[Any]]) -> Any:
@@ -540,6 +642,7 @@ def _event_arrow_table(rows: list[list[Any]]) -> Any:
             pa.array(columns[11], type=pa.bool_()),
             pa.array(columns[12], type=pa.bool_()),
             pa.array(columns[13], type=pa.float64()),
+            pa.array(columns[14], type=pa.string()),
         ],
         names=[
             "frame_index", "video_time_ms", "image_name", "scene",
@@ -547,6 +650,7 @@ def _event_arrow_table(rows: list[list[Any]]) -> Any:
             "scene_diagnostics_json", "scene_payload_json",
             "frame_brightness", "brightness_state",
             "brightness_darkened_triggered", "brightness_recovery_triggered", "cost_gauge_raw",
+            "sampling_reason",
         ],
     )
 
@@ -589,6 +693,11 @@ def _detection_arrow_table(
         pa.array(columns[23], type=pa.string()),
         pa.array(columns[24], type=pa.bool_()),
         pa.array(columns[25], type=pa.float32()),
+        pa.array(columns[26], type=pa.string()),
+        pa.array(columns[27], type=pa.list_(pa.float32(), 5)),
+        pa.array(columns[28], type=pa.float32()),
+        pa.array(columns[29], type=pa.bool_()),
+        pa.array(columns[30], type=pa.float32()),
     ]
     return pa.Table.from_arrays(
         arrays,
@@ -600,6 +709,8 @@ def _detection_arrow_table(
             "empty_flag", "skill_card_id", "character_id", "similarity",
             "similarity_margin", "top_matches_json", "selected", "x_slot",
             "rejection_reason", "raised_flag", "raised_offset_ratio",
+            "native_state", "state_probabilities", "copy_probability", "copy_flag",
+            "card_luma",
         ],
     )
 

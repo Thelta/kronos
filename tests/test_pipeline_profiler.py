@@ -55,6 +55,24 @@ def test_profiler_writes_valid_trace_summary_and_detector_overlap() -> None:
         assert summary["detector"]["effective_concurrency"] == 1.333
 
 
+def test_profiler_gzips_trace_and_keeps_plain_summary() -> None:
+    import gzip
+
+    with tempfile.TemporaryDirectory() as directory:
+        trace_path = Path(directory) / "sample.pipeline-trace.json.gz"
+        profiler = PipelineProfiler(trace_path)
+        base = time.perf_counter_ns()
+        profiler.complete("phase", "mobile", base, base + 1_000_000)
+        profiler.finalize(success=True)
+
+        trace = json.loads(gzip.decompress(trace_path.read_bytes()))
+        summary_path = Path(directory) / "sample.pipeline-summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+        assert trace["traceEvents"][0]["name"] == "mobile"
+        assert summary["stages"]["phase.mobile"]["count"] == 1
+
+
 def test_profiled_queue_records_backpressure_and_high_water_mark() -> None:
     async def scenario(trace_path: Path) -> None:
         profiler = PipelineProfiler(trace_path)

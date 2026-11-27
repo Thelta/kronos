@@ -221,6 +221,24 @@ class PhaseNormalizationTests(unittest.TestCase):
         normalized = [tick.boss_remaining_hp for tick in summary.teams[0].raid_timeline]
         self.assertEqual(normalized, [None, None, 900, 890, 880])
 
+    def test_lone_full_hp_frame_at_team_start_is_not_entry_hp(self) -> None:
+        summary = aggregate_observations([
+            raid(1, "00:50.000", 1000), raid(2, "00:49.000", 600), result(3, "defeat", 10_000),
+            raid(4, "00:55.000", 1000), raid(5, "00:55.000", 600), raid(6, "00:55.000", 600),
+            raid(7, "00:55.000", 600), raid(8, "00:54.000", 500), result(9, "defeat", 10_000),
+        ])[0]
+        second = summary.teams[1]
+        self.assertEqual(second.entry_hp, 600)
+        self.assertEqual(second.damage, 100)
+        self.assertEqual(second.raid_timeline[0].hp_evidence_status, "rejected_unconfirmed_entry")
+
+    def test_full_hp_entry_repeated_by_following_frames_is_kept(self) -> None:
+        summary = aggregate_observations([
+            raid(1, "00:50.000", 1000), raid(2, "00:50.000", 1000), raid(3, "00:49.000", 600),
+            raid(4, "00:48.000", 600), raid(5, "00:47.000", 600), result(6, "defeat", 10_000),
+        ])[0]
+        self.assertEqual(summary.teams[0].entry_hp, 1000)
+
     def test_eof_is_retained_as_incomplete(self) -> None:
         summary = aggregate_observations([raid(1, "00:50.000", 1000)])[0]
         self.assertEqual(summary.attempt_status, "incomplete")

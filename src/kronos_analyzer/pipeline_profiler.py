@@ -29,7 +29,9 @@ class PipelineProfiler:
 
     def __init__(self, trace_path: str | Path):
         self.trace_path = Path(trace_path)
-        trace_name = self.trace_path.name
+        # A ``.gz`` trace is written gzip-compressed; Perfetto opens it
+        # directly.  The summary stays plain JSON.
+        trace_name = self.trace_path.name.removesuffix(".gz")
         if trace_name.endswith(".pipeline-trace.json"):
             summary_name = (
                 trace_name.removesuffix(".pipeline-trace.json")
@@ -305,10 +307,14 @@ class PipelineProfiler:
     def _atomic_json(path: Path, value: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.tmp")
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        encoded = json.dumps(
+            value, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        if path.suffix == ".gz":
+            import gzip
+
+            encoded = gzip.compress(encoded, compresslevel=6, mtime=0)
+        temporary.write_bytes(encoded)
         temporary.replace(path)
 
 

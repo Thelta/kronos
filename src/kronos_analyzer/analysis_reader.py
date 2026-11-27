@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import dataclasses
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from .burst_sampling import BaseFrame, DimSpan, LumaSample, find_dims, valid_timer_readings
 from .character_select import StudentResult
+from .config import BURST_SAMPLING_CONFIG, BurstSamplingConfig
 from .raid import RaidResult, RaidSkillResult
 from .result import ResultSceneResult
 from .schemas import OCRLine
@@ -21,7 +24,7 @@ from .session_aggregator import (
 from .phase_normalization import aggregate_observations
 
 
-SUPPORTED_ANALYSIS_SCHEMA_VERSIONS = frozenset({5, 6, 7, 8, 9, 10})
+SUPPORTED_ANALYSIS_SCHEMA_VERSIONS = frozenset({12})
 _RESULT_OUTCOMES = frozenset({"victory", "defeat", "unknown"})
 
 
@@ -67,7 +70,7 @@ def load_video_analysis(
             raise ValueError(
                 f"Analysis artifact {artifact_path} uses unsupported schema version "
                 f"{schema_version!r}; supported versions are "
-                f"{sorted(SUPPORTED_ANALYSIS_SCHEMA_VERSIONS)}"
+                f"{sorted(SUPPORTED_ANALYSIS_SCHEMA_VERSIONS)}. Regenerate analysis using the native-state skill model."
             )
 
         detections_by_frame = _load_selected_detections(connection)
@@ -140,6 +143,73 @@ def load_video_analysis(
     )
 
 
+def load_auto_goldness(path: str | Path) -> tuple[tuple[int, float | None], ...]:
+    """Per-decoded-frame ``(video_time_ms, auto_goldness)``; empty for artifacts without it."""
+
+    import duckdb
+
+    connection = duckdb.connect(str(Path(path).expanduser().resolve()), read_only=True)
+    try:
+        if "frame_luma" not in {row[0] for row in connection.execute("SHOW TABLES").fetchall()}:
+            return ()
+        rows = connection.execute(
+            "SELECT video_time_ms, auto_goldness FROM frame_luma ORDER BY video_time_ms"
+        ).fetchall()
+    finally:
+        connection.close()
+    return tuple((int(time), float(value) if value is not None else None) for time, value in rows)
+
+
+def load_dim_spans(
+    path: str | Path, observations: Sequence[SceneObservation] | None = None,
+) -> tuple[DimSpan, ...]:
+    """Screen dims (a card held or targeted until its EX is cast), rebuilt from the artifact.
+
+    Dims are not stored; this repeats the post-pass detection from the stored
+    luma samples, base-pass scenes and valid battle-timer readings, with the
+    burst config recorded in the run (the default when the run had none).
+    ``observations`` (all frames, any normalization) are filtered to base-pass
+    frames; they are loaded from the artifact when absent. Empty without luma.
+    """
+
+    import duckdb
+
+    connection = duckdb.connect(str(Path(path).expanduser().resolve()), read_only=True)
+    try:
+        if "frame_luma" not in {row[0] for row in connection.execute("SHOW TABLES").fetchall()}:
+            return ()
+        # Analyses made before the pause-button anchor have no hud_luma column.
+        luma_columns = {row[0] for row in connection.execute("DESCRIBE frame_luma").fetchall()}
+        hud = "hud_luma" if "hud_luma" in luma_columns else "NULL"
+        luma = [LumaSample(int(index), int(time), float(value), _optional_float(hud_value))
+                for index, time, value, hud_value in connection.execute(
+                    f"SELECT frame_index, video_time_ms, luma, {hud} FROM frame_luma ORDER BY frame_index").fetchall()]
+        columns = {row[0] for row in connection.execute("DESCRIBE frame_events").fetchall()}
+        base_where = "WHERE sampling_reason = 'base'" if "sampling_reason" in columns else ""
+        base_rows = connection.execute(
+            f"SELECT frame_index, video_time_ms, scene FROM frame_events {base_where} ORDER BY video_time_ms, frame_index"
+        ).fetchall()
+        run_columns = {row[0] for row in connection.execute("DESCRIBE analysis_run").fetchall()}
+        run = connection.execute("SELECT {}, {} FROM analysis_run".format(
+            *(name if name in run_columns else "NULL" for name in ("raid_timer_max_ms", "frame_sampling_policy_json"))
+        )).fetchone()
+    finally:
+        connection.close()
+    base_frames = [BaseFrame(int(index), int(time), scene) for index, time, scene in base_rows]
+    policy = json.loads(run[1]) if run[1] else {}
+    stored = policy.get("burst") if isinstance(policy, dict) else None
+    fields = {field.name for field in dataclasses.fields(BurstSamplingConfig)}
+    config = (BurstSamplingConfig(**{
+        key: tuple(value) if isinstance(value, list) else value
+        for key, value in stored.items() if key in fields}) if isinstance(stored, dict) else BURST_SAMPLING_CONFIG)
+    if observations is None:
+        observations = load_video_analysis(path).observations
+    base_indices = {frame.frame_index for frame in base_frames}
+    timer = valid_timer_readings(
+        [item for item in observations if item.frame_index in base_indices], int(run[0])) if run[0] else []
+    return tuple(find_dims(luma, base_frames, timer, config)[2])
+
+
 def aggregate_video_attempts(
     path: str | Path, *, loaded: LoadedVideoAnalysis | None = None,
 ) -> list[SessionSummary]:
@@ -153,7 +223,8 @@ def aggregate_video_attempts(
     summaries = aggregate_observations(loaded.observations)
     # Thumbnail evidence is optional on legacy artifacts.  It is deliberately
     # attached as a separate field rather than folded into character-select
-    # roster_json/students.
+    # roster_json/students. Only segments L1 paired by roster overlap get a
+    # team; the rest stay None, whatever the thumbnail's team count.
     from .thumbnail_analysis_store import load_thumbnail_team_assignments
 
     assignments = load_thumbnail_team_assignments(path)
@@ -164,12 +235,16 @@ def aggregate_video_attempts(
 
 
 def _load_selected_detections(connection: Any) -> dict[int, tuple[RaidSkillResult, ...]]:
+    # Analyses made before per-card luma was stored have no card_luma column.
+    columns = {row[0] for row in connection.execute("DESCRIBE skill_detections").fetchall()}
+    card_luma = "card_luma" if "card_luma" in columns else "NULL"
     rows = connection.execute(
-        """
+        f"""
         SELECT frame_index, detection_index, box_x1, box_y1, box_x2, box_y2,
                yolo_confidence, class_id, class_name, empty_probability, empty_flag,
                skill_card_id, character_id, similarity, similarity_margin,
-               x_slot, rejection_reason, raised_flag, raised_offset_ratio
+               x_slot, rejection_reason, raised_flag, raised_offset_ratio,
+               native_state, state_probabilities, copy_probability, copy_flag, {card_luma}
         FROM skill_detections
         WHERE selected
         ORDER BY frame_index, detection_index
@@ -182,6 +257,7 @@ def _load_selected_detections(connection: Any) -> dict[int, tuple[RaidSkillResul
             yolo_confidence, class_id, class_name, empty_probability, empty_flag,
             skill_card_id, character_id, similarity, similarity_margin,
             x_slot, rejection_reason, raised_flag, raised_offset_ratio,
+            native_state, state_probabilities, copy_probability, copy_flag, card_luma,
         ) = row
         grouped[int(frame_index)].append(
             RaidSkillResult(
@@ -192,6 +268,9 @@ def _load_selected_detections(connection: Any) -> dict[int, tuple[RaidSkillResul
                 class_name=str(class_name),
                 empty_probability=float(empty_probability),
                 empty_flag=bool(empty_flag),
+                native_state=str(native_state), state_probabilities=tuple(state_probabilities),
+                copy_probability=float(copy_probability), copy_flag=bool(copy_flag),
+                card_luma=_optional_float(card_luma),
                 skill_card_id=_optional_string(skill_card_id),
                 character_id=_optional_string(character_id),
                 similarity=_optional_float(similarity),
@@ -254,7 +333,13 @@ def _observation_from_row(
             raise ValueError(
                 f"Analysis artifact {artifact_path} has non-list students payload at frame {frame_index}"
             )
-        return SceneObservation(**common, students=students or None)
+        # Payloads written before tab detection have no key: unknown.
+        selected_squad = payload.get("selected_squad")
+        if isinstance(selected_squad, bool) or not isinstance(selected_squad, int):
+            selected_squad = None
+        return SceneObservation(
+            **common, students=students or None, selected_squad=selected_squad
+        )
     if scene == "raid":
         raid_field_evidence = (
             _raid_field_evidence(
@@ -463,6 +548,13 @@ def _student_from_payload(value: Any, artifact_path: Path, frame_index: int) -> 
         raw_name=_optional_string(value.get("raw_name")) or _required_string(
             value.get("name", ""), "students.name", artifact_path, frame_index
         ),
+        eligible=value.get("eligible") if isinstance(value.get("eligible"), bool) else None,
+        mode=value.get("mode") if value.get("mode") in (1, 2) and not isinstance(value.get("mode"), bool) else None,
+        student_id=(
+            value.get("student_id")
+            if isinstance(value.get("student_id"), int) and not isinstance(value.get("student_id"), bool)
+            else None
+        ),
     )
 
 
@@ -529,5 +621,7 @@ __all__ = [
     "LoadedVideoAnalysis",
     "SUPPORTED_ANALYSIS_SCHEMA_VERSIONS",
     "aggregate_video_attempts",
+    "load_auto_goldness",
+    "load_dim_spans",
     "load_video_analysis",
 ]

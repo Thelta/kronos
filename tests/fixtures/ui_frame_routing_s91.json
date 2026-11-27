@@ -1,0 +1,66 @@
+{
+  "_52lR9WmTOE_2544.png": [
+    ["boss_hud", 0.55, 0.013, 0.72, 0.096],
+    ["raid_clock", 0.839, 0.024, 0.946, 0.067],
+    ["skill_card", 0.663, 0.77, 0.742, 0.927]
+  ],
+  "_52lR9WmTOE_51324.png": [
+    ["pause_panel", 0.191, 0.154, 0.808, 0.846],
+    ["raid_clock", 0.84, 0.025, 0.942, 0.067],
+    ["skill_card", 0.829, 0.801, 0.903, 0.924]
+  ],
+  "_52lR9WmTOE_32112.png": [
+    ["pause_panel", 0.191, 0.154, 0.808, 0.846],
+    ["confirmation_panel", 0.28, 0.19, 0.718, 0.804],
+    ["raid_clock", 0.841, 0.027, 0.941, 0.067]
+  ],
+  "E4JiwNlcVoY_666.png": [
+    ["formation_header", 0.085, 0.095, 0.251, 0.148],
+    ["start_skill_panel", 0.208, 0.145, 0.792, 0.847],
+    ["start_skill_selection", 0.222, 0.538, 0.777, 0.685],
+    ["raid_student_portrait", 0.231, 0.585, 0.289, 0.677],
+    ["raid_student_portrait", 0.29, 0.586, 0.348, 0.676],
+    ["raid_student_portrait", 0.348, 0.586, 0.404, 0.676],
+    ["raid_student_portrait", 0.403, 0.584, 0.46, 0.676],
+    ["raid_student_portrait", 0.461, 0.579, 0.516, 0.674],
+    ["raid_student_portrait", 0.242, 0.276, 0.305, 0.392],
+    ["raid_student_portrait", 0.329, 0.276, 0.391, 0.392],
+    ["raid_student_portrait", 0.416, 0.276, 0.479, 0.392],
+    ["raid_student_portrait", 0.502, 0.276, 0.565, 0.392],
+    ["raid_student_portrait", 0.59, 0.276, 0.653, 0.392],
+    ["raid_student_portrait", 0.677, 0.276, 0.741, 0.392]
+  ],
+  "E4JiwNlcVoY_738.png": [
+    ["formation_header", 0.085, 0.095, 0.251, 0.148],
+    ["squad_info_panel", 0.297, 0.179, 0.705, 0.826],
+    ["raid_student_portrait", 0.323, 0.367, 0.405, 0.476],
+    ["raid_student_portrait", 0.42, 0.361, 0.49, 0.476],
+    ["raid_student_portrait", 0.507, 0.362, 0.582, 0.476],
+    ["raid_student_portrait", 0.594, 0.362, 0.673, 0.477],
+    ["formation_pane", 0.458, 0.817, 0.59, 0.875],
+    ["formation_pane", 0.69, 0.624, 0.8, 0.734]
+  ],
+  "dTMhUSludko_47820.png": [
+    ["formation_header", 0.026, 0.001, 0.166, 0.069],
+    ["other_modal", 0.021, 0.116, 0.98, 0.909],
+    ["confirmation_panel", 0.242, 0.091, 0.756, 0.906]
+  ],
+  "22Za5QZx360_42492.png": [
+    ["formation_header", 0.026, 0.001, 0.166, 0.069],
+    ["other_modal", 0.263, 0.179, 0.736, 0.802],
+    ["formation_pane", 0.318, 0.861, 0.451, 0.974]
+  ],
+  "E_FrIW9Rc0E_816.png": [
+    ["formation_header", 0.262, 0.007, 0.404, 0.08],
+    ["confirmation_panel", 0.458, 0.146, 0.787, 0.609],
+    ["formation_pane", 0.482, 0.645, 0.611, 0.739]
+  ],
+  "E_FrIW9Rc0E_72.png": [
+    ["formation_header", 0.262, 0.007, 0.404, 0.08],
+    ["formation_pane", 0.375, 0.506, 0.477, 0.604],
+    ["formation_pane", 0.495, 0.506, 0.602, 0.606]
+  ],
+  "_52lR9WmTOE_11988.png": [
+    ["loading_tip_panel", 0.229, 0.117, 0.75, 0.62]
+  ]
+}

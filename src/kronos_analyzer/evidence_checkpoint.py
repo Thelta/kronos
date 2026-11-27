@@ -91,7 +91,12 @@ class MobileEvidenceCheckpoint:
         *,
         mobile_complete: bool = False,
     ) -> None:
-        """Commit one ordered evidence group atomically."""
+        """Commit one ordered evidence group atomically.
+
+        Frames are strictly increasing within a group. A later group may fill
+        frames between earlier ones (the burst post pass adds frames between
+        base frames); re-committing a frame violates the primary key.
+        """
 
         materialized = [dict(record) for record in records]
         with closing(self._connect()) as connection:
@@ -103,9 +108,10 @@ class MobileEvidenceCheckpoint:
                 """
             ).fetchone()
             last = None if metadata[1] is None else int(metadata[1])
+            previous: int | None = None
             for record in materialized:
                 frame_index = int(record["frame_index"])
-                if last is not None and frame_index <= last:
+                if previous is not None and frame_index <= previous:
                     raise ValueError("checkpoint frame indices must be strictly increasing")
                 connection.execute(
                     """
@@ -124,7 +130,8 @@ class MobileEvidenceCheckpoint:
                         _json(record["ocr_provenance"]),
                     ),
                 )
-                last = frame_index
+                previous = frame_index
+                last = frame_index if last is None else max(last, frame_index)
             count = int(metadata[0]) + len(materialized)
             connection.execute(
                 """

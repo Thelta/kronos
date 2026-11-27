@@ -19,7 +19,10 @@ STAR_STATE_LABELS = (
     "blue_3",
     "blue_4",
     "blue_5",
+    # Star-switch crossfade: neither the yellow nor the blue star is readable.
+    "unknown",
 )
+STAR_UNKNOWN_LABEL = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,10 +69,14 @@ class CharacterCardPredictor:
         empty_probabilities = _sigmoid_logits(outputs["empty_logits"], batch_size, "empty")
         assist_probabilities = _sigmoid_logits(outputs["assist_logits"], batch_size, "assist")
         star_logits = np.asarray(outputs["star_state_logits"], dtype=np.float32)
-        if star_logits.shape != (batch_size, len(STAR_STATE_LABELS)):
+        # Models trained without the unknown state emit only the first ten.
+        if star_logits.ndim != 2 or star_logits.shape[0] != batch_size or star_logits.shape[1] not in (
+            len(STAR_STATE_LABELS) - 1,
+            len(STAR_STATE_LABELS),
+        ):
             raise ValueError(
                 "Character ArcFace star-state logits must have shape "
-                f"({batch_size}, {len(STAR_STATE_LABELS)}), got {star_logits.shape}"
+                f"({batch_size}, {len(STAR_STATE_LABELS) - 1} or {len(STAR_STATE_LABELS)}), got {star_logits.shape}"
             )
         if not np.isfinite(star_logits).all():
             raise ValueError("Character ArcFace star-state logits contain non-finite values")
@@ -80,6 +87,14 @@ class CharacterCardPredictor:
             star_state_probabilities=star_state_probabilities,
             assist_probabilities=assist_probabilities,
         )
+
+
+def star_state_color_value(label: str) -> tuple[str | None, int | None]:
+    """("blue", 3) for "blue_3"; (None, None) for the unknown state."""
+    if label == STAR_UNKNOWN_LABEL:
+        return None, None
+    color, value = label.rsplit("_", 1)
+    return color, int(value)
 
 
 def star_state_label(state_index: int) -> str:
@@ -116,5 +131,7 @@ __all__ = [
     "CharacterCardPrediction",
     "CharacterCardPredictor",
     "STAR_STATE_LABELS",
+    "STAR_UNKNOWN_LABEL",
+    "star_state_color_value",
     "star_state_label",
 ]

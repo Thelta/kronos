@@ -13,7 +13,7 @@ from .raid_boss_catalog import resolve_raid_boss
 from .raid_timer_normalization import TimerResolutionRecord, resolve_raid_timers
 
 
-NORMALIZED_ANALYSIS_SCHEMA_VERSION = 9
+NORMALIZED_ANALYSIS_SCHEMA_VERSION = 12
 
 
 def normalize_analysis_database(path: str | Path, *, raid_boss: str) -> Path:
@@ -24,9 +24,9 @@ def normalize_analysis_database(path: str | Path, *, raid_boss: str) -> Path:
     connection = duckdb.connect(str(artifact))
     try:
         version = int(connection.execute("SELECT schema_version FROM analysis_run").fetchone()[0])
-        if version not in {8, 9, 10}:
+        if version != 12:
             raise ValueError(
-                f"Analysis normalization requires schema 8, 9 or 10, found {version}"
+                f"Analysis normalization requires native-state schema 12; regenerate old analysis artifacts;, found {version}"
             )
         _ensure_v9_schema(connection, from_version=version)
         connection.execute(
@@ -86,8 +86,8 @@ def normalize_analysis_database(path: str | Path, *, raid_boss: str) -> Path:
             _insert_timer_records(connection, records)
             _insert_team_segments(connection, summaries)
             # Thumbnail evidence is immutable and lives in independent tables.
-            # Its ordinal link is derived from the normalized segment set, so
-            # recreate it whenever normalization recreates segment rows.
+            # Its roster-overlap link is keyed on the normalized segment set,
+            # so recreate it whenever normalization recreates segment rows.
             tables = {row[0] for row in connection.execute("SHOW TABLES").fetchall()}
             if "thumbnail_analysis" in tables:
                 from .thumbnail_analysis_store import refresh_thumbnail_team_assignments
@@ -189,17 +189,77 @@ def _ensure_v9_schema(connection, *, from_version: int) -> None:
     )
 
 
-def _insert_timer_records(connection, records: tuple[TimerResolutionRecord, ...]) -> None:
-    if not records:
+_TIMER_RESOLUTION_COLUMNS = (
+    ("frame_index", "int64"),
+    ("video_time_ms", "int64"),
+    ("attempt_index", "int32"),
+    ("team_index", "int32"),
+    ("raw_ocr_text", "string"),
+    ("raw_ocr_confidence", "float64"),
+    ("raw_token_text", "string"),
+    ("raw_timer_ms", "int64"),
+    ("candidate_source", "string"),
+    ("validation_status", "string"),
+    ("resolved_timer_text", "string"),
+    ("resolved_timer_ms", "int64"),
+    ("resolution_method", "string"),
+    ("anchor_before_frame_index", "int64"),
+    ("anchor_after_frame_index", "int64"),
+    ("reset_status", "string"),
+)
+
+_TEAM_SEGMENT_COLUMNS = (
+    ("attempt_index", "int32"),
+    ("team_index", "int32"),
+    ("started_frame_index", "int64"),
+    ("ended_frame_index", "int64"),
+    ("started_video_time_ms", "int64"),
+    ("ended_video_time_ms", "int64"),
+    ("result_frame_index", "int64"),
+    ("result_video_time_ms", "int64"),
+    ("result_outcome", "string"),
+    ("result_battle_time_ms", "int64"),
+    ("transition_kind", "string"),
+    ("boundary_evidence_json", "string"),
+    ("roster_json", "string"),
+    ("warnings_json", "string"),
+)
+
+
+def _insert_rows(connection, table: str, columns, rows: list[list]) -> None:
+    """Bulk insert through Arrow.
+
+    DuckDB's ``executemany`` attempts ``import pandas`` for every bound value;
+    without pandas installed each failed import rescans ``sys.path``, which
+    made normalization take tens of seconds for a few thousand rows.
+    """
+
+    if not rows:
         return
-    connection.executemany(
-        """INSERT INTO raid_timer_resolutions (
-            frame_index, video_time_ms, attempt_index, team_index,
-            raw_ocr_text, raw_ocr_confidence, raw_token_text, raw_timer_ms,
-            candidate_source, validation_status, resolved_timer_text,
-            resolved_timer_ms, resolution_method, anchor_before_frame_index,
-            anchor_after_frame_index, reset_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    import pyarrow as pa
+
+    values = list(zip(*rows, strict=True))
+    batch = pa.Table.from_arrays(
+        [
+            pa.array(values[index], type=getattr(pa, type_name)())
+            for index, (_, type_name) in enumerate(columns)
+        ],
+        names=[name for name, _ in columns],
+    )
+    names = ", ".join(name for name, _ in columns)
+    view = f"_{table}_batch"
+    connection.register(view, batch)
+    try:
+        connection.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM {view}")
+    finally:
+        connection.unregister(view)
+
+
+def _insert_timer_records(connection, records: tuple[TimerResolutionRecord, ...]) -> None:
+    _insert_rows(
+        connection,
+        "raid_timer_resolutions",
+        _TIMER_RESOLUTION_COLUMNS,
         [
             [
                 record.frame_index,
@@ -249,11 +309,7 @@ def _insert_team_segments(connection, summaries) -> None:
                     json.dumps(team.warnings or [], ensure_ascii=False),
                 ]
             )
-    if rows:
-        connection.executemany(
-            "INSERT INTO raid_team_segments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            rows,
-        )
+    _insert_rows(connection, "raid_team_segments", _TEAM_SEGMENT_COLUMNS, rows)
 
 
 __all__ = [

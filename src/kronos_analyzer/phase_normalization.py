@@ -15,6 +15,9 @@ from .session_aggregator import (
     SessionSummary,
     TeamSegmentSummary,
     _aggregate_students,
+    _character_select_warnings,
+    _deployed_run,
+    _roster_frame_counts,
     parse_raid_timer_ms,
 )
 
@@ -319,6 +322,10 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
         candidate_lists,
         config=config,
     )
+    candidate_lists, unconfirmed_entries = _suppress_unconfirmed_entry_spikes(
+        candidate_lists,
+        count=config.hp_confirmation_ticks,
+    )
     selected_path = _best_non_increasing_path(candidate_lists)
     ticks: list[RaidTimelineSample] = []
     accepted: int | None = None
@@ -334,7 +341,9 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
         else:
             normalized = accepted
             field_evidence = _boss_hp_evidence(observation)
-            if accepted is None:
+            if position in unconfirmed_entries:
+                status = "rejected_unconfirmed_entry"
+            elif accepted is None:
                 status = "missing"
             elif position in unconfirmed_large_drops:
                 status = "rejected_unconfirmed_large_drop"
@@ -376,6 +385,9 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
     warnings = list(build.warnings or [])
     if not build.roster:
         _add_warning(warnings, "missing_character_select")
+    else:
+        for warning in _character_select_warnings(build.roster):
+            _add_warning(warnings, warning)
     team = TeamSegmentSummary(
         segment_index=index, segment_label=f"team_{index}", identity=None, identity_source=None,
         started_at_frame_index=build.raids[0].frame_index, started_at_video_time_ms=build.raids[0].video_time_ms,
@@ -390,6 +402,7 @@ def _normalize_team(index: int, build: _TeamBuild, config: RaidNormalizationConf
         result_frame_index=build.result.frame_index if build.result else None,
         result_video_time_ms=build.result.video_time_ms if build.result else None,
         entry_hp=entry, exit_hp=exit_hp, total_hp=canonical_total, damage=damage, warnings=warnings,
+        roster_frames=_roster_frame_counts(_deployed_run(build.roster)) if build.roster else None,
     )
     # Stored as dynamic compatibility data; it is intentionally not a public
     # summary field because roster evidence belongs on the team itself.
@@ -447,9 +460,11 @@ def _hp_candidates(
         # ``remaining_hp_increased`` is produced by the stateful reader after
         # it has accepted a truncated value.  Keeping that raw primary is what
         # lets the global path recover the real, higher series.  Other issues
-        # (especially ``total_hp_changed``) say the crop itself is invalid and
-        # must not gain weight merely by appearing on many adjacent frames.
-        if issue not in (None, "remaining_hp_increased"):
+        # say the crop itself is invalid and must not gain weight merely by
+        # appearing on many adjacent frames -- except a tracker-relative
+        # ``total_hp_changed`` whose total matches this team's canonical
+        # total: then the tracker's held total was the stale value.
+        if _issue_rejects_reading(issue, total, canonical_total):
             continue
         # Popups can cover the leading HP digits while leaving unrelated HUD
         # numbers in the crop.  Such parses often look monotonic and confident,
@@ -496,7 +511,7 @@ def _has_rejected_hp_evidence(
         if parsed is None:
             continue
         _, total = parsed
-        if candidate.issue not in (None, "remaining_hp_increased"):
+        if _issue_rejects_reading(candidate.issue, total, canonical_total):
             return True
         if canonical_total is not None and total not in (None, canonical_total):
             return True
@@ -545,6 +560,40 @@ def _suppress_unconfirmed_large_drops(
     return filtered, rejected
 
 
+def _suppress_unconfirmed_entry_spikes(
+    candidate_lists: list[list[_HPCandidate]],
+    *,
+    count: int,
+) -> tuple[list[list[_HPCandidate]], set[int]]:
+    """Drop leading HP readings that the following readings never repeat.
+
+    The first HP frame of a later team can briefly show the boss at full HP
+    before the bar settles on the carried-over value. A monotonic path happily
+    keeps such a frame as entry HP, which turns the whole carried-over
+    remainder into damage. A leading reading is discarded only when the next
+    ``count`` visible readings never repeat it and all agree on one lower
+    value; footage that starts mid-fight (HP still moving) is left alone.
+    """
+    filtered = [list(candidates) for candidates in candidate_lists]
+    rejected: set[int] = set()
+    while True:
+        visible = [position for position, candidates in enumerate(filtered) if candidates]
+        if len(visible) <= count:
+            break
+        first, following = visible[0], visible[1:count + 1]
+        entry = max(candidate.value for candidate in filtered[first])
+        if any(candidate.value == entry for position in following for candidate in filtered[position]):
+            break
+        shared = set.intersection(
+            *({candidate.value for candidate in filtered[position]} for position in following)
+        )
+        if not any(value < entry for value in shared):
+            break
+        filtered[first] = []
+        rejected.add(first)
+    return filtered, rejected
+
+
 def _large_drop_is_confirmed(
     candidate_lists: list[list[_HPCandidate]],
     *,
@@ -563,6 +612,30 @@ def _large_drop_is_confirmed(
         else:
             return False
     return False
+
+
+def _issue_rejects_reading(
+    issue: str | None,
+    total: int | None,
+    canonical_total: int | None,
+) -> bool:
+    """Whether a reader issue disqualifies an HP reading on its own.
+
+    ``total_hp_changed`` only compares against the stateful tracker's held
+    total, which can be stale (a previous team, or a misread transition
+    frame).  It is not disqualifying when the reading's own total equals the
+    team's canonical total; totals that disagree with the canonical total are
+    still rejected by the popup protection in ``_hp_candidates``.
+    """
+    if issue in (None, "remaining_hp_increased"):
+        return False
+    if (
+        issue == "total_hp_changed"
+        and canonical_total is not None
+        and total == canonical_total
+    ):
+        return False
+    return True
 
 
 def _boss_hp_evidence(observation: SceneObservation) -> RaidFieldEvidence | None:
@@ -663,19 +736,54 @@ def _valid_total(total: int | None, remaining: int | None) -> bool:
     return total is not None and total > 0 and (remaining is None or total >= remaining)
 
 
-def _canonical_total(observations: list[SceneObservation], config: RaidNormalizationConfig) -> int | None:
-    valid = [obs.raid.boss_total_hp for obs in observations if obs.raid and _valid_total(obs.raid.boss_total_hp, obs.raid.boss_remaining_hp)]
-    if not valid:
+def _raw_primary_total(observation: SceneObservation) -> int | None:
+    """The total HP this frame's primary OCR actually read, if any."""
+    evidence = _boss_hp_evidence(observation)
+    if evidence is None or evidence.primary is None:
         return None
-    current = valid[0]
-    for start in range(len(valid)):
-        window = valid[start:start + config.total_consensus_window_ticks]
-        counts = Counter(window)
-        candidate, count = counts.most_common(1)[0]
+    parsed = _hp_evidence_value(evidence.primary.value)
+    if parsed is None:
+        return None
+    remaining, total = parsed
+    return total if remaining >= 0 and _valid_total(total, remaining) else None
+
+
+def _consensus_total(values: list[int], config: RaidNormalizationConfig) -> int | None:
+    if not values:
+        return None
+    current = values[0]
+    for start in range(len(values)):
+        window = values[start:start + config.total_consensus_window_ticks]
+        candidate, count = Counter(window).most_common(1)[0]
         if count >= config.total_consensus_count:
             current = candidate
             break
     return current
+
+
+def _canonical_total(observations: list[SceneObservation], config: RaidNormalizationConfig) -> int | None:
+    """The team's total HP.
+
+    The payload's ``boss_total_hp`` is the stateful tracker's *held* total.
+    Its consensus is kept when at least one fresh primary reading in this team
+    shows the same total, because the tracker's hold filters one-off digit
+    garbage well.  When no fresh reading confirms it, the held total is stale
+    (carried from a previous team or from a misread transition frame), and
+    the consensus of the raw primary totals is used instead.  Artifacts
+    without field evidence keep the held consensus.
+    """
+    held = _consensus_total(
+        [
+            obs.raid.boss_total_hp
+            for obs in observations
+            if obs.raid and _valid_total(obs.raid.boss_total_hp, obs.raid.boss_remaining_hp)
+        ],
+        config,
+    )
+    raw = [total for obs in observations if (total := _raw_primary_total(obs)) is not None]
+    if not raw or (held is not None and held in raw):
+        return held
+    return _consensus_total(raw, config)
 
 
 def _sustained_increase(values: list[int | None], position: int, previous: int, count: int) -> bool:

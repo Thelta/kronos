@@ -1,0 +1,39 @@
+{
+  "scenes": {
+    "raid": {
+      "evidence": [["boss_hud", "raid_clock"], ["pause_panel"]],
+      "readers": {"raid_clock": "raid_timer", "skill_card": "raid_skill_card"}
+    },
+    "character_select": {
+      "evidence": [["formation_header"], ["start_skill_panel"], ["squad_info_panel"]],
+      "readers": {"formation_pane": "formation_pane"}
+    }
+  },
+  "panels": {
+    "pause_panel": {
+      "layer": 0,
+      "readers": {},
+      "suspend_scenes": ["raid"]
+    },
+    "start_skill_panel": {
+      "layer": 0,
+      "readers": {"raid_student_portrait": "start_skill_card"},
+      "reader_regions": {"start_skill_card": "start_skill_selection"}
+    },
+    "squad_info_panel": {
+      "layer": 0,
+      "readers": {"raid_student_portrait": "squad_info_portrait"}
+    },
+    "confirmation_panel": {
+      "layer": 1,
+      "readers": {},
+      "suspend_scenes": ["raid"]
+    },
+    "other_modal": {
+      "layer": 0,
+      "readers": {},
+      "suspend_scenes": ["raid"]
+    }
+  },
+  "blockers": ["loading_tip_panel", "battle_select_panel"]
+}

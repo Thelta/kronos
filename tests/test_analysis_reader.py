@@ -55,7 +55,8 @@ def _artifact(
                 skill_card_id VARCHAR, character_id VARCHAR, similarity FLOAT,
                 similarity_margin FLOAT, selected BOOLEAN, x_slot INTEGER,
                 rejection_reason VARCHAR, raised_flag BOOLEAN,
-                raised_offset_ratio FLOAT
+                raised_offset_ratio FLOAT, native_state VARCHAR, state_probabilities FLOAT[5],
+                copy_probability FLOAT, copy_flag BOOLEAN
             )
             """
         )
@@ -80,7 +81,7 @@ def _artifact(
             )
         for detection in detections or []:
             connection.execute(
-                "INSERT INTO skill_detections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO skill_detections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     detection["frame_index"], detection.get("detection_index", 0),
                     10.0, 20.0, 30.0, 40.0, 0.95, 0, "card",
@@ -89,6 +90,7 @@ def _artifact(
                     detection.get("selected", True), detection.get("x_slot", 0),
                     None, detection.get("raised_flag", False),
                     0.25 if detection.get("raised_flag", False) else None,
+                    "normal", [0.6, 0.1, 0.1, 0.1, 0.1], 0.8, True,
                 ],
             )
     finally:
@@ -181,7 +183,7 @@ class AnalysisReaderTests(unittest.TestCase):
         event = _raid(20, 2000)
         event["diagnostics"] = _v7_raid_diagnostics()
         with tempfile.TemporaryDirectory() as directory:
-            path = _artifact(directory, version=7, events=[event])
+            path = _artifact(directory, version=12, events=[event])
             loaded = load_video_analysis(path)
 
         observation = loaded.observations[0]
@@ -200,7 +202,7 @@ class AnalysisReaderTests(unittest.TestCase):
         cost["selected_source"] = "classifier"
         event["diagnostics"] = diagnostics
         with tempfile.TemporaryDirectory() as directory:
-            path = _artifact(directory, version=8, events=[event])
+            path = _artifact(directory, version=12, events=[event])
             loaded = load_video_analysis(path)
         assert loaded.observations[0].raid_field_evidence is not None
         self.assertEqual(
@@ -226,10 +228,10 @@ class AnalysisReaderTests(unittest.TestCase):
             for index in range(3)
         ]
         with tempfile.TemporaryDirectory() as directory:
-            path = _artifact(directory, version=6, events=events, detections=detections)
+            path = _artifact(directory, version=12, events=events, detections=detections)
             loaded = load_video_analysis(path)
             raid = next(observation.raid for observation in loaded.observations if observation.scene == "raid")
-            self.assertEqual(loaded.schema_version, 6)
+            self.assertEqual(loaded.schema_version, 12)
             self.assertEqual(loaded.source_video_path, "video.mp4")
             self.assertEqual(len(loaded.observations), 5)
             self.assertEqual(
@@ -249,6 +251,23 @@ class AnalysisReaderTests(unittest.TestCase):
             self.assertEqual(summaries[0].ranking_point, 123456)
             self.assertEqual(summaries[0].result_battle_time_ms, 42_000)
 
+    def test_card_luma_is_loaded_when_stored_and_none_in_older_analyses(self) -> None:
+        import duckdb
+
+        detections = [{"frame_index": 20, "detection_index": index, "x_slot": index} for index in range(3)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = _artifact(directory, version=12, events=[_raid(20, 2000)], detections=detections)
+            older = next(o.raid for o in load_video_analysis(path).observations if o.scene == "raid")
+            connection = duckdb.connect(str(path))
+            try:
+                connection.execute("ALTER TABLE skill_detections ADD COLUMN card_luma FLOAT")
+                connection.execute("UPDATE skill_detections SET card_luma = 100 + 50 * detection_index")
+            finally:
+                connection.close()
+            current = next(o.raid for o in load_video_analysis(path).observations if o.scene == "raid")
+        self.assertEqual([skill.card_luma for skill in older.skills], [None, None, None])
+        self.assertEqual([skill.card_luma for skill in current.skills], [100.0, 150.0, 200.0])
+
     def test_v4_is_rejected_as_unsupported_with_artifact_context(self) -> None:
         events = [
             _raid(10, 1000),
@@ -262,7 +281,7 @@ class AnalysisReaderTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = _artifact(directory, version=4, events=events)
-            with self.assertRaisesRegex(ValueError, r"video\.analysis\.duckdb uses unsupported schema version 4; supported versions are \[5, 6, 7, 8, 9, 10\]"):
+            with self.assertRaisesRegex(ValueError, r"video\.analysis\.duckdb uses unsupported schema version 4; supported versions are \[12]"):
                 load_video_analysis(path)
 
     def test_splits_restarts_and_retains_incomplete_tail(self) -> None:
@@ -279,7 +298,7 @@ class AnalysisReaderTests(unittest.TestCase):
             _raid(90, 9000),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            path = _artifact(directory, version=5, events=events)
+            path = _artifact(directory, version=12, events=events)
             with patch("kronos_analyzer.session_aggregator._load_student_names", return_value=[]):
                 summaries = aggregate_video_attempts(path)
             # Defeat completes only its team; the following victory closes the
@@ -300,7 +319,7 @@ class AnalysisReaderTests(unittest.TestCase):
             _v5_result(22, 2400, outcome="victory", ranking_point=20, battle_time_ms=200),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            path = _artifact(directory, version=5, events=events)
+            path = _artifact(directory, version=12, events=events)
             summary = aggregate_video_attempts(path)[0]
             self.assertEqual(summary.result_outcome, "unknown")
             self.assertEqual(summary.ranking_point, 20)
@@ -322,7 +341,7 @@ class AnalysisReaderTests(unittest.TestCase):
             _v5_result(22, 2400, outcome="victory", ranking_point=53129913, battle_time_ms=121866),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            path = _artifact(directory, version=5, events=events)
+            path = _artifact(directory, version=12, events=events)
             summary = aggregate_video_attempts(path)[0]
             self.assertEqual(summary.result_outcome, "victory")
             self.assertEqual(summary.ranking_point, 53129913)
@@ -338,14 +357,14 @@ class AnalysisReaderTests(unittest.TestCase):
                 load_video_analysis(unsupported)
 
         with tempfile.TemporaryDirectory() as directory:
-            missing_metadata = _artifact(directory, version=5, events=[], metadata_rows=0)
+            missing_metadata = _artifact(directory, version=12, events=[], metadata_rows=0)
             with self.assertRaisesRegex(ValueError, "exactly one analysis_run"):
                 load_video_analysis(missing_metadata)
 
         with tempfile.TemporaryDirectory() as directory:
             malformed = _artifact(
                 directory,
-                version=5,
+                version=12,
                 events=[{"frame_index": 1, "video_time_ms": 0, "scene": "raid", "payload": "{"}],
             )
             with self.assertRaisesRegex(ValueError, "invalid JSON payload"):
@@ -354,7 +373,7 @@ class AnalysisReaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             invalid_outcome = _artifact(
                 directory,
-                version=5,
+                version=12,
                 events=[
                     _raid(1, 0),
                     _v5_result(2, 200, outcome="celebration"),

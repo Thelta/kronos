@@ -32,6 +32,7 @@ def build_character_select_diagnostics(
     dump: OCRDump,
     *,
     star_results: Sequence[Any],
+    squad_selection: Any = None,
 ) -> dict[str, Any]:
     from .character_select import find_boundary_anchors
     from .config import CHARACTER_SELECT_CONFIG
@@ -51,6 +52,8 @@ def build_character_select_diagnostics(
             "bottom": line_reference(dump.lines, bottom),
         },
         "star_values": [asdict(result) for result in star_results],
+        # Selected 部隊 tab with the per-tab brightness it was decided from.
+        "squad_tab": asdict(squad_selection) if squad_selection is not None else None,
     }
 
 

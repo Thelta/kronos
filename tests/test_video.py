@@ -52,6 +52,12 @@ class FakeTorchTensor:
     def cpu(self):
         return self
 
+    def flip(self, dim):
+        return FakeTorchTensor(np.flip(self._array, dim))
+
+    def contiguous(self):
+        return FakeTorchTensor(np.ascontiguousarray(self._array))
+
     def numpy(self):
         return self._array
 
@@ -463,14 +469,12 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertIn("raid_pause", detection.matched_keywords)
         self.assertIn("selected=raid_pause", format_scene_detection_reason(detection))
 
-    def test_character_select_confirmation_dialog_is_skipped(self) -> None:
+    def test_character_select_confirmation_dialog_keeps_scene(self) -> None:
         detection = detect_scene_details(make_dump("総力戦編成 OK キャンセル"))
 
-        self.assertIsNone(detection.scene)
-        self.assertEqual(
-            detection.failure_reason,
-            "character_select_confirmation_dialog",
-        )
+        self.assertEqual(detection.scene, "character_select")
+        self.assertIsNone(detection.failure_reason)
+        self.assertEqual(detection.overlay, "generic_dialog")
 
     def test_detect_scene_details_detects_victory_and_defeat_results(self) -> None:
         victory = detect_scene_details(make_dump("Battle Complete"))
@@ -709,7 +713,7 @@ class VideoPipelineTests(unittest.TestCase):
             ).fetchall()
             connection.close()
             self.assertEqual(detection_count, 0)
-            self.assertEqual(schema_version, 10)
+            self.assertEqual(schema_version, 12)
             self.assertEqual(battle_cost_artifact["model_sha256"], "battle-cost-hash")
             self.assertEqual(event_frames, [(0,), (2,)])
             database = VideoAnalysisDatabase(result.analysis_path)
@@ -966,6 +970,8 @@ class VideoPipelineTests(unittest.TestCase):
                         class_name="portrait",
                         empty_probability=0.1,
                         empty_flag=False,
+                        native_state="normal", state_probabilities=(0.9, 0., 0., 0., 0.1),
+                        copy_probability=0., copy_flag=False,
                         skill_card_id="Skill_A",
                         character_id="Character_A",
                         similarity=0.8,
@@ -1080,6 +1086,18 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(result.resolved_event_count, 3)
         self.assertEqual(result.sampled_frame_count, 3)
         self.assertEqual(engine.calls[0], ("run", "raid.frame_000000.png"))
+
+
+def test_torchcodec_tensor_to_bgr_reverses_channels_contiguously() -> None:
+    import numpy as np
+    import torch
+
+    from kronos_analyzer.video import _torchcodec_tensor_to_bgr
+
+    rgb = torch.arange(4 * 5 * 3, dtype=torch.uint8).reshape(4, 5, 3)
+    bgr = _torchcodec_tensor_to_bgr(rgb)
+    assert bgr.flags["C_CONTIGUOUS"]
+    assert np.array_equal(bgr, rgb.numpy()[..., ::-1])
 
 
 if __name__ == "__main__":

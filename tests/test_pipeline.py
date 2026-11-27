@@ -202,6 +202,31 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(metrics["all"]["retrieval_top1"], 0.0)
         self.assertEqual(metrics["all"]["retrieval_top3"], 1.0)
 
+        row.identity_only = True
+        row.star_value = None
+        row.star_color = None
+        with patch("kronos_train.pipeline.embed_canonical_gallery_tensor_store",
+                   return_value=(records, embeddings, {"A": 4, "B": 1})):
+            identity_metrics = evaluate_retrieval_against_canonical(
+                model=Model(), config=TrainConfig(), query_loader=[batch],
+                canonical_gallery=gallery, device=torch.device("cpu"))
+        self.assertEqual(identity_metrics["all"]["retrieval_top3"], 1.0)
+        self.assertIsNone(identity_metrics["all"]["star_accuracy"])
+        self.assertIsNone(identity_metrics["all"]["assist_accuracy"])
+        row.identity_only = False
+        row.stars_only = True
+        row.star_value = 3
+        row.star_color = "yellow"
+        with patch("kronos_train.pipeline.embed_canonical_gallery_tensor_store",
+                   return_value=(records, embeddings, {"A": 4, "B": 1})):
+            star_metrics = evaluate_retrieval_against_canonical(
+                model=Model(), config=TrainConfig(), query_loader=[batch],
+                canonical_gallery=gallery, device=torch.device("cpu"))
+        self.assertIsNone(star_metrics["all"]["retrieval_top1"])
+        self.assertIsNone(star_metrics["all"]["assist_accuracy"])
+        self.assertEqual(star_metrics["all"]["star_accuracy"], 1.0)
+
+
     def test_training_uses_configured_canonical_webdataset_gallery(self) -> None:
         config = TrainConfig()
         config.data.manifest_path = "D:/fake/portrait_cls/manifest.jsonl"

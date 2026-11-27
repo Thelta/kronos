@@ -1,0 +1,47 @@
+{
+  "fuzzy_min_score": 80,
+  "notification": {
+    "scene": "raid_notification",
+    "contains": ["通知"]
+  },
+  "scenes": {
+    "character_select": ["総力戦編成", "開始スキル", "部隊2", "プリセット"],
+    "raid": ["BATTLE BOSS", "COST", "AUTO"],
+    "result": ["Battle Complete", "Ranking Point", "DEFEAT", "戦闘時間"]
+  },
+  "pause": {
+    "scene": "raid_pause",
+    "requires": "raid",
+    "keyword": "PAUSE"
+  },
+  "blockers": [
+    {
+      "name": "loading_tip",
+      "comment": "Loading/Tip screens embed a miniature battle screenshot (BATTLE BOSS, example HP).",
+      "line_prefixes": ["TIP"]
+    },
+    {
+      "name": "battle_select",
+      "comment": "Battle Select menu and its 'raid already running' dialog (ギブアップ / 再入場).",
+      "keywords": ["Battle Select"],
+      "co_occurring": [["再入場", "ギブアップ"]]
+    }
+  ],
+  "dialog": {
+    "button_texts": ["OK", "キャンセル"],
+    "default_kind": "generic_dialog",
+    "close_texts": ["X", "×"],
+    "kinds": [
+      {
+        "name": "start_skill_popup",
+        "markers": ["選択されたスキルカード"],
+        "titles": ["開始スキル"]
+      },
+      {
+        "name": "support_request",
+        "markers": ["助っ人を依頼"],
+        "titles": ["助っ人依頼"]
+      }
+    ]
+  }
+}

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import logging
 from pathlib import Path
 import time
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal, Sequence
 
-from .character_select import extract_students
+from .character_select import detect_selected_squad_in_dump, extract_students
 from .battle_cost_recognition import BattleCostModelLayer
-from .config import CHARACTER_SELECT_CONFIG
+from .config import BURST_SAMPLING_CONFIG, CHARACTER_SELECT_CONFIG, BurstSamplingConfig
 from .ocr_engine import OCRFrameTensor, OCREngine, OCRModelPreset
 from .raid import extract_raid_fields
 from .analysis_store import VideoAnalysisStore
@@ -35,6 +35,14 @@ ANALYSIS_FRAME_INTERVAL_MS = int(round(1000 / ANALYSIS_FPS))
 ANALYSIS_FRAME_SIZE = (1080, 1920)
 
 
+@dataclass(frozen=True, slots=True)
+class FrameSignals:
+    """Per-frame dim signals the decoder reads in its one host sync per batch."""
+
+    auto_goldness: float | None
+    hud_luma: float | None
+
+
 @dataclass(frozen=True)
 class VideoFrame:
     frame_index: int
@@ -42,6 +50,9 @@ class VideoFrame:
     image_name: str
     image_array: Any | None = None
     rgb_tensor: Any | None = field(default=None, repr=False, compare=False)
+    luma: float | None = None
+    # Set only when the caller passed signal readers to ``iter_frames``.
+    signals: FrameSignals | None = None
     _image_loader: Callable[[], Any] | None = field(
         default=None,
         repr=False,
@@ -104,44 +115,86 @@ class TorchCodecVideoSource:
         self._num_ffmpeg_threads = num_ffmpeg_threads
         self._target_size = tuple(int(dimension) for dimension in target_size)
 
-    def iter_frames(self, video_path: Path) -> Iterator[VideoFrame]:
+    # The offline analyzer may ask for a sparse, sorted subset of frames.
+    supports_frame_selection = True
+    # ...and may hand over its AUTO/HUD readers so their reads join the batch sync.
+    supports_frame_signals = True
+
+    def iter_frames(
+        self,
+        video_path: Path,
+        frame_indices: Sequence[int] | None = None,
+        *,
+        auto_button_config: Any | None = None,
+        hud_tracker: Any | None = None,
+    ) -> Iterator[VideoFrame]:
+        """Yield every frame, or only ``frame_indices`` (in ascending order).
+
+        With ``auto_button_config`` and ``hud_tracker``, each frame also carries
+        ``signals``. The tracker is then advanced here, in frame order, on the
+        decode thread; the caller must not read frames with it as well.
+        """
+
         if not video_path.is_file():
             raise FileNotFoundError(f"Video input not found: {video_path}")
 
         decoder = self._create_decoder(video_path)
         frame_count = len(decoder)
         logger.info(
-            "Opened video %s with TorchCodec: device=%s, frames=%d, decode_batch_size=%d",
+            "Opened video %s with TorchCodec: device=%s, frames=%d, decode_batch_size=%d, selected=%s",
             video_path,
             self._device,
             frame_count,
             self._decode_batch_size,
+            "all" if frame_indices is None else len(frame_indices),
         )
 
         decoded_count = 0
-        for start in range(0, frame_count, self._decode_batch_size):
-            stop = min(start + self._decode_batch_size, frame_count)
-            batch = decoder.get_frames_in_range(start, stop)
-            if len(batch) != stop - start:
+        if frame_indices is None:
+            chunks = (
+                list(range(start, min(start + self._decode_batch_size, frame_count)))
+                for start in range(0, frame_count, self._decode_batch_size)
+            )
+        else:
+            selected = sorted({index for index in frame_indices if 0 <= index < frame_count})
+            chunks = (
+                selected[start : start + self._decode_batch_size]
+                for start in range(0, len(selected), self._decode_batch_size)
+            )
+        for chunk in chunks:
+            if frame_indices is None:
+                batch = decoder.get_frames_in_range(chunk[0], chunk[-1] + 1)
+            else:
+                batch = decoder.get_frames_at(chunk)
+            if len(batch) != len(chunk):
                 raise ValueError(
-                    f"TorchCodec returned {len(batch)} frames for requested range [{start}, {stop}) "
-                    f"in {video_path}"
+                    f"TorchCodec returned {len(batch)} frames for {len(chunk)} requested "
+                    f"from frame {chunk[0]} in {video_path}"
                 )
-            for offset in range(len(batch)):
-                frame_index = start + offset
-                video_time_ms = _seconds_to_ms(batch.pts_seconds[offset])
-                frame_tensor = _resize_video_frame_tensor(
-                    batch.data[offset],
-                    self._target_size,
-                )
-                decoded_count += 1
-                yield VideoFrame(
+            frames = [
+                VideoFrame(
                     frame_index=frame_index,
-                    video_time_ms=video_time_ms,
+                    video_time_ms=_seconds_to_ms(batch.pts_seconds[offset]),
                     image_name=f"{video_path.stem}.frame_{frame_index:06d}.png",
                     rgb_tensor=frame_tensor,
                     _image_loader=lambda tensor=frame_tensor: _torchcodec_tensor_to_bgr(tensor),
                 )
+                for offset, frame_index in enumerate(chunk)
+                for frame_tensor in (
+                    _resize_video_frame_tensor(batch.data[offset], self._target_size),
+                )
+            ]
+            # One device sync per batch; the base pass records every frame's luma
+            # (and, with readers, its AUTO goldness and HUD patch).
+            if auto_button_config is not None and hud_tracker is not None:
+                lumas, signals = _batch_luma_and_signals(
+                    batch.data, frames, auto_button_config, hud_tracker
+                )
+            else:
+                lumas, signals = _batch_luma(batch.data, len(batch)), [None] * len(frames)
+            for frame, luma, frame_signals in zip(frames, lumas, signals, strict=True):
+                decoded_count += 1
+                yield replace(frame, luma=luma, signals=frame_signals)
         logger.info("Decoded %d frames from %s", decoded_count, video_path.name)
 
     def _create_decoder(self, video_path: Path) -> Any:
@@ -193,8 +246,91 @@ def create_video_source(device: str = "auto") -> TorchCodecVideoSource:
     return TorchCodecVideoSource(device=device)
 
 
+def _batch_luma(data: Any, count: int) -> list[float | None]:
+    """Mean Rec.601 luma per NHWC RGB frame, on a strided pixel subsample."""
+
+    try:
+        import torch
+    except ImportError:
+        return [None] * count
+    if not isinstance(data, torch.Tensor) or data.ndim != 4 or data.shape[-1] < 3:
+        return [None] * count
+    return [float(value) for value in _batch_luma_tensor(data).tolist()]
+
+
+def _batch_luma_tensor(data: Any) -> Any:
+    import torch
+
+    from .hud_anchor import luma_weights
+
+    sample = data[:, ::4, ::4, :3].to(dtype=torch.float32)
+    return (sample * luma_weights(data.device)).sum(dim=-1).mean(dim=(1, 2))
+
+
+def _batch_luma_and_signals(
+    data: Any,
+    frames: Sequence[VideoFrame],
+    auto_button_config: Any,
+    hud_tracker: Any,
+) -> tuple[list[float | None], list[FrameSignals]]:
+    """Luma, AUTO goldness and HUD patches for one batch, read back in one sync.
+
+    AUTO and HUD are read with one set of device ops for the whole batch
+    (``tensor_auto_goldness_values``, ``tensor_luma_regions``), equal bit for
+    bit to the per-frame readers (``frame_auto_goldness``,
+    ``HudAnchorTracker.read``). HUD patches are cut at the tracker's box as of
+    the batch start, and the tracker re-reads any frame for which that box is stale.
+    """
+
+    import torch
+
+    from .burst_sampling import tensor_auto_goldness_values
+    from .hud_anchor import tensor_luma_regions
+
+    if not isinstance(data, torch.Tensor) or data.ndim != 4 or data.shape[-1] < 3:
+        # No luma means the caller records nothing for these frames, as before.
+        return [None] * len(frames), [None] * len(frames)
+    tensors = [frame.rgb_tensor for frame in frames]
+    parts = [_batch_luma_tensor(data)]
+    auto_values = tensor_auto_goldness_values(tensors, auto_button_config)
+    if auto_values is not None:
+        parts.append(auto_values)
+    hud_box = hud_tracker.box
+    patch_shape = None
+    if hud_box is not None:
+        x, y, width, height = hud_box
+        patches = tensor_luma_regions(tensors, x, y, x + width, y + height)
+        patch_shape = tuple(patches.shape[1:])
+        parts.append(patches.reshape(-1))
+    host = torch.cat([part.to(device=data.device) for part in parts]).cpu().numpy()
+
+    count = len(frames)
+    lumas = [float(value) for value in host[:count]]
+    offset = count
+    if auto_values is not None:
+        auto_goldness = [float(value) for value in host[offset : offset + count]]
+        offset += count
+    else:
+        auto_goldness = [None] * count
+    hud_patches = (
+        host[offset:].reshape((count, *patch_shape)) if patch_shape is not None else [None] * count
+    )
+    signals = [
+        FrameSignals(
+            auto_goldness=auto_goldness[index],
+            hud_luma=hud_tracker.read(frame, patch=hud_patches[index], patch_box=hud_box),
+        )
+        for index, frame in enumerate(frames)
+    ]
+    return lumas, signals
+
+
 def _resize_video_frame_tensor(frame_tensor: Any, size: tuple[int, int]) -> Any:
-    """Fit into the analysis canvas without stretching or cropping the image."""
+    """Fit into the analysis canvas without stretching or cropping the image.
+
+    Frames are resized one at a time: a batched resize launches fewer kernels
+    but its float intermediate no longer fits in L2, and costs more GPU time.
+    """
 
     if tuple(int(value) for value in frame_tensor.shape[:2]) == size:
         return frame_tensor
@@ -219,8 +355,10 @@ def _resize_video_frame_tensor(frame_tensor: Any, size: tuple[int, int]) -> Any:
         antialias=True,
     )
     pad_height, pad_width = size[0] - fitted_size[0], size[1] - fitted_size[1]
-    resized = functional.pad(resized, (pad_width // 2, pad_width - pad_width // 2,
-                                      pad_height // 2, pad_height - pad_height // 2))
+    if pad_height or pad_width:
+        # Zero padding would only copy the whole frame.
+        resized = functional.pad(resized, (pad_width // 2, pad_width - pad_width // 2,
+                                          pad_height // 2, pad_height - pad_height // 2))
     return (
         resized.round_()
         .clamp_(0, 255)
@@ -245,6 +383,7 @@ def analyze_video(
     raid_boss: str = "Decagrammaton: Binah",
     video_source: TorchCodecVideoSource | None = None,
     pipeline_profile_path: Path | None = None,
+    burst_sampling: BurstSamplingConfig | None = BURST_SAMPLING_CONFIG,
 ) -> VideoAnalysisResult:
     from .raid_boss_catalog import resolve_raid_boss
 
@@ -263,6 +402,7 @@ def analyze_video(
             else None
         ),
         raid_boss=boss.label,
+        burst_sampling=burst_sampling,
     )
     from .cost_gauge_tracker import CostGaugeTracker
 
@@ -299,6 +439,7 @@ def analyze_video(
             raid_skill_arcface_batch_size=raid_skill_arcface_batch_size,
             timer_ctc_policy=timer_ctc_policy,
             pipeline_profiler=pipeline_profiler,
+            burst_sampling=burst_sampling,
         )
         with profile_span(
             pipeline_profiler,
@@ -523,8 +664,12 @@ def build_scene_observation(
         return None
 
     if scene in {"character_select", "result"} and raid_tracker is not None:
-        if raid_tracker.cost_gauge_tracker is not None:
-            raid_tracker.cost_gauge_tracker.reset()
+        # Authoritative non-raid boundary: forget held HP/timer/cost state (and
+        # the cost gauge lock) so a stale total from a previous team or a
+        # misread transition frame cannot carry into the next team.  This is
+        # the reduce-side twin of the prepare tracker's reset in the offline
+        # pipeline.
+        raid_tracker.reset_scene_epoch()
 
     if scene == "character_select":
         students, star_results = extract_students(
@@ -536,17 +681,21 @@ def build_scene_observation(
             config=CHARACTER_SELECT_CONFIG,
             model_preset=model_preset,
         )
+        squad = detect_selected_squad_in_dump(dump, image_array, CHARACTER_SELECT_CONFIG)
         if diagnostic_sink is not None:
             from .analysis_diagnostics import build_character_select_diagnostics
 
             diagnostic_sink.update(
-                build_character_select_diagnostics(dump, star_results=star_results)
+                build_character_select_diagnostics(
+                    dump, star_results=star_results, squad_selection=squad
+                )
             )
         return SceneObservation(
             frame_index=frame_index,
             video_time_ms=video_time_ms,
             scene="character_select",
             students=students,
+            selected_squad=squad.selected_squad,
         )
 
     if scene == "raid":
@@ -642,9 +791,12 @@ def build_video_analysis_event(
     if observation.scene == "character_select":
         payload: dict[str, Any] | None = {
             "students": [asdict(student) for student in observation.students or []],
+            "selected_squad": observation.selected_squad,
         }
     elif observation.scene == "raid":
         payload = asdict(observation.raid) if observation.raid is not None else None
+        if payload is not None:
+            payload["skills"] = [skill.to_dict() for skill in observation.raid.skills]
     elif observation.scene == "raid_pause":
         payload = {"paused": True}
     elif observation.scene == "raid_notification":
@@ -675,13 +827,14 @@ def _torchcodec_tensor_to_bgr(tensor: Any) -> Any:
     """Materialize one NHWC TorchCodec RGB tensor as a contiguous BGR image."""
     import numpy as np
 
-    image_rgb = tensor.detach().cpu().numpy()
-    if image_rgb.ndim != 3 or image_rgb.shape[-1] != 3:
+    if len(tensor.shape) != 3 or tensor.shape[-1] != 3:
         raise ValueError(
             "TorchCodec must return an NHWC RGB frame with three channels; "
-            f"got shape {image_rgb.shape}"
+            f"got shape {tuple(tensor.shape)}"
         )
-    return np.ascontiguousarray(image_rgb[..., ::-1])
+    # Reorder channels on the device: a contiguous transfer is ~14x faster
+    # than reversing a strided host array after the copy.
+    return np.ascontiguousarray(tensor.detach().flip(-1).contiguous().cpu().numpy())
 
 
 def _elapsed_ms(started: float) -> float:

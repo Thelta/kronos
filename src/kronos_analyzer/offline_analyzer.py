@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 import gc
@@ -11,7 +12,7 @@ from pathlib import Path
 from collections import deque
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from .evidence_checkpoint import (
     AsyncCheckpointWriter,
@@ -35,6 +36,17 @@ from .pipeline_profiler import (
     profile_span,
     run_profiled_executor,
 )
+from .burst_sampling import (
+    BaseFrame,
+    LumaSample,
+    frame_auto_goldness,
+    frame_luma,
+    load_auto_button_config,
+    plan_burst_frames,
+    valid_timer_readings,
+)
+from .config import BurstSamplingConfig
+from .hud_anchor import HudAnchorTracker
 from .raid import bounds_from_box, find_timer_line
 from .raid_skill_postprocessing import select_stable_raid_skill_x_slots
 from .raid_timer_normalization import resolve_raid_timers
@@ -61,7 +73,7 @@ DECODE_QUEUE_SIZE = 8
 MOBILE_OUTPUT_QUEUE_SIZE = 2
 FRAME_PLAN_QUEUE_SIZE = 16
 MODEL_RESULT_QUEUE_SIZE = 32
-COST_BATCH_SIZE = 16
+COST_BATCH_SIZE = 8
 SKILL_YOLO_BATCH_SIZE = 8
 SKILL_ARCFACE_BATCH_SIZE = 32
 SKILL_ENVELOPE_QUEUE_SIZE = 4
@@ -103,6 +115,7 @@ class _Frame:
     dump: OCRDump | None = None
     detection: Any = None
     ocr_provenance: dict[str, Any] | None = None
+    sampling_reason: str = "base"
 
 
 @dataclass(slots=True)
@@ -110,6 +123,7 @@ class _DecodedFrame:
     source: Any
     image: Any
     lease: "_FrameResidencyLease"
+    sampling_reason: str = "base"
 
 
 @dataclass(slots=True)
@@ -160,12 +174,15 @@ class _FramePlan:
 class _CostFrameWork:
     key: MessageKey
     payload: Any | None
+    # A result from an earlier pass over the same frame; skips inference.
+    cached: "_ModelResult | None" = None
 
 
 @dataclass(frozen=True, slots=True)
 class _SkillFrameWork:
     key: MessageKey
     payload: Any | None
+    cached: "_ModelResult | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +328,12 @@ class _SingleOwnerModelExecutor:
                     release_sessions()
                 elif callable(release_session):
                     release_session()
+            else:
+                # Keep the session loaded for a later pass, whose owner runs
+                # on a different thread and must be able to claim it.
+                release_owner = getattr(model, "release_runtime_owner", None)
+                if callable(release_owner):
+                    release_owner()
         finally:
             del self._local.model
             del model
@@ -594,6 +617,12 @@ class _ReducedEvidence:
     detections: tuple[Any, ...]
 
 
+def _ocr_postprocess_checkpoint_policy(engine: Any) -> dict[str, str]:
+    """Separate experimental detector evidence from existing default caches."""
+    mode = getattr(getattr(engine, "config", None), "det_postprocess", "rapidocr")
+    return {"ocr_det_postprocess": mode} if mode != "rapidocr" else {}
+
+
 def analyze_offline_core(
     *,
     video_path: Path,
@@ -607,6 +636,7 @@ def analyze_offline_core(
     raid_skill_arcface_batch_size: int = 32,
     timer_ctc_policy: str = "shadow",
     pipeline_profiler: PipelineProfiler | None = None,
+    burst_sampling: BurstSamplingConfig | None = None,
 ) -> Any:
     """Run mobile evidence, batched models, and final ordered reduction."""
 
@@ -635,13 +665,53 @@ def analyze_offline_core(
                     "analysis_frame_interval_ms": analysis_frame_interval_ms,
                     "mobile_ocr_batch_size": mobile_ocr_batch_size,
                     "mobile_ocr_pipeline_version": 6,
+                    **_ocr_postprocess_checkpoint_policy(engine),
                     "frame_geometry": "aspect_fit_1920x1080_v1",
+                    **(
+                        {"burst_sampling": asdict(burst_sampling)}
+                        if burst_sampling is not None and burst_sampling.enabled
+                        else {}
+                    ),
                 }
             ),
         ),
     )
     timer_arena = TimerCropArena(checkpoint_dir)
     mobile_timer_candidates: dict[MessageKey, Any] = {}
+    post_pass = burst_sampling is not None and burst_sampling.enabled
+    store_luma = getattr(analysis_store, "record_frame_luma", None)
+    luma_samples: list[LumaSample] = []
+
+    def record_luma(
+        frame_index: int,
+        video_time_ms: int,
+        luma: float,
+        *,
+        auto_goldness: float | None = None,
+        hud_luma: float | None = None,
+    ) -> None:
+        if post_pass:
+            luma_samples.append(LumaSample(frame_index, video_time_ms, luma, hud_luma))
+        if store_luma is not None:
+            store_luma(frame_index, video_time_ms, luma, auto_goldness=auto_goldness, hud_luma=hud_luma)
+
+    pass_options = dict(
+        video_path=video_path,
+        video_source=video_source,
+        stream_id=stream_id,
+        interval_ms=analysis_frame_interval_ms,
+        engine=engine,
+        checkpoint=checkpoint,
+        raid_tracker=raid_tracker,
+        timer_arena=timer_arena,
+        mobile_ocr_batch_size=mobile_ocr_batch_size,
+        raid_skill_yolo_batch_size=raid_skill_yolo_batch_size,
+        raid_skill_arcface_batch_size=raid_skill_arcface_batch_size,
+        timer_ctc_policy=timer_ctc_policy,
+        timer_ctc_evidence=mobile_timer_candidates,
+        pipeline_profiler=pipeline_profiler,
+    )
+    model_results: dict[MessageKey, tuple[_ModelResult, _ModelResult]] = {}
     with profile_span(pipeline_profiler, "phase", "mobile"):
         (
             frames,
@@ -650,21 +720,55 @@ def analyze_offline_core(
             reduced_by_key,
             skill_count,
         ) = _run_or_restore_mobile_pass(
-            video_path,
-            video_source,
-            stream_id=stream_id,
-            interval_ms=analysis_frame_interval_ms,
+            **pass_options,
+            luma_sink=record_luma if post_pass or store_luma is not None else None,
+            model_results=model_results if post_pass else None,
+            # A post pass reuses the loaded models; the checkpoint may hold
+            # its frames from an interrupted earlier run.
+            release_models=not post_pass,
+            refine_timers=not post_pass,
+            allow_unsampled_checkpoint=post_pass,
+        )
+    if post_pass:
+        assert burst_sampling is not None
+        with profile_span(pipeline_profiler, "phase", "burst_plan"):
+            plan = _plan_post_pass(
+                frames,
+                provisional_observations,
+                luma_samples,
+                timer_max_ms=raid_tracker.timer_max_ms,
+                config=burst_sampling,
+            )
+        del luma_samples
+        if plan.frame_indices:
+            (
+                frames,
+                _burst_decoded,
+                provisional_observations,
+                reduced_by_key,
+                skill_count,
+            ) = _run_burst_post_pass(
+                pass_options,
+                base_selection={
+                    frame.frame_index: frame.sampling_reason for frame in frames
+                },
+                burst_indices=plan.frame_indices,
+                model_results=model_results,
+                reusable_reduced=reduced_by_key,
+                pipeline_profiler=pipeline_profiler,
+            )
+        _refine_mobile_timers(
+            provisional_observations,
             engine=engine,
-            checkpoint=checkpoint,
             raid_tracker=raid_tracker,
             timer_arena=timer_arena,
-            mobile_ocr_batch_size=mobile_ocr_batch_size,
-            raid_skill_yolo_batch_size=raid_skill_yolo_batch_size,
-            raid_skill_arcface_batch_size=raid_skill_arcface_batch_size,
             timer_ctc_policy=timer_ctc_policy,
             timer_ctc_evidence=mobile_timer_candidates,
             pipeline_profiler=pipeline_profiler,
         )
+        _unload_mobile_ocr(engine)
+        _log_burst_scenes(frames)
+    del model_results
     _release_torch_cuda_cache("after_mobile")
 
     accepted_timer_ctc = {
@@ -739,6 +843,163 @@ def analyze_offline_core(
     )
 
 
+class _BurstOCRHandoff:
+    """Live handoff of burst-frame OCR records from the OCR thread.
+
+    The dependency is one-way: the OCR thread only publishes, and the ordered
+    pass only waits. Every planned frame ends in a result or an error, so a
+    crashed or short OCR stream fails the ordered pass instead of hanging it.
+    ``stop`` is the reverse signal: the ordered pass failed, stop decoding.
+    """
+
+    def __init__(self, frame_indices: Iterable[int]):
+        self._futures: dict[int, concurrent.futures.Future[dict[str, Any]]] = {
+            int(index): concurrent.futures.Future() for index in frame_indices
+        }
+        self.stop = threading.Event()
+
+    def expects(self, frame_index: int) -> bool:
+        return frame_index in self._futures
+
+    def future(self, frame_index: int) -> concurrent.futures.Future[dict[str, Any]]:
+        return self._futures[frame_index]
+
+    def publish(self, frame_index: int, record: dict[str, Any]) -> None:
+        future = self._futures.get(frame_index)
+        if future is not None and not future.done():
+            future.set_result(record)
+
+    def fail(self, error: BaseException) -> None:
+        for future in self._futures.values():
+            if not future.done():
+                future.set_exception(error)
+
+    def finish(self) -> None:
+        """Fail frames the OCR stream ended without producing."""
+
+        for frame_index, future in self._futures.items():
+            if not future.done():
+                future.set_exception(
+                    RuntimeError(f"burst OCR produced no result for frame {frame_index}")
+                )
+
+
+def _run_burst_post_pass(
+    pass_options: dict[str, Any],
+    *,
+    base_selection: Mapping[int, str],
+    burst_indices: Iterable[int],
+    model_results: dict[MessageKey, tuple[_ModelResult, _ModelResult]],
+    reusable_reduced: Mapping[MessageKey, _ReducedEvidence] | None,
+    pipeline_profiler: PipelineProfiler | None,
+) -> tuple[
+    list[_Frame],
+    int,
+    list[SceneObservation],
+    dict[MessageKey, _ReducedEvidence],
+    int,
+]:
+    """Run burst OCR and the ordered pass concurrently.
+
+    Burst frames sit in short windows between base frames, so their OCR runs
+    as its own dense stream in a worker thread where batches fill. The
+    ordered pass starts at once: base frames are restored from the base
+    pass, and it waits only at a burst frame whose OCR has not arrived yet.
+    """
+
+    burst_selection = {int(index): "burst" for index in burst_indices}
+    handoff = _BurstOCRHandoff(burst_selection)
+    ocr_error: list[BaseException] = []
+
+    def run_burst_ocr() -> None:
+        try:
+            with profile_span(pipeline_profiler, "phase", "burst_ocr"):
+                _run_or_restore_mobile_pass(
+                    **pass_options,
+                    frame_selection=burst_selection,
+                    release_models=False,
+                    refine_timers=False,
+                    allow_unsampled_checkpoint=True,
+                    ocr_only=True,
+                    ocr_record_sink=handoff.publish,
+                    stop_event=handoff.stop,
+                )
+        except BaseException as exc:
+            ocr_error.append(exc)
+            handoff.fail(exc)
+        finally:
+            handoff.finish()
+
+    worker = threading.Thread(target=run_burst_ocr, name="kronos-burst-ocr")
+    worker.start()
+    try:
+        with profile_span(pipeline_profiler, "phase", "mobile_burst"):
+            result = _run_or_restore_mobile_pass(
+                **pass_options,
+                frame_selection={**base_selection, **burst_selection},
+                model_results=model_results,
+                reusable_reduced=reusable_reduced,
+                pending_ocr=handoff,
+                # The OCR thread may still be using the OCR engine; the
+                # caller refines timers and unloads after joining it.
+                refine_timers=False,
+                unload_ocr=False,
+            )
+    except BaseException:
+        handoff.stop.set()
+        raise
+    finally:
+        worker.join()
+    if ocr_error:
+        # The ordered pass finished without needing the failed frames only
+        # if none were planned there; surface the OCR failure regardless.
+        raise ocr_error[0]
+    return result
+
+
+def _plan_post_pass(
+    frames: list[_Frame],
+    observations: list[SceneObservation],
+    luma_samples: list[LumaSample],
+    *,
+    timer_max_ms: int,
+    config: BurstSamplingConfig,
+) -> Any:
+    """Plan burst frames from the finished base pass."""
+
+    base_frames = [
+        BaseFrame(
+            frame.frame_index,
+            frame.video_time_ms,
+            getattr(frame.detection, "scene", None),
+        )
+        for frame in sorted(frames, key=lambda item: item.key)
+    ]
+    timer = valid_timer_readings(observations, timer_max_ms)
+    luma_samples.sort(key=lambda sample: sample.frame_index)
+    plan = plan_burst_frames(luma_samples, base_frames, timer, config)
+    logger.info(
+        "Burst post pass plan: luma_frames=%d eligible=%d pause_spans=%d "
+        "timer_readings=%d dim_ends=%d burst_frames=%d",
+        len(luma_samples),
+        plan.eligible_frames,
+        len(plan.pause_spans),
+        len(timer),
+        len(plan.dims),
+        len(plan.frame_indices),
+    )
+    return plan
+
+
+def _log_burst_scenes(frames: list[_Frame]) -> None:
+    scenes: dict[str, int] = {}
+    for frame in frames:
+        if frame.sampling_reason == "burst":
+            scene = str(getattr(frame.detection, "scene", None))
+            scenes[scene] = scenes.get(scene, 0) + 1
+    logger.info("Burst frames by detected scene: %s", dict(sorted(scenes.items())))
+
+
 def _run_or_restore_mobile_pass(
     video_path: Path,
     video_source: Any,
@@ -755,6 +1016,18 @@ def _run_or_restore_mobile_pass(
     timer_ctc_policy: str = "off",
     timer_ctc_evidence: dict[MessageKey, Any] | None = None,
     pipeline_profiler: PipelineProfiler | None = None,
+    luma_sink: Any | None = None,
+    frame_selection: Mapping[int, str] | None = None,
+    model_results: dict[MessageKey, tuple[_ModelResult, _ModelResult]] | None = None,
+    release_models: bool = True,
+    refine_timers: bool = True,
+    allow_unsampled_checkpoint: bool = False,
+    reusable_reduced: Mapping[MessageKey, _ReducedEvidence] | None = None,
+    ocr_only: bool = False,
+    ocr_record_sink: Callable[[int, dict[str, Any]], None] | None = None,
+    pending_ocr: _BurstOCRHandoff | None = None,
+    stop_event: threading.Event | None = None,
+    unload_ocr: bool = True,
 ) -> tuple[
     list[_Frame],
     int,
@@ -929,23 +1202,65 @@ def _run_or_restore_mobile_pass(
 
         async def decode() -> None:
             nonlocal decoded_count
-            next_time: int | None = None
+            auto_button_config = load_auto_button_config() if luma_sink is not None else None
+            # Pause-button brightness, the card-hold dim signal (hud_anchor.py).
+            hud_anchor = HudAnchorTracker() if luma_sink is not None else None
+            selected = sorted(frame_selection) if frame_selection is not None else None
+            next_base_ms: int | None = None
+            reasons: dict[str, int] = {}
             try:
                 reader = _AsyncVideoReader(
                     video_source,
                     video_path,
                     profiler=pipeline_profiler,
+                    frame_indices=selected,
+                    auto_button_config=auto_button_config,
+                    hud_tracker=hud_anchor,
                 )
                 while True:
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     source_frame = await reader.next()
                     if source_frame is None:
                         break
                     decoded_count += 1
-                    if next_time is None:
-                        next_time = source_frame.video_time_ms
-                    if source_frame.video_time_ms < next_time:
-                        continue
-                    next_time = source_frame.video_time_ms + interval_ms
+                    luma = frame_luma(source_frame) if luma_sink is not None else None
+                    if luma is not None and luma_sink is not None:
+                        # Sources that support it read AUTO/HUD in their batch
+                        # sync on the decode thread; reading them here would
+                        # block the event loop on a device sync per frame.
+                        signals = getattr(source_frame, "signals", None)
+                        # Plain in-memory append; the store writes at finalize().
+                        luma_sink(
+                            source_frame.frame_index,
+                            source_frame.video_time_ms,
+                            luma,
+                            auto_goldness=(
+                                signals.auto_goldness
+                                if signals is not None
+                                else frame_auto_goldness(source_frame, auto_button_config)
+                            ),
+                            hud_luma=(
+                                signals.hud_luma
+                                if signals is not None
+                                else hud_anchor.read(source_frame)
+                            ),
+                        )
+                    if frame_selection is not None:
+                        reason = frame_selection.get(source_frame.frame_index)
+                        if reason is None:
+                            if selected and source_frame.frame_index > selected[-1]:
+                                break
+                            continue
+                    else:
+                        if (
+                            next_base_ms is not None
+                            and source_frame.video_time_ms < next_base_ms
+                        ):
+                            continue
+                        next_base_ms = source_frame.video_time_ms + interval_ms
+                        reason = "base"
+                    reasons[reason] = reasons.get(reason, 0) + 1
                     sampled_indices.add(source_frame.frame_index)
                     lease = await frame_residency.acquire()
                     try:
@@ -954,12 +1269,20 @@ def _run_or_restore_mobile_pass(
                                 source_frame,
                                 getattr(source_frame, "image_array", None),
                                 lease,
+                                reason,
                             )
                         )
                     except BaseException:
                         lease.release()
                         raise
             finally:
+                logger.info(
+                    "Frame sampling: decoded=%d sampled=%s",
+                    decoded_count,
+                    dict(sorted(reasons.items())),
+                )
+                if hud_anchor is not None:
+                    logger.info("HUD anchor: last box=%s match_score=%s", hud_anchor.box, hud_anchor.match_score)
                 if "reader" in locals():
                     await reader.close()
                 await decoded_queue.close()
@@ -972,6 +1295,30 @@ def _run_or_restore_mobile_pass(
                     decoded = await decoded_queue.get()
                     if decoded is None:
                         break
+                    frame_index = decoded.source.frame_index
+                    if (
+                        pending_ocr is not None
+                        and frame_index not in restored
+                        and pending_ocr.expects(frame_index)
+                    ):
+                        # Burst OCR runs concurrently in its own stream. Only
+                        # this stage waits; frames already admitted keep
+                        # flowing downstream and release their residency.
+                        with profile_span(
+                            pipeline_profiler,
+                            "queue_wait",
+                            "burst_ocr_handoff.get",
+                            {"frame_index": frame_index},
+                        ):
+                            restored[frame_index] = await asyncio.wrap_future(
+                                pending_ocr.future(frame_index)
+                            )
+                    elif pending_ocr is not None and frame_index not in restored:
+                        # The OCR thread owns the OCR engine during this pass.
+                        raise RuntimeError(
+                            f"frame {frame_index} has no base-pass OCR evidence "
+                            "and is not a planned burst frame"
+                        )
                     if (
                         decoded.source.frame_index in restored
                         and decoded.image is None
@@ -1249,6 +1596,10 @@ def _run_or_restore_mobile_pass(
                         return
                     pending_order.popleft()
                     del pending[envelope_id]
+                    if state.envelope.payload is None:
+                        # Fully checkpoint-restored batch: nothing to merge.
+                        await ocr_recognized_queue.put(state.envelope)
+                        continue
                     merged = await checked_ocr_stage(
                         "recognize_merge",
                         state.envelope.work,
@@ -1435,6 +1786,22 @@ def _run_or_restore_mobile_pass(
                                 )
                         return
                     payload = None
+                    if envelope.payload is None and supports_scheduler and pending_order:
+                        # Keep batch order: a restored batch must not overtake
+                        # earlier batches still waiting for recognition.
+                        envelope_id = next_envelope_id
+                        next_envelope_id += 1
+                        pending[envelope_id] = _PendingRecognitionEnvelope(envelope, [])
+                        pending_order.append(envelope_id)
+                        seen_frames += len(envelope.work.frames)
+                        # Flush now: the restored batch holds frame residency
+                        # while it waits, which could otherwise starve the
+                        # decoder of the newer frames that age-based flushing
+                        # waits for.
+                        await dispatch_ready(force=True)
+                        await collect_decoded(force=True)
+                        await publish_completed()
+                        continue
                     if envelope.payload is not None:
                         if supports_scheduler:
                             envelope_id = next_envelope_id
@@ -1599,9 +1966,10 @@ def _run_or_restore_mobile_pass(
                         frames=frames,
                         output_queue=primary_queue,
                         configured_batch_size=mobile_ocr_batch_size,
+                        record_sink=ocr_record_sink,
                     )
                 unexpected = set(restored) - sampled_indices
-                if unexpected:
+                if unexpected and not allow_unsampled_checkpoint:
                     raise RuntimeError(
                         "checkpoint contains frames absent from the sampled video: "
                         f"{sorted(unexpected)[:5]}"
@@ -1656,10 +2024,28 @@ def _run_or_restore_mobile_pass(
                         )
                     if timer_write is not None:
                         await timer_writer.queue.put(timer_write)
-                    await cost_input.put(_CostFrameWork(frame.key, cost_payload))
-                    await skill_input.put(
-                        _SkillFrameWork(frame.key, skill_payload)
+                    # Preparation still runs for frames analyzed by an earlier
+                    # pass: it advances the ordered tracker state that later
+                    # frames' crops depend on. Only inference is reused.
+                    cached = (
+                        model_results.get(frame.key)
+                        if model_results is not None
+                        else None
                     )
+                    if cached is not None:
+                        await cost_input.put(
+                            _CostFrameWork(frame.key, None, cached=cached[0])
+                        )
+                        await skill_input.put(
+                            _SkillFrameWork(frame.key, None, cached=cached[1])
+                        )
+                    else:
+                        await cost_input.put(
+                            _CostFrameWork(frame.key, cost_payload)
+                        )
+                        await skill_input.put(
+                            _SkillFrameWork(frame.key, skill_payload)
+                        )
                     await plan_queue.put(
                         _FramePlan(
                             frame,
@@ -1683,6 +2069,8 @@ def _run_or_restore_mobile_pass(
                     return
                 try:
                     frame = complete.plan.metadata
+                    if model_results is not None:
+                        model_results[frame.key] = (complete.cost, complete.skills)
                     cost_by_key = (
                         {frame.key: complete.cost.value}
                         if complete.cost.candidate
@@ -1716,6 +2104,7 @@ def _run_or_restore_mobile_pass(
                                 frame.key: complete.plan.frame_brightness
                             },
                             capture=reduced_by_key,
+                            reusable=reusable_reduced,
                         )
                     observations.extend(frame_observations)
                     skill_count += count
@@ -1725,8 +2114,15 @@ def _run_or_restore_mobile_pass(
                         complete.plan.lease.release()
                     del complete
 
+        async def release_primary_frames() -> None:
+            while True:
+                primary = await primary_queue.get()
+                if primary is None:
+                    return
+                primary.lease.release()
+
         try:
-            await run_pipeline_tasks(
+            ocr_stages = (
                 decode(),
                 collect_mobile_ocr_batches(),
                 prepare_ocr_batches(),
@@ -1735,37 +2131,47 @@ def _run_or_restore_mobile_pass(
                 classify_ocr_crops(),
                 recognize_ocr_crops(),
                 assemble_and_publish_mobile_ocr(),
-                prepare(),
-                _run_cost_node(
-                    cost_input,
-                    cost_output,
-                    raid_tracker.cost_classifier,
-                    profiler=pipeline_profiler,
-                ),
-                _run_skill_yolo_node(
-                    skill_input,
-                    skill_envelopes,
-                    raid_tracker.skill_analyzer,
-                    batch_size=raid_skill_yolo_batch_size,
-                    profiler=pipeline_profiler,
-                ),
-                _run_skill_arcface_node(
-                    skill_envelopes,
-                    skill_output,
-                    raid_tracker.skill_analyzer,
-                    batch_size=raid_skill_arcface_batch_size,
-                    profiler=pipeline_profiler,
-                ),
-                _run_frame_join_node(
-                    plan_queue,
-                    cost_output,
-                    skill_output,
-                    complete_queue,
-                ),
-                reduce_complete_frames(),
                 writer.run(),
-                timer_writer.run(),
             )
+            if ocr_only:
+                # Only checkpoint the OCR evidence; a later pass restores it.
+                await run_pipeline_tasks(*ocr_stages, release_primary_frames())
+            else:
+                await run_pipeline_tasks(
+                    *ocr_stages,
+                    prepare(),
+                    _run_cost_node(
+                        cost_input,
+                        cost_output,
+                        raid_tracker.cost_classifier,
+                        profiler=pipeline_profiler,
+                        release_runtime_session=release_models,
+                    ),
+                    _run_skill_yolo_node(
+                        skill_input,
+                        skill_envelopes,
+                        raid_tracker.skill_analyzer,
+                        batch_size=raid_skill_yolo_batch_size,
+                        profiler=pipeline_profiler,
+                        release_runtime_session=release_models,
+                    ),
+                    _run_skill_arcface_node(
+                        skill_envelopes,
+                        skill_output,
+                        raid_tracker.skill_analyzer,
+                        batch_size=raid_skill_arcface_batch_size,
+                        profiler=pipeline_profiler,
+                        release_runtime_session=release_models,
+                    ),
+                    _run_frame_join_node(
+                        plan_queue,
+                        cost_output,
+                        skill_output,
+                        complete_queue,
+                    ),
+                    reduce_complete_frames(),
+                    timer_writer.run(),
+                )
         finally:
             await detector_owner.close()
             await classification_owner.close()
@@ -1780,46 +2186,19 @@ def _run_or_restore_mobile_pass(
 
     try:
         asyncio.run(run_pass())
-        if timer_ctc_policy != "off" and timer_ctc_evidence is not None:
-            with profile_span(
-                pipeline_profiler,
-                "service",
-                "timer.mobile_ctc_refine",
-            ):
-                provisional = resolve_raid_timers(
-                    observations,
-                    timer_max_ms=raid_tracker.timer_max_ms,
-                )
-                requests = select_tier1_timer_records(provisional, timer_arena)
-                recognize_timer = getattr(engine, "recognize_timer_crops", None)
-                if requests and callable(recognize_timer):
-                    crops = [
-                        timer_arena.read(record_id)
-                        for _, record_id, _ in requests
-                    ]
-                    candidates = recognize_timer(
-                        crops,
-                        timer_max_ms=raid_tracker.timer_max_ms,
-                        model_preset="mobile",
-                    )
-                    if len(candidates) != len(requests):
-                        raise ValueError(
-                            "mobile timer CTC recognizer returned a different result count"
-                        )
-                    timer_ctc_evidence.update(
-                        {
-                            key: evidence
-                            for (key, _record_id, _reason), evidence in zip(
-                                requests, candidates, strict=True
-                            )
-                        }
-                    )
+        if refine_timers:
+            _refine_mobile_timers(
+                observations,
+                engine=engine,
+                raid_tracker=raid_tracker,
+                timer_arena=timer_arena,
+                timer_ctc_policy=timer_ctc_policy,
+                timer_ctc_evidence=timer_ctc_evidence,
+                pipeline_profiler=pipeline_profiler,
+            )
     finally:
-        unload = getattr(engine, "unload", None)
-        if callable(unload):
-            logger.info("Unloading mobile OCR preset on orchestration thread")
-            unload()
-            logger.info("Unloaded mobile OCR preset")
+        if release_models and unload_ocr:
+            _unload_mobile_ocr(engine)
     previous_scene: str | None = None
     from .cli import format_scene_detection_reason, summarize_combined_text
 
@@ -1845,6 +2224,61 @@ def _run_or_restore_mobile_pass(
             scene or "none",
         )
     return frames, decoded_count, observations, reduced_by_key, skill_count
+
+
+def _unload_mobile_ocr(engine: Any) -> None:
+    unload = getattr(engine, "unload", None)
+    if callable(unload):
+        logger.info("Unloading mobile OCR preset on orchestration thread")
+        unload()
+        logger.info("Unloaded mobile OCR preset")
+
+
+def _refine_mobile_timers(
+    observations: list[SceneObservation],
+    *,
+    engine: Any,
+    raid_tracker: RaidTracker,
+    timer_arena: TimerCropArena,
+    timer_ctc_policy: str,
+    timer_ctc_evidence: dict[MessageKey, Any] | None,
+    pipeline_profiler: PipelineProfiler | None,
+) -> None:
+    if timer_ctc_policy == "off" or timer_ctc_evidence is None:
+        return
+    with profile_span(
+        pipeline_profiler,
+        "service",
+        "timer.mobile_ctc_refine",
+    ):
+        provisional = resolve_raid_timers(
+            observations,
+            timer_max_ms=raid_tracker.timer_max_ms,
+        )
+        requests = select_tier1_timer_records(provisional, timer_arena)
+        recognize_timer = getattr(engine, "recognize_timer_crops", None)
+        if requests and callable(recognize_timer):
+            crops = [
+                timer_arena.read(record_id)
+                for _, record_id, _ in requests
+            ]
+            candidates = recognize_timer(
+                crops,
+                timer_max_ms=raid_tracker.timer_max_ms,
+                model_preset="mobile",
+            )
+            if len(candidates) != len(requests):
+                raise ValueError(
+                    "mobile timer CTC recognizer returned a different result count"
+                )
+            timer_ctc_evidence.update(
+                {
+                    key: evidence
+                    for (key, _record_id, _reason), evidence in zip(
+                        requests, candidates, strict=True
+                    )
+                }
+            )
 
 
 def _frame_from_record(stream_id: str, record: dict[str, Any]) -> _Frame:
@@ -2008,6 +2442,7 @@ async def _publish_mobile_ocr_batch(
     frames: list[_Frame],
     output_queue: BoundedCloseableQueue[_PrimaryFrame],
     configured_batch_size: int,
+    record_sink: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> None:
     if len(runs) != len(work.missing):
         raise ValueError("mobile OCR pipeline returned a different result count")
@@ -2053,7 +2488,10 @@ async def _publish_mobile_ocr_batch(
             raise ValueError(
                 f"checkpoint frame metadata mismatch at frame={source.frame_index}"
             )
+        if record_sink is not None:
+            record_sink(source.frame_index, record)
         frame = _frame_from_record(stream_id, record)
+        frame.sampling_reason = decoded.sampling_reason
         frames.append(frame)
         await output_queue.put(
             _PrimaryFrame(frame, decoded.image, decoded.lease)
@@ -2107,12 +2545,13 @@ async def _run_cost_node(
     layer: Any,
     *,
     profiler: PipelineProfiler | None = None,
+    release_runtime_session: bool = True,
 ) -> None:
     owner = _SingleOwnerModelExecutor(
         name="kronos-cost-model",
         factory=_cost_owner_factory(layer, profiler),
         profiler=profiler,
-        release_runtime_session=True,
+        release_runtime_session=release_runtime_session,
     )
     batch: list[_CostFrameWork] = []
 
@@ -2144,7 +2583,9 @@ async def _run_cost_node(
             }
         for item in items:
             await output_queue.put(
-                _ModelResult(
+                item.cached
+                if item.cached is not None
+                else _ModelResult(
                     item.key,
                     values_by_key.get(item.key),
                     item.payload is not None,
@@ -2175,6 +2616,7 @@ async def _run_skill_yolo_node(
     *,
     batch_size: int = SKILL_YOLO_BATCH_SIZE,
     profiler: PipelineProfiler | None = None,
+    release_runtime_session: bool = True,
 ) -> None:
     if not 1 <= batch_size <= 8:
         raise ValueError("invalid skill yolo batch size")
@@ -2182,7 +2624,7 @@ async def _run_skill_yolo_node(
         name="kronos-skill-yolo",
         factory=_skill_yolo_owner_factory(analyzer, profiler),
         profiler=profiler,
-        release_runtime_session=True,
+        release_runtime_session=release_runtime_session,
     )
     batch: list[_SkillFrameWork] = []
 
@@ -2241,6 +2683,7 @@ async def _run_skill_arcface_node(
     *,
     batch_size: int = SKILL_ARCFACE_BATCH_SIZE,
     profiler: PipelineProfiler | None = None,
+    release_runtime_session: bool = True,
 ) -> None:
     if not 1 <= batch_size <= 32:
         raise ValueError("invalid skill arcface batch size")
@@ -2248,7 +2691,7 @@ async def _run_skill_arcface_node(
         name="kronos-skill-arcface",
         factory=_skill_arcface_owner_factory(analyzer, profiler),
         profiler=profiler,
-        release_runtime_session=True,
+        release_runtime_session=release_runtime_session,
     )
     try:
         await owner.start()
@@ -2286,7 +2729,9 @@ async def _run_skill_arcface_node(
                 }
             for item, detected in envelope.items:
                 await output_queue.put(
-                    _ModelResult(
+                    item.cached
+                    if item.cached is not None
+                    else _ModelResult(
                         item.key,
                         values_by_key.get(item.key, ()),
                         detected is not None,
@@ -2495,6 +2940,7 @@ def _ordered_reduce(
     materialized_images: dict[int, Any] | None = None,
     frame_brightness_by_key: dict[MessageKey, float | None] | None = None,
     capture: dict[MessageKey, _ReducedEvidence] | None = None,
+    reusable: Mapping[MessageKey, _ReducedEvidence] | None = None,
 ) -> tuple[list[SceneObservation], int]:
     from .video import build_scene_observation, build_video_analysis_event
 
@@ -2511,7 +2957,20 @@ def _ordered_reduce(
         scene = getattr(frame.detection, "scene", None)
         dump = frame.dump
         diagnostics: dict[str, Any] = {}
-        if scene is None:
+        reused = (
+            reusable.get(frame.key)
+            if reusable is not None and scene not in (None, "raid")
+            else None
+        )
+        if reused is not None:
+            # Non-raid scenes do not depend on raid tracker state, so an
+            # earlier pass's result (including character-select crop OCR) is
+            # reused. Only the scene-epoch reset affects later raid frames.
+            if scene in {"character_select", "result"}:
+                tracker.reset_scene_epoch()
+            observation = reused.observation
+            diagnostics = dict(reused.diagnostics)
+        elif scene is None:
             observation = None
         else:
             if image is None:
@@ -2604,6 +3063,7 @@ def _ordered_reduce(
                 ocr_lines=dump.lines,
                 scene_diagnostics=diagnostics or None,
                 detections=detections,
+                sampling_reason=frame.sampling_reason,
                 frame_brightness=(
                     observation.raid.frame_brightness
                     if observation is not None and observation.raid is not None
@@ -2674,6 +3134,7 @@ def _persist_reduced_evidence(
             ocr_lines=dump.lines,
             scene_diagnostics=diagnostics or None,
             detections=reduced.detections,
+            sampling_reason=frame.sampling_reason,
             frame_brightness=(
                 observation.raid.frame_brightness
                 if observation is not None and observation.raid is not None
@@ -2730,9 +3191,23 @@ class _AsyncVideoReader:
         video_path: Path,
         *,
         profiler: PipelineProfiler | None = None,
+        frame_indices: list[int] | None = None,
+        auto_button_config: Any | None = None,
+        hud_tracker: Any | None = None,
     ):
         self._source = video_source
         self._path = video_path
+        # Sources that can seek decode only these frames; others yield every
+        # frame and the caller filters.
+        self._frame_indices = frame_indices
+        # Handed to sources that read AUTO/HUD signals in their batch sync.
+        self._signal_readers = (
+            {"auto_button_config": auto_button_config, "hud_tracker": hud_tracker}
+            if auto_button_config is not None
+            and hud_tracker is not None
+            and getattr(video_source, "supports_frame_signals", False)
+            else {}
+        )
         self._iterator: Iterator[Any] | None = None
         self._closed = False
         self._profiler = profiler
@@ -2798,7 +3273,15 @@ class _AsyncVideoReader:
 
     def _next_sync(self) -> Any | None:
         if self._iterator is None:
-            self._iterator = iter(self._source.iter_frames(self._path))
+            if self._frame_indices is not None and getattr(
+                self._source, "supports_frame_selection", False
+            ):
+                frames = self._source.iter_frames(
+                    self._path, frame_indices=self._frame_indices, **self._signal_readers
+                )
+            else:
+                frames = self._source.iter_frames(self._path, **self._signal_readers)
+            self._iterator = iter(frames)
         try:
             return next(self._iterator)
         except StopIteration:
@@ -2845,6 +3328,8 @@ def _dump_from_payload(payload: dict[str, Any]) -> OCRDump:
 
 
 def _object_payload(value: Any) -> dict[str, Any]:
+    if callable(getattr(value, "to_dict", None)):
+        return value.to_dict()
     if hasattr(value, "__dataclass_fields__"):
         return asdict(value)
     return dict(vars(value))

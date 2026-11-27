@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import unicodedata
 from dataclasses import asdict, dataclass
@@ -11,8 +12,13 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .config import CharacterSelectBoundaryConfig, CharacterSelectConfig
+from .config import (
+    CharacterSelectBoundaryConfig,
+    CharacterSelectConfig,
+    CharacterSelectSquadTabConfig,
+)
 from .ocr_engine import OCREngine, OCRModelPreset
+from .scene_detection import detect_dialog_overlay
 from .schemas import OCRDump, OCRLine
 from .student_names import load_student_names, resolve_name
 
@@ -56,6 +62,17 @@ class StudentResult:
     star_yellow: str | None
     star_blue: str | None
     raw_name: str | None = None
+    # False when the slot carries the "参加不可" badge (student already used
+    # earlier in this raid), True when its badge area is visible and clear,
+    # None when unknown (badge area hidden under a dialog, legacy payloads).
+    eligible: bool | None = None
+    # Battle mode (1 or 2) of a two-mode student, read from its 「N番」 tag.
+    # None for every other student, and for a two-mode student whose tag was
+    # not read on this frame.
+    mode: int | None = None
+    # Student id of that mode (config ``mode_badge_students``); None whenever
+    # ``mode`` is None.
+    student_id: int | None = None
 
 
 @dataclass
@@ -287,6 +304,158 @@ def _write_star_crop_dump(
     return path.name
 
 
+@dataclass
+class SquadTabMeasurement:
+    squad: int
+    text: str
+    # left, top, right, bottom of the tab label's OCR box (frame pixels).
+    box: list[float]
+    # Median luma inside that box; None when the box falls outside the frame.
+    median_brightness: float | None
+
+
+@dataclass
+class SquadSelection:
+    """Which 部隊 tab is selected on one formation frame (None: unknown)."""
+
+    selected_squad: int | None
+    # "selected", "too_few_tabs", "no_dark_tab" or "ambiguous".
+    reason: str
+    tabs: list[SquadTabMeasurement]
+    # Darkest / second-darkest tab brightness over the median of the others.
+    darkest_ratio: float | None = None
+    second_ratio: float | None = None
+
+
+def _visible_formation_lines(dump: OCRDump, image_stem: str = "") -> tuple[Any, list[OCRLine]]:
+    """Drop OCR lines inside a recognised dialog panel; return (overlay, lines)."""
+    lines = dump.lines
+    overlay = detect_dialog_overlay(dump)
+    overlay_box = overlay.box if overlay is not None else None
+    if overlay_box is not None:
+        lines = mask_lines_in_region(lines, overlay_box)
+        logger.info(
+            "Character select %s for %s: masked %d/%d lines",
+            overlay.kind,
+            image_stem,
+            len(dump.lines) - len(lines),
+            len(dump.lines),
+        )
+    return overlay, lines
+
+
+def find_squad_tab_lines(
+    lines: list[OCRLine], config: CharacterSelectSquadTabConfig
+) -> dict[int, OCRLine]:
+    """Map squad number -> its tab label line; a number read twice is dropped."""
+    pattern = re.compile(config.label_pattern)
+    found: dict[int, list[OCRLine]] = {}
+    for line in lines:
+        if not line.text or not line.box:
+            continue
+        text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", line.text))
+        match = pattern.fullmatch(text)
+        if match is None:
+            continue
+        found.setdefault(int(match.group(1)), []).append(line)
+    return {squad: hits[0] for squad, hits in found.items() if len(hits) == 1}
+
+
+def classify_squad_tabs(
+    brightness: dict[int, float], config: CharacterSelectSquadTabConfig
+) -> tuple[int | None, str, float | None, float | None]:
+    """Pick the selected tab from per-tab median brightness.
+
+    Returns ``(squad, reason, darkest_ratio, second_ratio)``.  Selected when at
+    least ``min_tabs_read`` tabs were measured, the darkest is at most
+    ``selected_max_ratio`` of the median of the others, and the second darkest
+    is at least ``unselected_min_ratio`` of that median.
+    """
+    if len(brightness) < config.min_tabs_read:
+        return None, "too_few_tabs", None, None
+    ordered = sorted(brightness.items(), key=lambda item: item[1])
+    others = sorted(value for _, value in ordered[1:])
+    middle = len(others) // 2
+    reference = (
+        others[middle] if len(others) % 2 else (others[middle - 1] + others[middle]) / 2.0
+    )
+    if reference <= 0.0:
+        return None, "no_dark_tab", None, None
+    darkest_ratio = ordered[0][1] / reference
+    second_ratio = ordered[1][1] / reference
+    if darkest_ratio > config.selected_max_ratio:
+        return None, "no_dark_tab", darkest_ratio, second_ratio
+    if second_ratio < config.unselected_min_ratio:
+        return None, "ambiguous", darkest_ratio, second_ratio
+    return ordered[0][0], "selected", darkest_ratio, second_ratio
+
+
+def _median_luma(image: Any, box: list[float]) -> float | None:
+    height, width = image.shape[:2]
+    left = max(0, int(round(box[0])))
+    top = max(0, int(round(box[1])))
+    right = min(width, int(round(box[2])))
+    bottom = min(height, int(round(box[3])))
+    if right <= left or bottom <= top:
+        return None
+    crop = image[top:bottom, left:right]
+    if crop.ndim == 2:
+        luma = crop.astype(np.float32)
+    else:
+        crop = crop[..., :3].astype(np.float32)
+        luma = 0.114 * crop[..., 0] + 0.587 * crop[..., 1] + 0.299 * crop[..., 2]
+    return float(np.median(luma))
+
+
+def detect_selected_squad(
+    lines: list[OCRLine],
+    image: Any,
+    config: CharacterSelectSquadTabConfig,
+) -> SquadSelection:
+    """Read which 部隊N tab is selected from the tab labels' OCR boxes.
+
+    Only the median is used: high percentiles land on the selected tab's
+    yellow text.  ``lines`` should already exclude dialog-panel text (see
+    :func:`detect_selected_squad_in_dump`).
+    """
+    tabs: list[SquadTabMeasurement] = []
+    for squad, line in sorted(find_squad_tab_lines(lines, config).items()):
+        box = list(bounds_from_box(line.box))
+        tabs.append(SquadTabMeasurement(
+            squad=squad,
+            text=line.text,
+            box=[round(value, 1) for value in box],
+            median_brightness=_median_luma(image, box) if image is not None else None,
+        ))
+    brightness = {
+        tab.squad: tab.median_brightness for tab in tabs if tab.median_brightness is not None
+    }
+    squad, reason, darkest_ratio, second_ratio = classify_squad_tabs(brightness, config)
+    return SquadSelection(
+        selected_squad=squad,
+        reason=reason,
+        tabs=tabs,
+        darkest_ratio=round(darkest_ratio, 4) if darkest_ratio is not None else None,
+        second_ratio=round(second_ratio, 4) if second_ratio is not None else None,
+    )
+
+
+def detect_selected_squad_in_dump(
+    dump: OCRDump,
+    image: Any,
+    config: CharacterSelectConfig,
+) -> SquadSelection:
+    """:func:`detect_selected_squad` on the frame's lines outside dialog panels.
+
+    A 部隊N string inside a recognised dialog panel is dialog text, never the
+    tab column (which an opaque panel hides).  Dialogs of unknown extent mask
+    nothing; their dim backdrop darkens every tab alike, which the ratio rule
+    tolerates.
+    """
+    _, lines = _visible_formation_lines(dump)
+    return detect_selected_squad(lines, image, config.squad_tab)
+
+
 def extract_students(
     *,
     dump: OCRDump,
@@ -297,7 +466,12 @@ def extract_students(
     config: CharacterSelectConfig,
     model_preset: OCRModelPreset | None = None,
 ) -> tuple[list[StudentResult], list[StarValueResult]]:
-    lines = dump.lines
+    # Dialog content (e.g. start-skill cards with their own "Lv.90" text) must
+    # never become roster slots; students hidden under the dialog are not
+    # inferred.
+    overlay, lines = _visible_formation_lines(dump, image_stem)
+    overlay_box = overlay.box if overlay is not None else None
+    visible_lines = lines
 
     top_boundary, bottom_boundary = find_boundary_anchors(lines, config.boundary)
     if top_boundary is not None and bottom_boundary is not None:
@@ -339,10 +513,26 @@ def extract_students(
         model_preset=model_preset,
     )
     star_by_level = {id(result.lv_box): result for result in star_results}
+    hidden_region = overlay_box
+    if overlay is not None and overlay_box is None:
+        # A dialog of unknown extent may hide any badge: only positive
+        # (badge seen) evidence is trusted on this frame.
+        hidden_region = (-math.inf, -math.inf, math.inf, math.inf)
+    eligibility = find_slot_eligibility(visible_lines, slots, config, hidden_region=hidden_region)
+    resolved_by_slot: dict[int, tuple[str, str]] = {}
     for slot in slots:
         name_match = find_name_candidate_in_region(lines, slot.name_region, config.lv_pattern)
         raw_name = name_match.text if name_match is not None else ""
-        resolved = resolve_name(raw_name, known_names) if raw_name else ""
+        resolved_by_slot[slot.slot_index] = (
+            raw_name, resolve_name(raw_name, known_names) if raw_name else "")
+    modes = find_slot_modes(
+        visible_lines,
+        slots,
+        {index: resolved for index, (_, resolved) in resolved_by_slot.items()},
+        config,
+    )
+    for slot in slots:
+        raw_name, resolved = resolved_by_slot[slot.slot_index]
 
         star_result = star_by_level.get(id(slot.level_line.box))
         star_value = star_result.chosen_value if star_result is not None else ""
@@ -355,9 +545,177 @@ def extract_students(
                 star_yellow=star_value if star_color == "yellow" else None,
                 star_blue=star_value if star_color == "blue" else None,
                 raw_name=raw_name,
+                eligible=eligibility.get(slot.slot_index),
+                mode=modes.get(slot.slot_index),
+                student_id=mode_student_id(resolved, modes.get(slot.slot_index), config),
             )
         )
     return students, star_results
+
+
+def mask_lines_in_region(
+    lines: list[OCRLine],
+    region: tuple[float, float, float, float],
+) -> list[OCRLine]:
+    """Drop lines whose centre lies inside ``region`` (left, top, right, bottom)."""
+    return [line for line in lines if not (line.box and box_center_in_region(line.box, region))]
+
+
+def _slot_badge_area(slot: Slot, config: CharacterSelectConfig) -> tuple[float, float, float, float]:
+    lv_left, lv_top, _, lv_bottom = bounds_from_box(slot.level_line.box)
+    lv_height = max(1.0, lv_bottom - lv_top)
+    return (
+        lv_left,
+        lv_top - lv_height * config.ineligible_badge_above_multiplier,
+        slot.name_region[2],
+        lv_bottom,
+    )
+
+
+def find_slot_eligibility(
+    lines: list[OCRLine],
+    slots: list[Slot],
+    config: CharacterSelectConfig,
+    *,
+    hidden_region: tuple[float, float, float, float] | None = None,
+) -> dict[int, bool | None]:
+    """Per-slot eligibility from "参加不可" badges, before any name cleanup.
+
+    Each badge goes to the one slot whose badge area (from its Lv line up to
+    ``ineligible_badge_above_multiplier`` Lv heights above, and horizontally
+    from the Lv line to the end of its name region) is nearest, allowing up to
+    ``ineligible_badge_max_dx_multiplier`` Lv heights of horizontal slack (the
+    special-row badge sits left of its Lv line).  Everything is relative to
+    the slot's own Lv line, so overlays that rescale the game do not matter.
+    """
+    needles = [n for n in map(normalize_match_text, config.ineligible_badge_texts) if n]
+    badges = [
+        bounds_from_box(line.box)
+        for line in lines
+        if line.box and line.text and any(n in normalize_match_text(line.text) for n in needles)
+    ]
+    ineligible: set[int] = set()
+    for badge_left, badge_top, badge_right, badge_bottom in badges:
+        center_x = (badge_left + badge_right) / 2.0
+        center_y = (badge_top + badge_bottom) / 2.0
+        best: tuple[tuple[float, float], int] | None = None
+        for slot in slots:
+            area_left, area_top, area_right, area_bottom = _slot_badge_area(slot, config)
+            if not area_top <= center_y <= area_bottom:
+                continue
+            _, lv_top, _, lv_bottom = bounds_from_box(slot.level_line.box)
+            lv_height = max(1.0, lv_bottom - lv_top)
+            dx = max(0.0, area_left - center_x, center_x - area_right)
+            if dx > lv_height * config.ineligible_badge_max_dx_multiplier:
+                continue
+            key = (dx, abs(center_y - (lv_top + lv_bottom) / 2.0))
+            if best is None or key < best[0]:
+                best = (key, slot.slot_index)
+        if best is not None:
+            ineligible.add(best[1])
+
+    result: dict[int, bool | None] = {}
+    for slot in slots:
+        if slot.slot_index in ineligible:
+            result[slot.slot_index] = False
+        elif hidden_region is not None and _regions_overlap(
+            _slot_badge_area(slot, config), hidden_region
+        ):
+            result[slot.slot_index] = None
+        else:
+            result[slot.slot_index] = True
+    return result
+
+
+def _mode_student_ids(name: str, config: CharacterSelectConfig) -> tuple[int, int] | None:
+    normalized = normalize_match_text(name or "")
+    if not normalized:
+        return None
+    for student, ids in config.mode_badge_students:
+        if normalize_match_text(student) == normalized:
+            return ids
+    return None
+
+
+def is_mode_badge_student(name: str, config: CharacterSelectConfig) -> bool:
+    return _mode_student_ids(name, config) is not None
+
+
+def mode_student_id(name: str, mode: int | None, config: CharacterSelectConfig) -> int | None:
+    """Student id of a two-mode student in mode 1 or 2; None otherwise."""
+    ids = _mode_student_ids(name, config)
+    if ids is None or mode not in (1, 2):
+        return None
+    return ids[mode - 1]
+
+
+def _nearest_badge_slot(
+    center_x: float,
+    center_y: float,
+    slots: list[Slot],
+    config: CharacterSelectConfig,
+) -> int | None:
+    """The slot whose Lv-relative badge area is nearest to a badge centre."""
+    best: tuple[tuple[float, float], int] | None = None
+    for slot in slots:
+        area_left, area_top, area_right, area_bottom = _slot_badge_area(slot, config)
+        if not area_top <= center_y <= area_bottom:
+            continue
+        _, lv_top, _, lv_bottom = bounds_from_box(slot.level_line.box)
+        lv_height = max(1.0, lv_bottom - lv_top)
+        dx = max(0.0, area_left - center_x, center_x - area_right)
+        if dx > lv_height * config.ineligible_badge_max_dx_multiplier:
+            continue
+        key = (dx, abs(center_y - (lv_top + lv_bottom) / 2.0))
+        if best is None or key < best[0]:
+            best = (key, slot.slot_index)
+    return best[1] if best is not None else None
+
+
+def find_slot_modes(
+    lines: list[OCRLine],
+    slots: list[Slot],
+    names: dict[int, str],
+    config: CharacterSelectConfig,
+) -> dict[int, int | None]:
+    """Battle mode of each two-mode student from its 「1番」/「2番」 tag.
+
+    Starts from the students, not the tags: only slots whose resolved name is
+    in ``mode_badge_students`` get an entry, and a tag only counts for the
+    slot whose badge area (see :func:`_slot_badge_area`) is nearest to it.
+    No tag, or tags disagreeing, leaves the mode ``None`` -- "not read", never
+    "no tag".  Slots of other students are absent from the result.
+    """
+    targets = [slot for slot in slots if is_mode_badge_student(names.get(slot.slot_index, ""), config)]
+    if not targets:
+        return {}
+    pattern = re.compile(config.mode_badge_pattern)
+    found: dict[int, set[int]] = {}
+    for line in lines:
+        if not line.box or not line.text:
+            continue
+        match = pattern.search(re.sub(r"\s+", "", unicodedata.normalize("NFKC", line.text)))
+        if match is None:
+            continue
+        left, top, right, bottom = bounds_from_box(line.box)
+        owner = _nearest_badge_slot((left + right) / 2.0, (top + bottom) / 2.0, slots, config)
+        if owner is not None:
+            found.setdefault(owner, set()).add(int(match.group(1)))
+    result: dict[int, int | None] = {}
+    for slot in targets:
+        values = found.get(slot.slot_index, set())
+        result[slot.slot_index] = next(iter(values)) if len(values) == 1 else None
+    return result
+
+
+def _regions_overlap(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> bool:
+    return (
+        min(first[2], second[2]) > max(first[0], second[0])
+        and min(first[3], second[3]) > max(first[1], second[1])
+    )
 
 
 def find_boundary_anchors(
@@ -367,10 +725,11 @@ def find_boundary_anchors(
     """Find the top (部隊4) and bottom (出撃) boundary anchors.
 
     Returns (top_anchor, bottom_anchor) where each may be None if not found.
-    Uses normalized containment check rather than fuzzy matching for speed.
+    Uses normalized containment check rather than fuzzy matching for speed;
+    every configured spelling of an anchor is accepted.
     """
-    norm_top = normalize_match_text(config.top_keyword)
-    norm_bottom = normalize_match_text(config.bottom_keyword)
+    norm_tops = [n for n in map(normalize_match_text, config.top_keywords) if n]
+    norm_bottoms = [n for n in map(normalize_match_text, config.bottom_keywords) if n]
 
     top_anchor: OCRLine | None = None
     bottom_anchor: OCRLine | None = None
@@ -381,9 +740,9 @@ def find_boundary_anchors(
         norm = normalize_match_text(line.text)
         if not norm:
             continue
-        if norm_top and norm_top in norm:
+        if any(keyword in norm for keyword in norm_tops):
             top_anchor = line
-        if norm_bottom and norm_bottom in norm:
+        if any(keyword in norm for keyword in norm_bottoms):
             bottom_anchor = line
 
     return top_anchor, bottom_anchor
