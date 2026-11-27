@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -29,17 +29,22 @@ class ThumbnailAnalysisSummary:
     """The current thumbnail analysis of one L1 artifact, assignment aside.
 
     ``association_status`` is the same vocabulary
-    :func:`refresh_thumbnail_team_assignments` writes -- ``ordinal_exact_team_count``
-    when every team was attached to a segment, ``count_mismatch`` or
-    ``no_reconstructable_team`` when none was. ``teams`` is populated in the
-    latter cases too, which is the point: a consumer that only wants to know
-    *which students appear somewhere in this video* must not lose the whole
-    thumbnail just because its team count disagreed with segmentation.
+    :func:`refresh_thumbnail_team_assignments` writes --
+    ``roster_overlap_complete`` when every segment got a team and every team
+    was used,
+    ``roster_overlap_partial`` when some were, ``roster_overlap_none`` or
+    ``no_reconstructable_team`` when none was. ``teams`` is populated in every
+    case, which is the point: a consumer that only wants to know *which
+    students appear somewhere in this video* must not lose the whole thumbnail
+    just because some of its teams could not be tied to a segment.
     """
 
     analysis_id: str
     association_status: str
     teams: tuple[ThumbnailAnalysisTeam, ...]
+    # Parsed ``association_json``: per-segment overlap, margin, reason and
+    # order flag, plus which segments each team covers.
+    association: dict[str, Any] = field(default_factory=dict)
 
 
 def attach_thumbnail_analysis(path: str | Path, artifact: ThumbnailAnalysisArtifact) -> dict[str, Any]:
@@ -91,8 +96,21 @@ def ensure_thumbnail_schema(connection: Any) -> None:
     _ensure_schema(connection)
 
 
-def refresh_thumbnail_team_assignments(connection: Any, analysis_id: str | None = None) -> dict[str, Any]:
-    """Re-derive ordinal assignments; differing counts deliberately abstain."""
+def refresh_thumbnail_team_assignments(
+    connection: Any, analysis_id: str | None = None, *, config: Any = None, join: Any = None,
+) -> dict[str, Any]:
+    """Re-derive thumbnail team -> segment links by roster overlap.
+
+    Each segment takes the thumbnail team whose students overlap most with
+    the roster L1 observed for it (see :mod:`.roster_matching`), so one
+    team may cover several segments. Layout and reading order play no part in
+    the choice; a segment whose played order disagrees with the thumbnail's
+    reading order is flagged. A segment with no roster evidence, or whose best
+    team is weak or tied, stays unassigned. ``association_json`` records why,
+    per segment and per team.
+    """
+
+    from .roster_matching import METHOD, match_teams_to_segments, read_segment_rosters
 
     _ensure_schema(connection)
     if analysis_id is None:
@@ -100,34 +118,75 @@ def refresh_thumbnail_team_assignments(connection: Any, analysis_id: str | None 
             "SELECT analysis_id FROM thumbnail_analysis WHERE is_current ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
         if row is None:
-            return {"status": "unavailable", "assigned_team_count": 0}
+            return {"status": "unavailable", "assigned_team_count": 0, "assigned_segment_count": 0}
         analysis_id = str(row[0])
     connection.execute("DELETE FROM thumbnail_team_segment_assignment WHERE analysis_id = ?", [analysis_id])
     team_rows = connection.execute(
-        "SELECT team_index FROM thumbnail_teams WHERE analysis_id = ? ORDER BY row_index, column_index, team_index",
-        [analysis_id],
-    ).fetchall()
-    segment_rows = connection.execute(
-        "SELECT attempt_index, team_index FROM raid_team_segments ORDER BY started_frame_index, ended_frame_index"
-    ).fetchall()
-    if not team_rows:
+        """SELECT t.team_index,
+                  list(s.student_id) FILTER (WHERE s.state = 'recognized' AND s.student_id IS NOT NULL)
+           FROM thumbnail_teams t
+           LEFT JOIN thumbnail_team_slots s ON s.analysis_id = t.analysis_id AND s.team_index = t.team_index
+           WHERE t.analysis_id = ?
+           GROUP BY t.team_index, t.row_index, t.column_index
+           ORDER BY t.row_index, t.column_index, t.team_index""", [analysis_id]).fetchall()
+    team_students = {int(row[0]): frozenset(str(sid) for sid in (row[1] or ()) if sid is not None)
+                     for row in team_rows}
+    reading_order = [int(row[0]) for row in team_rows]
+    kwargs = {"config": config} if config is not None else {}
+    rosters = read_segment_rosters(connection, join=join, **kwargs)
+    detail: dict[str, Any] = {
+        "method": METHOD, "thumbnail_team_count": len(team_students), "segment_count": len(rosters),
+        "order_mismatch": False,
+    }
+    assigned: dict[int, int] = {}
+    if not team_students:
         status = "no_reconstructable_team"
-    elif len(team_rows) != len(segment_rows):
-        status = "count_mismatch"
     else:
-        connection.executemany(
-            "INSERT INTO thumbnail_team_segment_assignment VALUES (?, ?, ?, ?, ?)",
-            [[analysis_id, int(team[0]), int(segment[0]), int(segment[1]), "ordinal_exact_team_count"]
-             for team, segment in zip(team_rows, segment_rows, strict=True)],
-        )
-        status = "ordinal_exact_team_count"
-    detail = json.dumps({"thumbnail_team_count": len(team_rows), "segment_count": len(segment_rows)}, sort_keys=True)
+        result = match_teams_to_segments(team_students, [roster.students for roster in rosters], **kwargs,
+                                       reading_order=reading_order)
+        assigned = result.assigned
+        if not assigned:
+            status = "roster_overlap_none"
+        elif len(assigned) == len(rosters) and set(assigned.values()) == set(team_students):
+            status = "roster_overlap_complete"
+        else:
+            status = "roster_overlap_partial"
+        if assigned:
+            connection.executemany(
+                "INSERT INTO thumbnail_team_segment_assignment VALUES (?, ?, ?, ?, ?)",
+                [[analysis_id, team, rosters[column].attempt_index, rosters[column].team_index, METHOD]
+                 for column, team in sorted(assigned.items())],
+            )
+        detail["order_mismatch"] = result.order_mismatch
+        detail["segments"] = [
+            {"attempt_index": rosters[d.segment].attempt_index,
+             "team_index_in_attempt": rosters[d.segment].team_index,
+             "card_students": len(rosters[d.segment].card_students),
+             "select_students": len(rosters[d.segment].select_students),
+             "thumbnail_team_index": d.team, "reason": d.reason, "overlap": d.overlap, "margin": d.margin,
+             "candidates": [list(candidate) for candidate in d.candidates],
+             "reading_rank": d.reading_rank, "play_rank": d.play_rank, "order_mismatch": d.order_mismatch}
+            for d in result.segments
+        ]
+        segments_by_team: dict[int, list[list[int]]] = defaultdict(list)
+        for column, team in sorted(assigned.items()):
+            segments_by_team[team].append([rosters[column].attempt_index, rosters[column].team_index])
+        detail["teams"] = [
+            {"team_index": team, "recognized_students": len(team_students[team]),
+             "reading_position": reading_order.index(team), "segments": segments_by_team.get(team, []),
+             "reason": ("assigned" if team in segments_by_team
+                        else "no_recognized_students" if not team_students[team] else "unmatched")}
+            for team in sorted(team_students)
+        ]
+    detail["assigned_segment_count"] = len(assigned)
+    detail["assigned_team_count"] = len(set(assigned.values()))
     connection.execute(
         "UPDATE thumbnail_analysis SET association_status = ?, association_json = ? WHERE analysis_id = ?",
-        [status, detail, analysis_id],
+        [status, json.dumps(detail, sort_keys=True), analysis_id],
     )
-    return {"status": status, "assigned_team_count": len(team_rows) if status == "ordinal_exact_team_count" else 0,
-            "thumbnail_team_count": len(team_rows), "segment_count": len(segment_rows)}
+    return {"status": status, "assigned_team_count": detail["assigned_team_count"],
+            "assigned_segment_count": len(assigned), "order_mismatch": detail["order_mismatch"],
+            "thumbnail_team_count": len(team_students), "segment_count": len(rosters)}
 
 
 def load_thumbnail_team_assignments(path: str | Path) -> dict[tuple[int, int], ThumbnailAnalysisTeam]:
@@ -165,11 +224,11 @@ def load_thumbnail_team_assignments(path: str | Path) -> dict[tuple[int, int], T
 def load_thumbnail_analysis(path: str | Path) -> ThumbnailAnalysisSummary | None:
     """Every team the current analysis reconstructed, ignoring segment assignment.
 
-    Companion to :func:`load_thumbnail_team_assignments`, which by construction
-    returns nothing for the ~half of the corpus whose team count did not match
-    the segment count. Those videos still carry real recognitions, so a caller
-    building a video-wide candidate pool reads them from here and takes the
-    per-segment attachment from the assignment reader.
+    Companion to :func:`load_thumbnail_team_assignments`, which returns only
+    the teams L1 could confidently tie to a segment. Unassigned teams still
+    carry real recognitions, so a caller building a video-wide candidate pool
+    reads them from here and takes the per-segment attachment from the
+    assignment reader.
 
     Returns ``None`` -- distinct from a summary with no teams -- when the
     artifact predates the thumbnail schema, so "never analysed" cannot be
@@ -183,15 +242,15 @@ def load_thumbnail_analysis(path: str | Path) -> ThumbnailAnalysisSummary | None
         if not REQUIRED_TABLES <= _table_names(connection):
             return None
         header = connection.execute(
-            "SELECT analysis_id, association_status FROM thumbnail_analysis WHERE is_current"
+            "SELECT analysis_id, association_status, association_json FROM thumbnail_analysis WHERE is_current"
         ).fetchone()
         if header is None:
             return None
         analysis_id = str(header[0])
         slots_by_team = _load_current_slots(connection)
-        # Reading order, matching the order `refresh_thumbnail_team_assignments`
-        # zips against segments, so team k here is the team L1 would attach to
-        # segment k. Consumers must not re-derive that order themselves.
+        # Display order only. Position here says nothing about which segment a
+        # team belongs to -- thumbnail layouts vary -- so consumers take that
+        # from `load_thumbnail_team_assignments`, never from this order.
         teams = tuple(
             ThumbnailAnalysisTeam(
                 team_index=int(row[0]), row_index=int(row[1]), column_index=int(row[2]),
@@ -208,6 +267,7 @@ def load_thumbnail_analysis(path: str | Path) -> ThumbnailAnalysisSummary | None
             analysis_id=analysis_id,
             association_status=str(header[1]),
             teams=teams,
+            association=json.loads(header[2] or "{}"),
         )
     finally:
         connection.close()
@@ -276,9 +336,34 @@ def _ensure_schema(connection: Any) -> None:
         CREATE TABLE IF NOT EXISTS thumbnail_team_segment_assignment (
           analysis_id VARCHAR NOT NULL, team_index INTEGER NOT NULL, attempt_index INTEGER NOT NULL,
           team_index_in_attempt INTEGER NOT NULL, method VARCHAR NOT NULL,
-          PRIMARY KEY (analysis_id, team_index)
+          PRIMARY KEY (analysis_id, attempt_index, team_index_in_attempt)
         );
     """)
+    _migrate_assignment_key(connection)
+
+
+def _migrate_assignment_key(connection: Any) -> None:
+    """Re-key assignments on the segment so one team may cover several segments.
+
+    Artifacts written before roster-overlap matching keyed this table on the
+    thumbnail team. Every old row is still unique per segment (the old rule
+    was one-to-one), so rows are carried over rather than dropped.
+    """
+    row = connection.execute(
+        """SELECT constraint_column_names FROM duckdb_constraints()
+           WHERE table_name = 'thumbnail_team_segment_assignment' AND constraint_type = 'PRIMARY KEY'"""
+    ).fetchone()
+    if row is None or list(row[0]) != ["analysis_id", "team_index"]:
+        return
+    connection.execute("ALTER TABLE thumbnail_team_segment_assignment RENAME TO thumbnail_team_segment_assignment_v1")
+    connection.execute("""
+        CREATE TABLE thumbnail_team_segment_assignment (
+          analysis_id VARCHAR NOT NULL, team_index INTEGER NOT NULL, attempt_index INTEGER NOT NULL,
+          team_index_in_attempt INTEGER NOT NULL, method VARCHAR NOT NULL,
+          PRIMARY KEY (analysis_id, attempt_index, team_index_in_attempt)
+        )""")
+    connection.execute("INSERT INTO thumbnail_team_segment_assignment SELECT * FROM thumbnail_team_segment_assignment_v1")
+    connection.execute("DROP TABLE thumbnail_team_segment_assignment_v1")
 
 
 def _insert_teams(connection: Any, artifact: ThumbnailAnalysisArtifact) -> None:

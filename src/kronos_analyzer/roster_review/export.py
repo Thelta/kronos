@@ -68,6 +68,7 @@ def create_review_bundle(data: Any, season: str, output: Path, *, progress=None)
             [SeasonVideoInput(video, path) for video, path in sources if path],
             output_path=root / "season.duckdb", review_store=snapshot,
             student_join=data.join, progress=progress,
+            discovery_path=getattr(data, "discovery_db", None),
         )
         if progress:
             progress("Packaging database, JSON, CSV, and HTML")

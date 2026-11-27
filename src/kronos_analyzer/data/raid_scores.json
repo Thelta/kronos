@@ -1,0 +1,175 @@
+{
+ "_comment": [
+  "Score of a cleared Total Assault run: floor(max_points[difficulty] - points_per_ms[difficulty] * summed battle time of every team in the run).",
+  "max_points / points_per_ms are plana's NEW_*_SECOND_RAID tables (shittim lib/difficulty.py); they equal RaidStageExcel MaximumAcquisitionScore and PerSecondMinusScore / 10000.",
+  "boss_total_hp maps the boss's full HP to its difficulty (RaidStageExcel BossCharacterId -> CharacterStatExcel MaxHP100, JP r97)."
+ ],
+ "difficulties": [
+  "Normal",
+  "Hard",
+  "VeryHard",
+  "Hardcore",
+  "Extreme",
+  "Insane",
+  "Torment",
+  "Lunatic"
+ ],
+ "by_timer_seconds": {
+  "180": {
+   "max_points": [
+    911000,
+    1822000,
+    3644000,
+    7288000,
+    14576000,
+    26161600,
+    39716000,
+    53603000
+   ],
+   "points_per_ms": [
+    0.12,
+    0.24,
+    0.48,
+    0.96,
+    1.44,
+    1.92,
+    2.4,
+    2.88
+   ]
+  },
+  "240": {
+   "max_points": [
+    959000,
+    1918000,
+    3836000,
+    7672000,
+    15344000,
+    27928000,
+    40348000,
+    54393000
+   ],
+   "points_per_ms": [
+    0.12,
+    0.24,
+    0.48,
+    0.96,
+    1.44,
+    1.92,
+    2.4,
+    2.88
+   ]
+  },
+  "270": {
+   "max_points": [
+    986700,
+    1973400,
+    3946800,
+    7893600,
+    15762880,
+    28653016,
+    41142000,
+    55032000
+   ],
+   "points_per_ms": [
+    0.12,
+    0.24,
+    0.48,
+    0.96,
+    1.44,
+    1.92,
+    2.4,
+    2.88
+   ]
+  }
+ },
+ "boss_total_hp": {
+  "Decagrammaton: Binah": {
+   "300000": "Normal",
+   "800000": "Hard",
+   "1100000": "VeryHard",
+   "2000000": "Hardcore",
+   "4500000": "Extreme",
+   "7700000": "Insane",
+   "23000000": "Torment",
+   "50000000": "Lunatic"
+  },
+  "Decagrammaton: Chesed": {
+   "80000": "Normal",
+   "311000": "Hard",
+   "504000": "VeryHard",
+   "780000": "Hardcore",
+   "3400000": "Extreme",
+   "6400000": "Insane",
+   "21000000": "Torment"
+  },
+  "Slumpia: ShiroKuro": {
+   "280000": "Normal",
+   "550000": "Hard",
+   "675000": "VeryHard",
+   "1200000": "Hardcore",
+   "4500000": "Extreme",
+   "10000000": "Insane",
+   "35000000": "Torment"
+  },
+  "Communio Sanctorum: Hieronymus": {
+   "400000": "Normal",
+   "900000": "Hard",
+   "1350000": "VeryHard",
+   "2500000": "Hardcore",
+   "6000000": "Extreme",
+   "24000000": "Insane",
+   "42000000": "Torment",
+   "280000000": "Lunatic"
+  },
+  "Kaitenger: KAITEN FX Mk.0": {
+   "120000": "Normal",
+   "250000": "Hard",
+   "500000": "VeryHard",
+   "1300000": "Hardcore",
+   "5000000": "Extreme",
+   "6000000": "Insane",
+   "40000000": "Torment",
+   "230000000": "Lunatic"
+  },
+  "The Library of Lore: Perorodzilla": {
+   "380000": "Normal",
+   "1100000": "Hard",
+   "1600000": "VeryHard",
+   "2500000": "Hardcore",
+   "8000000": "Extreme",
+   "22000000": "Insane",
+   "44000000": "Torment",
+   "176000000": "Lunatic"
+  },
+  "Decagrammaton: Hod": {
+   "80000": "Normal",
+   "125000": "Hard",
+   "300000": "VeryHard",
+   "480000": "Hardcore",
+   "1600000": "Extreme",
+   "2800000": "Insane",
+   "18000000": "Torment",
+   "75000000": "Lunatic"
+  },
+  "Slumpia: Goz": {
+   "300000": "Normal",
+   "945000": "Hard",
+   "2100000": "VeryHard",
+   "3150000": "Hardcore",
+   "13000000": "Extreme",
+   "30000000": "Insane",
+   "50000000": "Torment",
+   "200000000": "Lunatic"
+  },
+  "Wakamo: Hovercraft": {
+   "30000": "Normal",
+   "100000": "Hard",
+   "500000": "VeryHard",
+   "1250000": "Hardcore",
+   "5000000": "Extreme",
+   "12500000": "Insane",
+   "20000000": "Torment",
+   "75000000": "Lunatic"
+  }
+ }
+}

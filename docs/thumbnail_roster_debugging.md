@@ -6,6 +6,12 @@ NMS, aligns with one of six row slots, and has usable ArcFace evidence.
 
 ## Run the debugger
 
+The recommended portrait pair is now
+`outputs/kronos_arcface_star_v5_count_s7.onnx` with
+`outputs/portrait_embeddings.star_v5_count_s7.duckdb` (see the README section
+"Attach thumbnail evidence for a whole season"). Pass them with the debugger's model
+and cache options; the example below shows the older July pair.
+
 ```powershell
 uv run python tools/thumbnail_roster_debug.py `
   --input samples/thumbnails/S87 `

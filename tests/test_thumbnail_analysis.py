@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -18,15 +19,16 @@ from kronos_analyzer.thumbnail_analysis import (
 )
 from kronos_analyzer.thumbnail_analysis_store import (
     attach_thumbnail_analysis,
+    load_thumbnail_analysis,
     load_thumbnail_team_assignments,
     refresh_thumbnail_team_assignments,
 )
 
 
-def slot(index: int, state: str = "recognized") -> ThumbnailAnalysisSlot:
+def slot(index: int, state: str = "recognized", member: tuple[str, str] = ("Aru", "10000")) -> ThumbnailAnalysisSlot:
     return ThumbnailAnalysisSlot(
-        slot_index=index, state=state, character_id="Aru" if state == "recognized" else None,
-        student_id="10000" if state == "recognized" else None,
+        slot_index=index, state=state, character_id=member[0] if state == "recognized" else None,
+        student_id=member[1] if state == "recognized" else None,
         identity_resolution_status="resolved" if state == "recognized" else "not_applicable",
         identity_resolution_method="dev_name" if state == "recognized" else None,
         box=(index, 0, index + 1, 1) if state != "missing" else None,
@@ -39,15 +41,60 @@ def slot(index: int, state: str = "recognized") -> ThumbnailAnalysisSlot:
     )
 
 
+# Two disjoint real rosters: (portrait label, SchaleDB id, JP display name).
+ROSTERS = (
+    (("Aru", "10000", "アル"), ("Mutsuki", "13006", "ムツキ"), ("Kayoko", "13005", "カヨコ"),
+     ("Haruka", "16000", "ハルカ"), ("Hina", "10004", "ヒナ"), ("Iori", "10006", "イオリ")),
+    (("Shiroko", "10010", "シロコ"), ("Hoshino", "10005", "ホシノ"), ("Nonomi", "13004", "ノノミ"),
+     ("Serika", "13008", "セリカ"), ("Ayane", "23005", "アヤネ"), ("Ako", "20008", "アコ")),
+)
+
+
 def artifact(*, team_count: int = 1, partial: bool = False) -> ThumbnailAnalysisArtifact:
     teams = []
     for index in range(team_count):
-        slots = tuple(slot(slot_index, "missing" if partial and slot_index == 2 else "recognized") for slot_index in range(6))
+        slots = tuple(slot(slot_index, "missing" if partial and slot_index == 2 else "recognized",
+                           ROSTERS[index][slot_index][:2]) for slot_index in range(6))
         teams.append(ThumbnailAnalysisTeam(index, 0, index, (0.0, 0.0, 6.0, 1.0), "partial" if partial else "complete", slots))
     return ThumbnailAnalysisArtifact(
         THUMBNAIL_ANALYSIS_ARTIFACT_VERSION, "analysis-1", "video", "thumbnail.jpg", "hash", 100, 50,
         "2026-08-26T00:00:00+00:00", "completed", {}, {}, tuple(teams),
     )
+
+
+def create_l1(database: Path, segments: list[tuple[int, int, int, int]], cards: dict[int, int] | None = None,
+              select: dict[int, int] | None = None) -> None:
+    """Minimal L1 artifact: segments, plus skill cards / formation screens naming a roster.
+
+    ``cards`` maps a frame index to the roster whose six cards appear on it;
+    ``select`` maps a frame index to the roster read off the formation screen.
+    """
+    connection = duckdb.connect(str(database))
+    try:
+        connection.execute(
+            "CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, started_frame_index BIGINT, "
+            "ended_frame_index BIGINT, started_video_time_ms BIGINT, ended_video_time_ms BIGINT, result_outcome VARCHAR, "
+            "transition_kind VARCHAR, roster_json VARCHAR)")
+        connection.execute("CREATE TABLE frame_events (frame_index BIGINT, video_time_ms BIGINT, scene VARCHAR, scene_payload_json VARCHAR)")
+        connection.execute("CREATE TABLE skill_detections (frame_index BIGINT, character_id VARCHAR, empty_flag BOOLEAN, "
+                           "similarity DOUBLE, similarity_margin DOUBLE)")
+        insert_segments(connection, segments)
+        for frame, roster in (cards or {}).items():
+            connection.executemany("INSERT INTO skill_detections VALUES (?, ?, false, 0.9, 0.3)",
+                                   [[frame, f"Skill_Portrait_{member[0]}"] for member in ROSTERS[roster]])
+        for frame, roster in (select or {}).items():
+            payload = {"students": [{"slot_index": index + 1, "raw_name": member[2], "name": member[2]}
+                                    for index, member in enumerate(ROSTERS[roster])]}
+            connection.execute("INSERT INTO frame_events VALUES (?, ?, 'character_select', ?)",
+                               [frame, frame * 100, json.dumps(payload, ensure_ascii=False)])
+    finally:
+        connection.close()
+
+
+def insert_segments(connection: duckdb.DuckDBPyConnection, segments: list[tuple[int, int, int, int]]) -> None:
+    if segments:
+        connection.executemany("INSERT INTO raid_team_segments VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, NULL)",
+                               [list(segment) for segment in segments])
 
 
 class ThumbnailAnalysisArtifactTests(unittest.TestCase):
@@ -93,35 +140,104 @@ class ThumbnailAnalysisArtifactTests(unittest.TestCase):
 
 
 class ThumbnailAnalysisStoreTests(unittest.TestCase):
-    def test_exact_count_assignment_and_reader_overlay_data(self) -> None:
+    def test_roster_overlap_assignment_ignores_thumbnail_order(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "video.analysis.duckdb"
-            connection = duckdb.connect(str(database))
-            connection.execute("CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, started_frame_index BIGINT, ended_frame_index BIGINT)")
-            connection.execute("INSERT INTO raid_team_segments VALUES (1, 0, 10, 20), (1, 1, 30, 40)")
-            connection.close()
+            # Gameplay fields roster 1 first; the thumbnail lists roster 0 first.
+            create_l1(database, [(1, 0, 10, 20), (1, 1, 30, 40)], cards={12: 1, 35: 0})
             result = attach_thumbnail_analysis(database, artifact(team_count=2))
-            self.assertEqual(result["status"], "ordinal_exact_team_count")
+            self.assertEqual(result["status"], "roster_overlap_complete")
             assigned = load_thumbnail_team_assignments(database)
-            self.assertEqual(sorted(assigned), [(1, 0), (1, 1)])
+            self.assertEqual({key: team.team_index for key, team in assigned.items()}, {(1, 0): 1, (1, 1): 0})
+            summary = load_thumbnail_analysis(database)
+            self.assertEqual(summary.association["method"], "roster_overlap")
+            self.assertEqual([(segment["overlap"], segment["margin"]) for segment in summary.association["segments"]],
+                             [(6, 6), (6, 6)])
+            # Listed first, played second: L1 flags the layout for review.
+            self.assertTrue(summary.association["order_mismatch"])
+            self.assertTrue(result["order_mismatch"])
+            connection = duckdb.connect(str(database), read_only=True)
+            try:
+                self.assertEqual({row[0] for row in connection.execute(
+                    "SELECT method FROM thumbnail_team_segment_assignment").fetchall()}, {"roster_overlap"})
+            finally:
+                connection.close()
 
-    def test_count_mismatch_abstains(self) -> None:
+    def test_character_select_alone_is_roster_evidence(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "video.analysis.duckdb"
-            connection = duckdb.connect(str(database))
-            connection.execute("CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, started_frame_index BIGINT, ended_frame_index BIGINT)")
-            connection.execute("INSERT INTO raid_team_segments VALUES (1, 0, 10, 20)")
-            connection.close()
+            create_l1(database, [(1, 0, 10, 20), (1, 1, 30, 40)], select={2: 1, 3: 1, 25: 0, 26: 0})
             result = attach_thumbnail_analysis(database, artifact(team_count=2))
-            self.assertEqual(result["status"], "count_mismatch")
+            self.assertEqual(result["status"], "roster_overlap_complete")
+            self.assertEqual({key: team.team_index for key, team in load_thumbnail_team_assignments(database).items()},
+                             {(1, 0): 1, (1, 1): 0})
+
+    def test_count_mismatch_assigns_what_rosters_support(self) -> None:
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "video.analysis.duckdb"
+            create_l1(database, [(1, 0, 10, 20)], cards={15: 1})
+            result = attach_thumbnail_analysis(database, artifact(team_count=2))
+            self.assertEqual((result["status"], result["assigned_team_count"]), ("roster_overlap_partial", 1))
+            self.assertEqual({key: team.team_index for key, team in load_thumbnail_team_assignments(database).items()},
+                             {(1, 0): 1})
+            self.assertEqual([team["reason"] for team in load_thumbnail_analysis(database).association["teams"]],
+                             ["unmatched", "assigned"])
+
+    def test_restarted_team_covers_both_segments(self) -> None:
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "video.analysis.duckdb"
+            create_l1(database, [(1, 0, 10, 20), (2, 0, 30, 40), (2, 1, 50, 60)], cards={15: 0, 35: 0, 55: 1})
+            result = attach_thumbnail_analysis(database, artifact(team_count=2))
+            self.assertEqual((result["status"], result["assigned_segment_count"]), ("roster_overlap_complete", 3))
+            self.assertEqual({key: team.team_index for key, team in load_thumbnail_team_assignments(database).items()},
+                             {(1, 0): 0, (2, 0): 0, (2, 1): 1})
+            self.assertFalse(result["order_mismatch"])
+
+    def test_formation_screen_counts_only_for_the_next_segment(self) -> None:
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "video.analysis.duckdb"
+            # The second team's formation was never captured. Its segment must
+            # not inherit roster 0's formation, or roster 0 would tie it.
+            create_l1(database, [(1, 0, 10, 20), (1, 1, 30, 40)], cards={35: 1}, select={2: 0, 3: 0})
+            attach_thumbnail_analysis(database, artifact(team_count=2))
+            self.assertEqual({key: team.team_index for key, team in load_thumbnail_team_assignments(database).items()},
+                             {(1, 0): 0, (1, 1): 1})
+
+    def test_old_team_keyed_assignment_table_is_migrated(self) -> None:
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "video.analysis.duckdb"
+            create_l1(database, [(1, 0, 10, 20), (2, 0, 30, 40)], cards={15: 0, 35: 0})
+            connection = duckdb.connect(str(database))
+            connection.execute(
+                "CREATE TABLE thumbnail_team_segment_assignment (analysis_id VARCHAR NOT NULL, team_index INTEGER NOT NULL, "
+                "attempt_index INTEGER NOT NULL, team_index_in_attempt INTEGER NOT NULL, method VARCHAR NOT NULL, "
+                "PRIMARY KEY (analysis_id, team_index))")
+            connection.execute("INSERT INTO thumbnail_team_segment_assignment VALUES ('old', 0, 1, 0, 'ordinal_exact_team_count')")
+            connection.close()
+            attach_thumbnail_analysis(database, artifact())
+            connection = duckdb.connect(str(database), read_only=True)
+            try:
+                self.assertEqual(connection.execute(
+                    "SELECT analysis_id, team_index, attempt_index FROM thumbnail_team_segment_assignment "
+                    "ORDER BY analysis_id, attempt_index").fetchall(),
+                    [("analysis-1", 0, 1), ("analysis-1", 0, 2), ("old", 0, 1)])
+            finally:
+                connection.close()
+
+    def test_segment_without_roster_evidence_abstains(self) -> None:
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "video.analysis.duckdb"
+            create_l1(database, [(1, 0, 10, 20)])
+            result = attach_thumbnail_analysis(database, artifact())
+            self.assertEqual(result["status"], "roster_overlap_none")
             self.assertEqual(load_thumbnail_team_assignments(database), {})
+            association = load_thumbnail_analysis(database).association
+            self.assertEqual(association["segments"][0]["reason"], "no_roster_evidence")
 
     def test_no_reconstructable_team_is_recorded_without_inventing_slots(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "video.analysis.duckdb"
-            connection = duckdb.connect(str(database))
-            connection.execute("CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, started_frame_index BIGINT, ended_frame_index BIGINT)")
-            connection.close()
+            create_l1(database, [])
             original = artifact()
             no_team = ThumbnailAnalysisArtifact(
                 original.artifact_version, original.analysis_id, original.video_id, original.source_image_path,
@@ -135,10 +251,7 @@ class ThumbnailAnalysisStoreTests(unittest.TestCase):
     def test_second_analysis_keeps_prior_raw_rows_but_becomes_current(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "video.analysis.duckdb"
-            connection = duckdb.connect(str(database))
-            connection.execute("CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, started_frame_index BIGINT, ended_frame_index BIGINT)")
-            connection.execute("INSERT INTO raid_team_segments VALUES (1, 0, 10, 20)")
-            connection.close()
+            create_l1(database, [(1, 0, 10, 20)], cards={15: 0})
             first = artifact()
             second = replace(first, analysis_id="analysis-2", created_at="2026-08-27T00:00:00+00:00")
             attach_thumbnail_analysis(database, first)
@@ -152,28 +265,28 @@ class ThumbnailAnalysisStoreTests(unittest.TestCase):
             finally:
                 connection.close()
 
-    def test_assignment_refresh_clears_on_segment_replacement_without_touching_raw_rows(self) -> None:
+    def test_assignment_refresh_follows_segment_replacement_without_touching_raw_rows(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "video.analysis.duckdb"
-            connection = duckdb.connect(str(database))
-            connection.execute("CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, started_frame_index BIGINT, ended_frame_index BIGINT)")
-            connection.execute("INSERT INTO raid_team_segments VALUES (1, 0, 10, 20)")
-            connection.close()
+            create_l1(database, [(1, 0, 10, 20)], cards={15: 0})
             attach_thumbnail_analysis(database, artifact())
             connection = duckdb.connect(str(database))
             try:
                 self.assertEqual(connection.execute("SELECT count(*) FROM thumbnail_team_segment_assignment").fetchone()[0], 1)
                 raw_counts = connection.execute("SELECT (SELECT count(*) FROM thumbnail_teams), (SELECT count(*) FROM thumbnail_team_slots)").fetchone()
+                # Re-segmentation moved the cards into the second team's span.
                 connection.execute("DELETE FROM raid_team_segments")
-                connection.execute("INSERT INTO raid_team_segments VALUES (1, 0, 10, 20), (1, 1, 30, 40)")
+                insert_segments(connection, [(1, 0, 0, 9), (1, 1, 10, 40)])
                 outcome = refresh_thumbnail_team_assignments(connection)
-                self.assertEqual(outcome["status"], "count_mismatch")
-                self.assertEqual(connection.execute("SELECT count(*) FROM thumbnail_team_segment_assignment").fetchone()[0], 0)
+                self.assertEqual(outcome["status"], "roster_overlap_partial")
+                self.assertEqual(connection.execute(
+                    "SELECT attempt_index, team_index_in_attempt FROM thumbnail_team_segment_assignment").fetchall(), [(1, 1)])
                 self.assertEqual(connection.execute("SELECT (SELECT count(*) FROM thumbnail_teams), (SELECT count(*) FROM thumbnail_team_slots)").fetchone(), raw_counts)
-                connection.execute("DELETE FROM raid_team_segments WHERE team_index = 1")
+                connection.execute("DELETE FROM raid_team_segments")
+                insert_segments(connection, [(1, 0, 100, 200)])
                 outcome = refresh_thumbnail_team_assignments(connection)
-                self.assertEqual(outcome["status"], "ordinal_exact_team_count")
-                self.assertEqual(connection.execute("SELECT count(*) FROM thumbnail_team_segment_assignment").fetchone()[0], 1)
+                self.assertEqual(outcome["status"], "roster_overlap_none")
+                self.assertEqual(connection.execute("SELECT count(*) FROM thumbnail_team_segment_assignment").fetchone()[0], 0)
             finally:
                 connection.close()
 

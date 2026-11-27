@@ -29,6 +29,7 @@ import json
 import tempfile
 import threading
 import urllib.parse
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,11 +51,15 @@ from .raid_graph import (
     render_message,
 )
 from .schema import connect
+from .score_decision import SCORE_SOURCES, ScoreDecision, current_score_decisions, set_score_decision
+from .scores import ScoreComparison, SegmentContext, compare_scores
 from .stars import (
     STAR_STATES,
     decode as decode_star,
+    from_description,
     from_l1_roster,
     from_thumbnail,
+    raw_description_reading,
     raw_l1_reading,
 )
 from .slots import (
@@ -192,6 +197,10 @@ label.ew input:checked + span { color: #e55; font-weight: 600; }
           border-radius: 5px; padding: .25rem .45rem; }
 .member img { width: 38px; height: 38px; border-radius: 4px; object-fit: cover;
               background: #8882; }
+.member .grip { cursor: grab; color: #8a8a8a; font-size: 1rem; padding: 0 .1rem;
+                user-select: none; touch-action: none; }
+.member.dragging { opacity: .4; }
+.member .pos { font-variant-numeric: tabular-nums; font-weight: 600; }
 .member button { border: none; background: none; color: #c56; cursor: pointer;
                  font-size: 1rem; line-height: 1; padding: 0 .1rem; }
 /* The star is one ordered field with nine states -- yellow 1-5 then blue 1-4 --
@@ -285,6 +294,10 @@ form.status-form button { font: inherit; padding: .25rem .7rem; border-radius: 5
 form.status-form button.danger { border-color: #c56; color: #c56; }
 form.status-form button.undo { border-color: #4a8; color: #4a8; }
 .hint { color: #8a8a8a; font-size: .78rem; }
+/* In-place save feedback and failure text; see FETCH_FORMS_SCRIPT. */
+.seg.saved { animation: saved-flash 1.4s ease-out; }
+@keyframes saved-flash { from { box-shadow: 0 0 0 2px #4a8; } to { box-shadow: 0 0 0 2px #4a800; } }
+.form-error { color: #c56; font-size: .82rem; margin-top: .4rem; width: 100%; }
 
 /* Slot ordering. The number in front of a claimed student is that signal's own
    slot position, shown so a reviewer can see the order they are about to
@@ -303,11 +316,25 @@ form.status-form button.undo { border-color: #4a8; color: #4a8; }
 .order-clash .row > .lbl { min-width: 6.5rem; color: #8a8a8a; font-size: .74rem; }
 .order-clash img { width: 26px; height: 26px; border-radius: 4px;
                    object-fit: cover; background: #8882; }
+/* Sources disagree about who was on the team. Each row can fill the verdict
+   form in one click; the outlined faces are the students in dispute. */
+.source-choice { margin: .5rem .8rem; border: 1px solid #c935; border-radius: 5px;
+                 padding: .4rem .6rem; font-size: .8rem; background: #c931; }
+.source-choice h4 { margin: 0 0 .3rem; font-size: .76rem; text-transform: uppercase;
+                    letter-spacing: .04em; color: #c93; }
+.source-choice .row { display: flex; align-items: center; gap: .3rem;
+                      flex-wrap: wrap; margin: .15rem 0; }
+.source-choice .row > .lbl { min-width: 6.5rem; color: #8a8a8a; font-size: .74rem; }
+.source-choice img { width: 26px; height: 26px; border-radius: 4px;
+                     object-fit: cover; background: #8882; }
+.source-choice .differs img { outline: 2px solid #c56; outline-offset: 1px; }
+.source-choice button.use-source { margin-left: auto; font-size: .74rem; }
 """
 
 # One inline script for the whole page. It only edits the DOM of a form that is
-# then POSTed normally -- there is no client-side state that survives a submit,
-# so a lost or stale script cannot cause a wrong write.
+# then POSTed (see FETCH_FORMS_SCRIPT) -- the server re-renders the segment from
+# the store after every save, so no client-side state is trusted past a submit
+# and a lost or stale script cannot cause a wrong write.
 PICKER_SCRIPT = """
 const STUDENTS = %s;
 const PORTRAIT = %s;
@@ -317,6 +344,7 @@ const MAX_ROSTER = %d;
 // same list -- two hand-maintained copies would drift the first time the game
 // adds a rank.
 const STAR_OPTS = %s;
+const GRIP = %s;
 const PLACEHOLDER = 'add student \\u2014 JP, EN or id';
 function portrait(sid) { return PORTRAIT.replace('{student_id}', sid); }
 // s[3] is set only for students sharing a display name; it is what separates
@@ -342,18 +370,35 @@ function flash(form, text) {
 // Single source of truth for everything derived from the roster: which claims
 // are marked, and whether the picker still accepts input. Called after every
 // mutation so the two can never disagree.
+function roleOf(el) {
+  const sid = el.querySelector('input[name=sid]')?.value;
+  return STUDENTS.find(s => s[0] === sid)?.[4];
+}
+function manual(form) {
+  return form.querySelector('input[name=manual_order]')?.value === '1';
+}
 function sync(form) {
   const sids = new Set(rosterSids(form));
   const roster = form.querySelector('.roster');
   if (roster) {
     const children = [...roster.children];
-    const roleOf = el => {
-      const sid = el.querySelector('input[name=sid]')?.value;
-      return STUDENTS.find(s => s[0] === sid)?.[4];
-    };
     children.sort((a,b) => ({striker:0,special:1}[roleOf(a)] ?? 2)
                          - ({striker:0,special:1}[roleOf(b)] ?? 2));
     children.forEach(el => roster.appendChild(el));
+    // Numbers are only redrawn for a dragged order, which is exactly what the
+    // server will store (strikers from 1, specials from 5). A signal order may
+    // have gaps -- slot 3 unrecognised -- and renumbering it here would show
+    // positions a save would not write.
+    if (manual(form)) {
+      const next = {striker: 1, special: 5};
+      children.forEach(el => {
+        const pos = el.querySelector('.pos');
+        const role = roleOf(el);
+        if (pos) pos.textContent = role in next ? next[role]++ : '?';
+      });
+      const note = form.closest('.truth')?.querySelector('.slot-note');
+      if (note) note.textContent = ' · slot order set by hand';
+    }
   }
   const seg = form.closest('.seg');
   if (seg) {
@@ -403,22 +448,21 @@ function starRow(form, sid) {
     sel.appendChild(opt);
   });
   wrap.appendChild(sel);
-  if (d.l1 !== null && d.l1 !== undefined) {
-    const hit = STAR_OPTS.find(o => o[0] === d.l1);
+  // Text and title come from the server (StarProposal.alternatives) so this
+  // row and a server-rendered one cannot disagree about what they say.
+  (d.alts || []).forEach(a => {
     const alt = document.createElement('button');
     alt.type = 'button';
     alt.className = 'star-alt';
-    alt.dataset.star = d.l1;
-    alt.textContent = 'l1: ' + (hit ? hit[1] : '?');
-    alt.title = 'l1_roster read this badge differently from thumbnail. '
-      + 'Click to select this value.'
-      + (d.raw ? ' (raw: ' + d.raw + ')' : '');
+    alt.dataset.star = a.v;
+    alt.textContent = a.x;
+    alt.title = a.t;
     alt.addEventListener('click', () => {
-      sel.value = sid + ':' + d.l1;
+      sel.value = sid + ':' + a.v;
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     });
     wrap.appendChild(alt);
-  }
+  });
   return wrap;
 }
 function addMember(form, sid) {
@@ -438,15 +482,19 @@ function addMember(form, sid) {
   const box = form.querySelector('.roster');
   const el = document.createElement('span');
   el.className = 'member';
-  el.innerHTML = '<img loading="lazy" src="' + portrait(sid) + '" alt="">'
+  el.innerHTML = GRIP + '<img loading="lazy" src="' + portrait(sid) + '" alt="">'
     + '<span>' + s[1] + '<br><span class="en">' + label(s) + '</span></span>'
     + '<input type="hidden" name="sid" value="' + sid + '">'
     + '<button type="button" title="remove">x</button>';
-  el.querySelector('span').appendChild(starRow(form, sid));
+  const text = el.querySelector(':scope > span:not(.grip)');
+  text.appendChild(starRow(form, sid));
   const roleLabel = document.createElement('span');
   roleLabel.className = 'hint';
-  roleLabel.textContent = ' · ' + (s[4] || 'role unknown');
-  el.querySelector('span').appendChild(roleLabel);
+  roleLabel.textContent = ' · ' + (s[4] || 'role unknown') + ' ';
+  const pos = document.createElement('span');
+  pos.className = 'pos';
+  roleLabel.appendChild(pos);
+  text.appendChild(roleLabel);
   el.querySelector('button').onclick = () => removeMember(el);
   box.appendChild(el);
   sync(form);
@@ -465,7 +513,70 @@ function wireClaims(seg) {
     };
   });
 }
+// "use this" in the source picker: replace the verdict roster with one
+// source's students. Goes through addMember, so the team and role caps hold
+// exactly as for a hand-picked roster; nothing is submitted.
+function wireSources(seg) {
+  const form = seg.querySelector('form.truth-form');
+  if (!form) return;
+  seg.querySelectorAll('button.use-source').forEach(b => {
+    b.onclick = () => {
+      form.querySelectorAll('.roster .member').forEach(el => el.remove());
+      (b.dataset.sids || '').split(' ').filter(Boolean)
+        .forEach(sid => addMember(form, sid));
+      sync(form);
+    };
+  });
+}
+// Reordering by drag, within a role group only: strikers occupy 1-4 and
+// specials 5-6 whatever the order, so a cross-group drop has nothing to mean.
+// Marks the form `manual_order` only when the order really changed, so picking
+// a chip up and putting it back does not take the order away from the signals.
+function wireDrag(form) {
+  const roster = form.querySelector('.roster');
+  if (!roster || roster._dragWired) return;
+  roster._dragWired = true;
+  let dragged = null, before = '';
+  const release = () => roster.querySelectorAll('.member[draggable=true]')
+    .forEach(el => { if (el !== dragged) el.draggable = false; });
+  roster.addEventListener('pointerdown', e => {
+    const grip = e.target.closest('.grip');
+    if (grip) grip.closest('.member').draggable = true;
+  });
+  roster.addEventListener('pointerup', release);
+  roster.addEventListener('dragstart', e => {
+    dragged = e.target.closest('.member');
+    if (!dragged) return;
+    before = rosterSids(form).join(',');
+    dragged.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', '');
+  });
+  roster.addEventListener('dragover', e => {
+    if (!dragged) return;
+    const over = e.target.closest('.member');
+    if (!over || over.parentNode !== roster) return;
+    e.preventDefault();
+    if (over === dragged || roleOf(over) !== roleOf(dragged)) return;
+    const box = over.getBoundingClientRect();
+    const after = e.clientX > box.left + box.width / 2;
+    roster.insertBefore(dragged, after ? over.nextSibling : over);
+  });
+  roster.addEventListener('drop', e => { if (dragged) e.preventDefault(); });
+  roster.addEventListener('dragend', () => {
+    if (!dragged) return;
+    dragged.classList.remove('dragging');
+    dragged.draggable = false;
+    dragged = null;
+    if (rosterSids(form).join(',') !== before) {
+      const flag = form.querySelector('input[name=manual_order]');
+      if (flag) flag.value = '1';
+    }
+    sync(form);
+  });
+}
 function wire(form) {
+  wireDrag(form);
   form.querySelectorAll('button.star-alt').forEach(button => {
     button.addEventListener('click', () => {
       const sel = button.closest('.star-row')?.querySelector('select.star');
@@ -514,12 +625,18 @@ function wire(form) {
       list.style.top = (r.bottom + 4) + 'px';
     }
   };
-  window.addEventListener('resize', () => {
+  // Window-level, so a form swapped out after a save must unhook itself or
+  // every save would leave another pair of listeners on a detached node.
+  const reposition = () => {
+    if (!form.isConnected) {
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+      return;
+    }
     if (list.classList.contains('open')) place();
-  });
-  window.addEventListener('scroll', () => {
-    if (list.classList.contains('open')) place();
-  }, true);
+  };
+  window.addEventListener('resize', reposition);
+  window.addEventListener('scroll', reposition, true);
   input.addEventListener('input', render);
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter') {
@@ -578,13 +695,200 @@ function wireBoxes(seg) {
     li.addEventListener('mouseleave', () => light(false));
   });
 }
-document.querySelectorAll('form.truth-form').forEach(wire);
-document.querySelectorAll('.seg').forEach(wireClaims);
-wireEvidence(document);
-document.querySelectorAll('.seg').forEach(wireBoxes);
-// The server already marks claims against the prefill; re-running sync here
-// makes the client the single authority from the first paint onwards.
-document.querySelectorAll('form.truth-form').forEach(sync);
+// Wires everything inside `root`: the whole document on load, or a single
+// segment card that was just swapped in after a save. Every handler is attached
+// to elements, never to a document-level selector, so running this on a fresh
+// fragment cannot double-wire the segments already on the page.
+function initRoot(root) {
+  const segs = (root.matches && root.matches('.seg'))
+    ? [root] : Array.from(root.querySelectorAll('.seg'));
+  const forms = Array.from(root.querySelectorAll('form.truth-form'));
+  forms.forEach(wire);
+  segs.forEach(wireClaims);
+  segs.forEach(wireSources);
+  wireEvidence(root);
+  segs.forEach(wireBoxes);
+  // The server already marks claims against the prefill; re-running sync here
+  // makes the client the single authority from the first paint onwards.
+  forms.forEach(sync);
+}
+initRoot(document);
+"""
+
+
+# Submits the review forms with fetch and swaps the answer into the page, so a
+# verdict no longer reloads it. A reload lost every open <details>, every unsaved
+# edit in other segments, the video player state and -- worst -- re-ran the raid
+# graph iframe (seconds of server compute), whose resize after the anchor jump
+# shoved the page around. Delegated on `document`, so a swapped-in form needs no
+# rewiring, and it stands down (leaving the plain POST + 303 alone) when fetch is
+# unavailable. Raw string, not a %-format template, so braces and percents are free.
+FETCH_FORMS_SCRIPT = r"""
+(() => {
+  const ACTIONS = ['/truth', '/sequence', '/video-status', '/score-decision'];
+  if (!window.fetch || !window.DOMParser) return;
+
+  // The failure message sits inside the form that failed, and nothing in the
+  // form is touched: the roster, ticks and note the reviewer typed stay put so
+  // they can fix the problem and press the button again.
+  function showError(form, text) {
+    let box = form.querySelector(':scope > .form-error');
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'form-error';
+      box.setAttribute('role', 'alert');
+      form.appendChild(box);
+    }
+    box.textContent = text;
+  }
+  function clearError(form) {
+    const box = form.querySelector(':scope > .form-error');
+    if (box) box.remove();
+  }
+  function fragment(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html.trim();
+    return tpl.content;
+  }
+  // <details> the reviewer had open inside the card that is being replaced.
+  function openState(el) {
+    return Array.from(el.querySelectorAll('details')).map(d => d.open);
+  }
+  function restoreOpen(el, state) {
+    el.querySelectorAll('details').forEach((d, i) => { if (state[i]) d.open = true; });
+  }
+  function flashSaved(el) {
+    el.classList.remove('saved');
+    void el.offsetWidth;            // restart the animation on back-to-back saves
+    el.classList.add('saved');
+    setTimeout(() => el.classList.remove('saved'), 1500);
+  }
+
+  function swapSegment(action, html) {
+    const fresh = fragment(html).firstElementChild;
+    const old = fresh && document.getElementById(fresh.id);
+    if (!old) throw new Error('saved, but the segment was not found on this page; reload to see it');
+    if (action === '/sequence') {
+      // Only the sequence box changes. Replacing the whole card would throw
+      // away roster edits the reviewer has not saved in this same segment.
+      const mine = fresh.querySelector('details.seq');
+      const was = old.querySelector('details.seq');
+      if (mine && was) { const open = was.open; was.replaceWith(mine); mine.open = open; }
+      flashSaved(old);
+      return;
+    }
+    const state = openState(old);
+    old.replaceWith(fresh);
+    restoreOpen(fresh, state);
+    initRoot(fresh);
+    flashSaved(fresh);
+  }
+
+  // The score panel is one element with a stable id, rendered by the server
+  // exactly as on a full page load.
+  function swapScore(html, flash) {
+    const fresh = fragment(html).firstElementChild;
+    const old = document.getElementById('score');
+    if (!fresh || !old) throw new Error('saved, but the score panel was not found; reload to see it');
+    old.replaceWith(fresh);
+    if (flash) flashSaved(fresh);
+  }
+  // A verdict or sequence change moves the calculated score (it needs every
+  // team of the first main run confirmed) and which results count as main.
+  async function refreshScore(videoId) {
+    const panel = document.getElementById('score');
+    // Never pull the panel out from under a note the reviewer is typing.
+    if (!panel || !videoId || panel.contains(document.activeElement)) return;
+    try {
+      const response = await fetch('/score-panel?video=' + encodeURIComponent(videoId),
+                                   {cache: 'no-store'});
+      if (response.ok) swapScore(await response.text(), false);
+    } catch (_) { /* the save itself succeeded; the panel catches up on reload */ }
+  }
+
+  async function refreshIndexTotals() {
+    // The row alone is swapped, so the counts above the list would go stale.
+    try {
+      const doc = new DOMParser().parseFromString(
+        await (await fetch('/', {cache: 'no-store'})).text(), 'text/html');
+      const header = document.querySelector('header');
+      const fresh = doc.querySelector('header');
+      if (header && fresh) header.replaceWith(fresh);
+      const list = document.querySelector('ul');
+      const freshList = doc.querySelector('ul');
+      if (list && freshList) list.replaceWith(freshList);
+    } catch (_) { /* cosmetic counters; the row itself already updated */ }
+  }
+
+  function swapStatus(form, reply) {
+    if (reply.kind === 'video') {
+      const block = document.getElementById('video-status');
+      if (!block) throw new Error('saved, but the status block was not found; reload to see it');
+      // The block sits above everything the reviewer is looking at and changes
+      // height (dropped notice vs. one-line control). Whatever sits below it is
+      // measured before and after and the scroll position takes up the
+      // difference, so the content under their eyes stays put. Measuring rather
+      // than computing the delta also absorbs the browser's own scroll anchoring.
+      const probe = document.querySelector('#video-body');
+      const before = probe ? probe.getBoundingClientRect().top : 0;
+      block.replaceWith(fragment(reply.html).firstElementChild);
+      if (probe) {
+        const shift = probe.getBoundingClientRect().top - before;
+        if (shift) window.scrollBy(0, shift);
+      }
+      const body = document.getElementById('video-body');
+      if (body) body.classList.toggle('dropped-body', !!reply.dropped);
+    } else {
+      const row = form.closest('li');
+      if (!row) throw new Error('saved, but the row was not found; reload to see it');
+      row.replaceWith(fragment(reply.html).firstElementChild);
+      refreshIndexTotals();
+    }
+  }
+
+  document.addEventListener('submit', async event => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const action = form.getAttribute('action');
+    if (!ACTIONS.includes(action)) return;
+    event.preventDefault();
+    if (form.dataset.busy) return;
+    // FormData(form) already includes controls outside the form that name it
+    // with form="<id>" -- the evidence-wrong ticks. The submitter's own
+    // name/value (save / unverifiable / not_a_team) is only included when it is
+    // passed explicitly.
+    let fd;
+    try { fd = new FormData(form, event.submitter); }
+    catch (_) {
+      fd = new FormData(form);
+      if (event.submitter && event.submitter.name) fd.append(event.submitter.name, event.submitter.value);
+    }
+    const body = new URLSearchParams(fd);
+    form.dataset.busy = '1';
+    clearError(form);
+    try {
+      const response = await fetch(action, {
+        method: 'POST', body,
+        headers: {'X-Requested-With': 'fetch'},
+      });
+      if (!response.ok) {
+        throw new Error((await response.text()).trim() || ('HTTP ' + response.status));
+      }
+      if (action === '/video-status') swapStatus(form, await response.json());
+      else if (action === '/score-decision') swapScore(await response.text(), true);
+      else {
+        swapSegment(action, await response.text());
+        refreshScore(fd.get('video_id'));
+      }
+    } catch (error) {
+      // Nothing was swapped on failure, so the form is still connected and
+      // still holds everything the reviewer typed.
+      showError(form.isConnected ? form : document.body, 'Not saved: ' + error.message);
+    } finally {
+      delete form.dataset.busy;
+    }
+  });
+})();
 """
 
 
@@ -603,6 +907,12 @@ class ReviewData:
     join: StudentJoin
     connection: Any
     lock: threading.Lock
+    # The background ingest, when the server was given a corpus to track.
+    # `None` serves the store as it stands, exactly as before.
+    rescanner: Any = None
+    # Discovery SQLite with each video's title, channel and description; the
+    # export reads its score from the title. `None` uses the exporter default.
+    discovery_db: Path | None = None
 
 
 def _fetch(connection: Any, sql: str, params: list[Any] | None = None) -> list[dict]:
@@ -646,9 +956,12 @@ def _slot_order_summary(connection: Any) -> dict[str, Any]:
     """
     grouped: dict[tuple[str, int, int], dict[str, list[dict[str, Any]]]] = {}
     for row in _fetch(connection,
-                      "SELECT video_id, start_frame, end_frame, signal, sid, "
-                      "evidence_json FROM claim_current "
-                      "WHERE start_frame IS NOT NULL AND signal IN "
+                      "SELECT c.video_id, c.start_frame, c.end_frame, c.signal, c.sid, "
+                      "c.evidence_json FROM claim_current c "
+                      "JOIN segment s USING (video_id, start_frame, end_frame) "
+                      "JOIN video v ON v.video_id = s.video_id "
+                      "AND v.last_seen_run = s.last_seen_run "
+                      "WHERE c.signal IN "
                       "('thumbnail', 'description', 'character_select')"):
         key = (row["video_id"], int(row["start_frame"]), int(row["end_frame"]))
         grouped.setdefault(key, {}).setdefault(row["signal"], []).append(row)
@@ -702,7 +1015,9 @@ def _slot_order_summary(connection: Any) -> dict[str, Any]:
                     for name in (first, second))
                 if orders[0] != orders[1]:
                     bucket["clashes"] += 1
-    segments = int(connection.execute("SELECT count(*) FROM segment").fetchone()[0])
+    segments = int(connection.execute(
+        "SELECT count(*) FROM segment s JOIN video v USING (video_id) "
+        "WHERE s.last_seen_run = v.last_seen_run").fetchone()[0])
     return {
         "by_signal": by_signal,
         # Segments with no slot-carrying claim at all, including those with no
@@ -774,9 +1089,9 @@ class SegmentEvidence:
     # so it is never derivable from the segment window.
     select_ms: int | None
     thumbnail: ThumbnailLayout | None
-    # `row_index` in a thumbnail claim's evidence is the analysis file's
-    # `team_index`; there is no `team_index` in the claim itself. Held here so
-    # the mapping is stated in one place.
+    # The thumbnail claim's `team_index`, which joins to
+    # `thumbnail_team_slots.team_index`. Not `row_index`: that is the grid row,
+    # shared by side-by-side teams and skipped past by a row with no layout.
     thumbnail_team: int | None
     marks: frozenset[tuple[str, str]]
     form_id: str
@@ -847,20 +1162,21 @@ def _select_ms(scan: dict[str, Any] | None) -> int | None:
 def _thumbnail_team(members: list[dict[str, Any]]) -> int | None:
     """Which thumbnail team this segment's claim came from.
 
-    A thumbnail claim's evidence has no ``team_index``; ``row_index`` is that
-    number, and it is what joins back to ``thumbnail_team_slots.team_index`` in
-    the analysis file. Taken from the members rather than the scan because the
-    scan does not carry it at all.
+    ``team_index`` is what joins back to ``thumbnail_team_slots.team_index`` in
+    the analysis file. ``row_index`` sits next to it in the evidence and is a
+    different number whenever teams share a row or a row failed to form a
+    team; using it boxed the wrong team on 17 S89 segments. Taken from the
+    members rather than the scan because the scan does not carry it at all.
     """
     for member in members:
         if not member.get("evidence_json"):
             continue
         try:
-            row = json.loads(member["evidence_json"]).get("row_index")
+            team = json.loads(member["evidence_json"]).get("team_index")
         except (TypeError, ValueError):
             continue
-        if row is not None:
-            return int(row)
+        if team is not None:
+            return int(team)
     return None
 
 
@@ -1088,9 +1404,11 @@ class StarProposal:
     """What the signals say about one student's star, before the reviewer rules.
 
     ``prefill`` is what the dropdown opens on. A stored verdict wins; otherwise
-    ``thumbnail`` wins when it read a value, with ``l1_roster`` as the fallback
-    when it is the only signal to read one. That preserves visible disagreements
-    for review without making an L1-only reading needlessly manual.
+    ``thumbnail`` wins when it read a value, then ``l1_roster``, then a
+    *certain* ``description`` reading. Game footage outranks the uploader's
+    text, which can be stale or describe a different account, but the text
+    still fills a box nobody else read. That preserves visible disagreements
+    for review without making a single-source reading needlessly manual.
     """
 
     sid: str
@@ -1102,6 +1420,13 @@ class StarProposal:
     # signal's proposal, so the heading can name the right source instead of
     # claiming `thumbnail` for a value that came from the store.
     from_verdict: bool = False
+    description: int | None = None
+    # False for a bare "star 5" with no weapon: see `stars.from_description`.
+    description_certain: bool = False
+    description_raw: str = ""
+    # Which source `prefill` came from: verdict, thumbnail, l1_roster or
+    # description. Empty when nothing proposed a star.
+    prefill_source: str = ""
 
     @property
     def shows_l1(self) -> bool:
@@ -1114,16 +1439,71 @@ class StarProposal:
         """
         return self.l1_roster is not None and self.l1_roster != self.thumbnail
 
+    @property
+    def shows_description(self) -> bool:
+        """Same rule as :attr:`shows_l1`, minus a duplicate of l1's button.
+
+        When thumbnail read nothing, the description is compared against the
+        reading that stands in for it, so a description that merely agrees with
+        the l1 fallback does not print a second button for the same value.
+        """
+        if self.description is None:
+            return False
+        if self.thumbnail is not None:
+            return self.description != self.thumbnail and not (
+                self.shows_l1 and self.description == self.l1_roster)
+        return self.description != self.l1_roster
+
+    def alternatives(self) -> list[dict[str, Any]]:
+        """The dissenting readings as click-to-select buttons, l1 first.
+
+        ``x`` is the button text and ``t`` its title; both are built here so
+        the server-rendered and script-built rows say exactly the same thing.
+        """
+        alts: list[dict[str, Any]] = []
+        if self.shows_l1:
+            state = decode_star(self.l1_roster)
+            alts.append({
+                "v": self.l1_roster,
+                "x": f"l1: {state.label if state else '?'}",
+                "t": ("l1_roster read this badge differently from thumbnail. "
+                      "Click to select this value."
+                      + (f" (raw: {self.l1_raw})" if self.l1_raw else "")),
+            })
+        if self.shows_description:
+            state = decode_star(self.description)
+            mark = "" if self.description_certain else "?"
+            alts.append({
+                "v": self.description,
+                "x": f"desc: {state.label if state else '?'}{mark}",
+                "t": ("The uploader's description gives a different star. "
+                      + ("" if self.description_certain else
+                         "It names star 5 with no weapon, which may be an "
+                         "omitted weapon rather than yellow 5. ")
+                      + "Click to select this value."
+                      + (f" (raw: {self.description_raw})"
+                         if self.description_raw else "")),
+            })
+        return alts
+
 
 def _star_proposals(
     claims: dict[str, list[dict[str, Any]]],
     verdict: TruthRecord | None,
+    video_description: list[dict[str, Any]] | None = None,
 ) -> dict[str, StarProposal]:
     """Per-student star readings for one segment, keyed by sid.
 
-    Covers every student either signal named plus every student already in a
+    Covers every student any signal named plus every student already in a
     verdict, so a member the reviewer added by hand last time keeps whatever
     star was saved for them even though no signal proposes one.
+
+    ``video_description`` is the description claim when it was stored for the
+    whole video rather than per segment. Roster membership from it is only a
+    candidate pool, but a student's star does not change within one video, so
+    its star readings apply to every segment. Only students some other source
+    already put on this segment are taken from it; the pool would otherwise
+    offer a star for every student in every team the uploader listed.
     """
     thumbnail: dict[str, int | None] = {}
     for row in claims.get("thumbnail", []):
@@ -1135,28 +1515,53 @@ def _star_proposals(
         l1[row["sid"]] = from_l1_roster(evidence)
         l1_raw[row["sid"]] = raw_l1_reading(evidence)
 
+    description: dict[str, tuple[int | None, bool]] = {}
+    description_raw: dict[str, str] = {}
+    for row in claims.get("description", []):
+        evidence = json.loads(row["evidence_json"])
+        description[row["sid"]] = from_description(evidence)
+        description_raw[row["sid"]] = raw_description_reading(evidence)
+
     # A rosterless verdict stores no members, exactly as in `_prefill_for`, so
     # there is nothing of it to honour and the signals stand.
     stored: dict[str, int | None] = {}
     if verdict is not None and verdict.status not in ROSTERLESS_STATUSES:
         stored = {member.sid: member.star for member in verdict.members}
 
+    named = set(thumbnail) | set(l1) | set(description) | set(stored)
+    for row in video_description or ():
+        if row["sid"] in named and row["sid"] not in description:
+            evidence = json.loads(row["evidence_json"])
+            description[row["sid"]] = from_description(evidence)
+            description_raw[row["sid"]] = raw_description_reading(evidence)
+
     proposals: dict[str, StarProposal] = {}
-    for sid in set(thumbnail) | set(l1) | set(stored):
+    for sid in named:
         # A stored NULL is "this verdict predates stars", not "the reviewer
         # chose blank": the 196 existing verdicts all look like that, and
         # blanking their dropdowns would make re-reviewing one mean retyping six
-        # stars by hand. Fall through to the thumbnail in that case.
-        saved = stored.get(sid)
-        thumbnail_star = thumbnail.get(sid)
+        # stars by hand. Fall through to the signals in that case.
+        desc_star, desc_certain = description.get(sid, (None, False))
+        ranked = (
+            ("verdict", stored.get(sid)),
+            ("thumbnail", thumbnail.get(sid)),
+            ("l1_roster", l1.get(sid)),
+            ("description", desc_star if desc_certain else None),
+        )
+        source, prefill = next(
+            ((name, value) for name, value in ranked if value is not None),
+            ("", None))
         proposals[sid] = StarProposal(
             sid=sid,
-            prefill=(saved if saved is not None else
-                     thumbnail_star if thumbnail_star is not None else l1.get(sid)),
-            thumbnail=thumbnail_star,
+            prefill=prefill,
+            thumbnail=thumbnail.get(sid),
             l1_roster=l1.get(sid),
             l1_raw=l1_raw.get(sid, ""),
-            from_verdict=saved is not None,
+            from_verdict=source == "verdict",
+            description=desc_star,
+            description_certain=desc_certain,
+            description_raw=description_raw.get(sid, ""),
+            prefill_source=source,
         )
     return proposals
 
@@ -1178,15 +1583,10 @@ def _star_select(sid: str, proposal: StarProposal | None) -> str:
         options.append(
             f'<option value="{_e(sid)}:{state.code}"{chosen}>'
             f'{_e(state.label)}</option>')
-    note = ""
-    if proposal is not None and proposal.shows_l1:
-        state = decode_star(proposal.l1_roster)
-        title = ("l1_roster read this badge differently from thumbnail. "
-                 "Click to select this value."
-                 + (f" (raw: {proposal.l1_raw})" if proposal.l1_raw else ""))
-        note = (f'<button type="button" class="star-alt" '
-                f'data-star="{proposal.l1_roster}" title="{_e(title)}">l1: '
-                f'{_e(state.label if state else "?")}</button>')
+    note = "".join(
+        f'<button type="button" class="star-alt" data-star="{alt["v"]}" '
+        f'title="{_e(alt["t"])}">{_e(alt["x"])}</button>'
+        for alt in (proposal.alternatives() if proposal is not None else ()))
     return (f'<select class="star" name="star" data-sid="{_e(sid)}">'
             f'{"".join(options)}</select>{note}')
 
@@ -1230,6 +1630,93 @@ def _render_order_clash(join: StudentJoin,
         'order.</p></div>')
 
 
+# Signals offered as a whole roster in the source picker, in display order.
+# `cards` is positive-only (a student whose cards were rarely seen falls under
+# the floor), so it can name someone another source lacks but its own gaps are
+# never treated as disagreement.
+SOURCE_SIGNALS = ("thumbnail", "character_select", "cards", "description", "l1_roster")
+PARTIAL_SOURCES = frozenset({"cards"})
+
+
+def _source_rosters(claims: dict[str, list[dict[str, Any]]]) -> list[tuple[str, list[str]]]:
+    """Each source's claimed roster for one segment, students in claim order."""
+    rosters = []
+    for signal in SOURCE_SIGNALS:
+        sids = list(dict.fromkeys(str(row["sid"]) for row in claims.get(signal) or ()))
+        if sids:
+            rosters.append((signal, sids))
+    return rosters
+
+
+def _sources_disagree(rosters: list[tuple[str, list[str]]]) -> bool:
+    """True when one source names a student a complete-roster source lacks."""
+    return any(
+        set(sids) - set(other)
+        for signal, sids in rosters
+        for other_signal, other in rosters
+        if other_signal != signal and other_signal not in PARTIAL_SOURCES)
+
+
+def _render_source_choice(join: StudentJoin, claims: dict[str, list[dict[str, Any]]]) -> str:
+    """When the sources disagree, offer each one's roster as a one-click verdict.
+
+    Nothing is picked here. The button only fills the verdict form below with
+    that source's students (the reviewer can still edit, and must still save),
+    so choosing the thumbnail over the formation screen is a recorded human
+    decision rather than a precedence rule. A student is outlined when some
+    complete-roster source does not name them -- the differences are what the
+    reviewer has to judge, so they are what the eye should land on.
+    """
+    rosters = _source_rosters(claims)
+    if len(rosters) < 2 or not _sources_disagree(rosters):
+        return ""
+    complete = [(signal, set(sids)) for signal, sids in rosters if signal not in PARTIAL_SOURCES]
+    rows = []
+    for signal, sids in rosters:
+        faces = "".join(
+            f'<span class="who{" differs" if any(sid not in other for name, other in complete if name != signal) else ""}"'
+            f' title="{_e(join.name(sid))} {_e(join.name_en(sid))}">{_portrait_img(sid)}</span>'
+            for sid in sids)
+        note = ' <span class="hint">(positive only)</span>' if signal in PARTIAL_SOURCES else ""
+        rows.append(
+            f'<div class="row"><span class="lbl">{_e(signal)}{note}</span>{faces}'
+            f'<button type="button" class="use-source" data-sids="{_e(" ".join(sids))}" '
+            f'title="replace the verdict roster below with {_e(signal)}&#39;s students">'
+            'use this</button></div>')
+    return (
+        '<div class="source-choice"><h4>sources differ: pick the correct one</h4>'
+        + "".join(rows)
+        + '<p class="hint">Outlined students are missing from another complete source. '
+        '“use this” only fills the verdict form; nothing is saved until you save.</p></div>')
+
+
+# Signals whose teams are matched to segments by roster and carry an
+# `order_mismatch` flag; the pill names the source.
+ORDER_FLAGGED_SIGNALS = ("thumbnail", "description")
+
+
+def _order_pills(scans: dict[str, list[dict[str, Any]]]) -> str:
+    """Warn when this segment's team sits elsewhere in a source's listing than
+    where it was played. The match is by roster, so this is not an error in the
+    match -- it says the thumbnail layout is not row-first, or the author listed
+    teams out of play order, which is the case an ordinal rule silently got wrong."""
+    pills = []
+    for signal in ORDER_FLAGGED_SIGNALS:
+        scan = (scans.get(signal) or [None])[0]
+        if scan is None or not scan.get("evidence_json"):
+            continue
+        evidence = json.loads(scan["evidence_json"])
+        if not evidence.get("order_mismatch"):
+            continue
+        reading, played = evidence.get("reading_rank"), evidence.get("play_rank")
+        detail = (f": listed {reading + 1}, played {played + 1}"
+                  if isinstance(reading, int) and isinstance(played, int) else "")
+        pills.append(f'<span class="pill warn" title="matched by roster; the {_e(signal)} '
+                     'lists its teams in a different order than they were played">'
+                     f'{_e(signal)} order differs{_e(detail)}</span>')
+    return "".join(pills)
+
+
 def _render_truth_form(
     data: ReviewData,
     video_id: str,
@@ -1257,11 +1744,11 @@ def _render_truth_form(
     prefill = [item.sid for item in positioned]
 
     members = "".join(
-        f'<span class="member">{_portrait_img(sid)}'
+        f'<span class="member">{_GRIP}{_portrait_img(sid)}'
         f'<span>{_e(data.join.name(sid))}<br>'
         f'<span class="en">{_e(data.join.name_en(sid))}</span>'
         f'<span class="hint"> · {_e(data.join.role(sid) or "role unknown")} '
-        f'{_e(positions.get(sid))}</span>'
+        f'<span class="pos">{_e(positions.get(sid))}</span></span>'
         f'<span class="star-row">{_star_select(sid, stars.get(sid))}</span>'
         f'</span>'
         f'<input type="hidden" name="sid" value="{_e(sid)}">'
@@ -1274,41 +1761,51 @@ def _render_truth_form(
                  f'{_e(verdict.status)}</span> ')
         if verdict.note:
             state += f'<span class="hint">{_e(verdict.note)}</span> '
+        if (verdict.start_frame, verdict.end_frame) != (
+                int(segment["start_frame"]), int(segment["end_frame"])):
+            state += (f'<span class="hint">carried over from frames '
+                      f'{_e(verdict.start_frame)}–{_e(verdict.end_frame)} '
+                      f'after re-analysis; saving records it for these bounds</span> ')
 
     # Says up front which signal a save will take slot positions from, so the
     # reviewer is not left to infer it from the store afterwards.
     if order is None:
-        slot_note = ('<span class="hint"> · no signal has a slot order; '
+        slot_note = ('<span class="hint slot-note"> · no signal has a slot order; '
                      'positions assigned within striker/special groups</span>')
     else:
-        slot_note = (f'<span class="hint"> · slot order from '
+        slot_note = (f'<span class="hint slot-note"> · slot order from '
                      f'{_e(order.signal)}</span>')
 
     # Named in the heading for the same reason the slot source is: the star
     # boxes are prefilled from one signal and the reviewer should not have to
     # infer which one from the values.
-    clashes = sum(1 for sid in prefill
-                  if sid in stars and stars[sid].shows_l1)
+    l1_clashes = sum(1 for sid in prefill
+                     if sid in stars and stars[sid].shows_l1)
+    desc_clashes = sum(1 for sid in prefill
+                       if sid in stars and stars[sid].shows_description)
     held = [stars[sid] for sid in prefill
             if sid in stars and stars[sid].prefill is not None]
     if not held:
-        # No signal read a badge for anybody here. Saying "from thumbnail"
-        # would name a source that supplied nothing.
+        # No signal read a badge for anybody here. Naming a source would
+        # name one that supplied nothing.
         star_note = '<span class="hint"> · no signal read a star</span>'
-    elif any(proposal.from_verdict for proposal in held):
-        star_note = ('<span class="hint"> · stars from the saved verdict, '
-                     'else thumbnail</span>')
     else:
-        star_note = '<span class="hint"> · stars from thumbnail</span>'
-    if clashes:
+        # Every source that actually filled a box, in precedence order, so
+        # an l1- or description-filled box is not credited to the thumbnail.
+        precedence = ("verdict", "thumbnail", "l1_roster", "description")
+        used = {proposal.prefill_source for proposal in held}
+        names = [("the saved verdict" if name == "verdict" else name)
+                 for name in precedence if name in used]
+        star_note = (f'<span class="hint"> · stars from '
+                     f'{_e(", else ".join(names))}</span>')
+    if l1_clashes:
         star_note += (f'<span class="pill warn">l1_roster differs on '
-                      f'{clashes}</span>')
+                      f'{l1_clashes}</span>')
+    if desc_clashes:
+        star_note += (f'<span class="pill warn">description differs on '
+                      f'{desc_clashes}</span>')
     star_data = {
-        sid: {
-            "p": proposal.prefill,
-            "l1": proposal.l1_roster if proposal.shows_l1 else None,
-            "raw": proposal.l1_raw if proposal.shows_l1 else "",
-        }
+        sid: {"p": proposal.prefill, "alts": proposal.alternatives()}
         for sid, proposal in stars.items()
     }
 
@@ -1326,6 +1823,12 @@ def _render_truth_form(
         f'<input type="hidden" name="video_id" value="{_e(video_id)}">'
         f'<input type="hidden" name="start_frame" value="{_e(start)}">'
         f'<input type="hidden" name="end_frame" value="{_e(end)}">'
+        # "1" once the reviewer drags, and already "1" when the saved verdict
+        # was dragged -- otherwise re-saving it to fix a star would silently
+        # hand the order back to the signals.
+        '<input type="hidden" name="manual_order" value="'
+        + ("1" if order is not None and order.signal == REVIEWER_ORDER else "")
+        + '">'
         + "".join(f'<input type="hidden" name="prefill" value="{_e(sid)}">'
                   for sid in prefill)
         # The star half of the prefill, hidden the same way and for the same
@@ -1361,6 +1864,47 @@ def _render_truth_form(
         '</div></form></div>')
 
 
+# `slot_source` for positions the reviewer set by dragging. Sits alongside the
+# signal names and `form`, so a consumer can trust or ignore it like any other.
+REVIEWER_ORDER = "reviewer"
+
+
+def _reviewer_order(join: StudentJoin, sids: list[str]) -> SlotOrder:
+    """The dragged order as positions: strikers from 1, specials from 5.
+
+    Each role group keeps its form order; the groups themselves are fixed by
+    role, which is also what the page enforces while dragging. Unknown-role
+    members go after the specials so they cannot take a real slot.
+    """
+    next_slot = {"striker": 1, "special": STRIKER_SLOTS + 1}
+    unknown = MAX_ROSTER_SIZE + 1
+    positions: dict[str, int] = {}
+    for sid in sids:
+        role = join.role(sid)
+        if role in next_slot:
+            positions[sid] = next_slot[role]
+            next_slot[role] += 1
+        else:
+            positions[sid] = unknown
+            unknown += 1
+    return SlotOrder(REVIEWER_ORDER, positions)
+
+
+def _verdict_order(verdict: TruthRecord | None) -> SlotOrder | None:
+    """A saved reviewer order, so the form redraws what was dragged."""
+    if verdict is None or not any(
+            member.slot_source == REVIEWER_ORDER for member in verdict.members):
+        return None
+    return SlotOrder(REVIEWER_ORDER, {
+        member.sid: member.slot_index for member in verdict.members
+        if member.slot_index is not None})
+
+
+# Drag handle. Only the handle starts a drag: making the whole chip draggable
+# fights the star dropdown inside it, which some browsers then refuse to open.
+_GRIP = '<span class="grip" title="drag to reorder within strikers or specials">⠿</span>'
+
+
 def _role_assignments(join: StudentJoin, sids: list[str], order: SlotOrder | None,
                       *, reject_overflow: bool = True):
     assignments = assign_slots(sids, order)
@@ -1379,7 +1923,7 @@ def _render_sequence_form(video_id: str, segment: dict[str, Any], override: Any)
     kind = override.sequence_kind if override else "main"
     options = "".join(f'<option value="{value}"{" selected" if value == kind else ""}>{label}</option>'
                       for value, label in (("main", "Main attempt"), ("showcase", "Showcase"), ("other", "Other sequence")))
-    return ('<details><summary>Attempt sequence</summary>'
+    return ('<details class="seq"><summary>Attempt sequence</summary>'
             '<p class="hint">Teams with the same sequence name belong together. '
             'Give an inserted showcase a different name; later teams can resume the original name.</p>'
             '<form class="status-form" method="post" action="/sequence">'
@@ -1474,19 +2018,52 @@ def _raid_graph_section(video_id: str) -> str:
         f"<script>{RAID_GRAPH_SCRIPT}</script></section>")
 
 
-def render_video(data: ReviewData, video_id: str) -> str:
+@dataclass(frozen=True, slots=True)
+class _VideoView:
+    """Everything one video's page is drawn from, read in a single locked pass.
+
+    Split out of ``render_video`` so a single segment can be re-rendered after a
+    save from exactly the same data and the same markup function as a full page
+    load; there is deliberately no second copy of the segment layout.
+    """
+
+    video_id: str
+    videos: list[str]
+    index: int
+    video: dict[str, Any]
+    segments: list[dict[str, Any]]
+    scans: list[dict[str, Any]]
+    claims: list[dict[str, Any]]
+    segment_signals: list[str]
+    video_signals: list[str]
+    verdicts: dict[tuple[int, int], TruthRecord]
+    sequences: dict[tuple[int, int], Any]
+    status: Any
+    marked: dict[tuple[int, int], set[tuple[str, str]]]
+    layout: Any
+    has_video: bool
+    score: ScoreComparison
+    decision: ScoreDecision | None
+
+
+def _bucket(rows: list[dict], start: int | None) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        if row["start_frame"] == start:
+            grouped.setdefault(row["signal"], []).append(row)
+    return grouped
+
+
+def _video_view(data: ReviewData, video_id: str) -> _VideoView | None:
     with data.lock:
         connection = data.connection
         videos = _video_ids(connection)
         if video_id not in videos:
-            return "<h1>unknown video</h1>"
+            return None
         index = videos.index(video_id)
         video = _fetch(connection,
                        "SELECT * FROM video WHERE video_id = ?", [video_id])[0]
-        segments = _fetch(
-            connection,
-            "SELECT * FROM segment WHERE video_id = ? ORDER BY start_frame, end_frame",
-            [video_id])
+        segments = _current_segments(connection, video_id)
         scans = _fetch(
             connection, "SELECT * FROM scan_current WHERE video_id = ?", [video_id])
         claims = _fetch(
@@ -1499,16 +2076,9 @@ def render_video(data: ReviewData, video_id: str) -> str:
             {row["signal"] for row in scans if row["start_frame"] is not None})
         video_signals = sorted(
             {row["signal"] for row in scans if row["start_frame"] is None})
-        verdicts = current_truth(connection, video_id)
-        from .sequences import current_sequence_overrides
-        sequences = current_sequence_overrides(connection, video_id)
-        for segment in segments:
-            key = (int(segment["start_frame"]), int(segment["end_frame"]))
-            if key not in sequences and segment.get("reattach_decision") == "reattached":
-                parent = (segment.get("reattach_from_start"), segment.get("reattach_from_end"))
-                if parent in sequences:
-                    sequences[key] = sequences[parent]
+        verdicts, sequences = _segment_decisions(connection, video_id, segments)
         status = current_video_status(connection).get(video_id)
+        decision = current_score_decisions(connection, video_id).get(video_id)
         marks = _fetch(
             connection,
             "SELECT start_frame, end_frame, signal, sid FROM evidence_wrong_current "
@@ -1525,13 +2095,351 @@ def render_video(data: ReviewData, video_id: str) -> str:
         marked.setdefault(
             (int(row["start_frame"]), int(row["end_frame"])), set()
         ).add((str(row["signal"]), str(row["sid"])))
+    score = _score_for(data, video_id, video["source_path"], segments, verdicts, sequences)
+    return _VideoView(video_id, videos, index, video, segments, scans, claims,
+                      segment_signals, video_signals, verdicts, sequences,
+                      status, marked, layout, has_video, score, decision)
 
-    def bucket(rows: list[dict], start: int | None) -> dict[str, list[dict]]:
-        grouped: dict[str, list[dict]] = {}
-        for row in rows:
-            if row["start_frame"] == start:
-                grouped.setdefault(row["signal"], []).append(row)
-        return grouped
+
+def _current_segments(connection: Any, video_id: str) -> list[dict[str, Any]]:
+    # Retired rows (bounds from an older analysis) stay in the store for
+    # provenance but are not reviewable units; the exporter skips them too.
+    return _fetch(
+        connection,
+        "SELECT s.* FROM segment s JOIN video v USING (video_id) "
+        "WHERE s.video_id = ? AND s.last_seen_run = v.last_seen_run "
+        "ORDER BY s.start_frame, s.end_frame",
+        [video_id])
+
+
+def _segment_decisions(connection: Any, video_id: str, segments: list[dict[str, Any]],
+                       ) -> tuple[dict[tuple[int, int], TruthRecord], dict[tuple[int, int], Any]]:
+    """Current verdicts and sequence overrides, with reattached segments inheriting."""
+    from .sequences import current_sequence_overrides
+    verdicts = current_truth(connection, video_id)
+    sequences = current_sequence_overrides(connection, video_id)
+    for segment in segments:
+        key = (int(segment["start_frame"]), int(segment["end_frame"]))
+        if segment.get("reattach_decision") != "reattached":
+            continue
+        parent = (segment.get("reattach_from_start"), segment.get("reattach_from_end"))
+        if key not in sequences and parent in sequences:
+            sequences[key] = sequences[parent]
+        # Same one-hop carry-over the exporter applies (reviewed_export
+        # _review_rows), so the page shows what an export would use. The
+        # record keeps the parent's bounds, which marks it as inherited.
+        if key not in verdicts and parent in verdicts:
+            verdicts[key] = verdicts[parent]
+    return verdicts, sequences
+
+
+def _score_for(data: ReviewData, video_id: str, source_path: str | None,
+               segments: list[dict[str, Any]], verdicts: dict[tuple[int, int], TruthRecord],
+               sequences: dict[tuple[int, int], Any]) -> ScoreComparison:
+    """Title, result screens and calculated score for one video, as the export sees them."""
+    contexts = []
+    for segment in segments:
+        key = (int(segment["start_frame"]), int(segment["end_frame"]))
+        override = sequences.get(key)
+        verdict = verdicts.get(key)
+        contexts.append(SegmentContext(
+            start_frame=key[0], end_frame=key[1],
+            # Same default the exporter uses when no override names the sequence.
+            sequence_id=(str(override.sequence_id) if override is not None and override.sequence_id
+                         else f"attempt:{segment.get('attempt_seen')}"),
+            sequence_kind=str(override.sequence_kind) if override is not None else "main",
+            verdict=str(verdict.status) if verdict is not None else None,
+        ))
+    return compare_scores(source_path, video_id, data.discovery_db, contexts)
+
+
+_SCORE_STATUS = {
+    "agree": ("", "title matches the result screen"),
+    "conflict": ("warn", "title and result screen disagree — the export publishes no score"),
+    "unverified": ("warn", "no main result screen score read — the export publishes the title "
+                           "score unchecked"),
+    "no_title_score": ("warn", "no full score in the title — the export publishes no score"),
+}
+
+
+def _score_text(value: int | None) -> str:
+    return f"{value:,}" if value is not None else "—"
+
+
+def _published(score: ScoreComparison, decision: ScoreDecision | None) -> int | None:
+    """What the export publishes: the reviewer's decision, else the default rule."""
+    if decision is not None and decision.overrides:
+        return decision.score
+    return score.published_score
+
+
+def _score_pill(score: ScoreComparison, decision: ScoreDecision | None = None) -> str:
+    if decision is not None and decision.overrides:
+        label = (f"{_score_text(decision.score)} ({decision.source})"
+                 if decision.score is not None else "no score (decided)")
+        return f'<span class="pill">{_e(label)}</span>'
+    css, _ = _SCORE_STATUS[score.status]
+    label = {"agree": _score_text(score.published_score), "conflict": "score conflict",
+             "unverified": f"{_score_text(score.title_score)} unverified",
+             "no_title_score": "no title score"}[score.status]
+    return f'<span class="pill {css}">{_e(label)}</span>'
+
+
+def _readings_text(readings: tuple[tuple[int, int], ...]) -> str:
+    return " · ".join(f"{count}× {value:,}" for value, count in readings)
+
+
+def _matches_calculated(score: ScoreComparison, value: int | None) -> str:
+    calculated = score.calculated.value
+    if value is None or calculated is None:
+        return ""
+    if value == calculated:
+        return ' <span class="pill">= calculated</span>'
+    # Two of 101 checked releases differ from the formula by exactly one point.
+    if abs(value - calculated) == 1:
+        return ' <span class="pill">calculated ±1</span>'
+    return ""
+
+
+def _score_options(score: ScoreComparison) -> list[tuple[str, int | None, str]]:
+    """(source, score, label) for every value the reviewer can choose."""
+    options: list[tuple[str, int | None, str]] = []
+    if score.title_score is not None:
+        options.append(("title", score.title_score, f"title {score.title_score:,}"))
+    for value in score.main_scores:
+        options.append(("result", value, f"result screen {value:,}"))
+    if score.calculated.value is not None:
+        options.append(("calculated", score.calculated.value,
+                        f"calculated {score.calculated.value:,}"))
+    options.append(("none", None, "no score"))
+    options.append(("auto", None, "default rule (title must match the result screen)"))
+    return options
+
+
+def _render_score_decision_form(view: _VideoView) -> str:
+    current = view.decision if view.decision is not None and view.decision.overrides else None
+    choices = []
+    for source, value, label in _score_options(view.score):
+        key = f"{source}:{value if value is not None else ''}"
+        checked = (current is not None and current.source == source and current.score == value) \
+            or (current is None and source == "auto")
+        choices.append(
+            f'<label><input type="radio" name="choice" value="{_e(key)}"'
+            + (" checked" if checked else "") + f"> {_e(label)}</label>")
+    return (
+        '<form class="status-form" method="post" action="/score-decision">'
+        f'<input type="hidden" name="video_id" value="{_e(view.video_id)}">'
+        + " ".join(choices)
+        + f'<input type="text" name="note" placeholder="note" value="{_e(current.note if current else "")}">'
+        '<button type="submit">save score</button></form>')
+
+
+def _render_score_section(view: _VideoView) -> str:
+    """Title, every result screen and the calculated score, plus the reviewer's choice."""
+    score, decision = view.score, view.decision
+    decided = decision is not None and decision.overrides
+    if decided:
+        css, message = "", (f"reviewer chose the {decision.source} score"
+                            + (f" — {decision.note}" if decision.note else ""))
+    else:
+        css, message = _SCORE_STATUS[score.status]
+    rows = [
+        "<tr><td>title</td>"
+        f"<td>{_e(_score_text(score.title_score))}</td>"
+        f'<td class="hint">{_e(score.title or "no title in discovery metadata")}'
+        f"{_matches_calculated(score, score.title_score)}</td></tr>"
+    ]
+    unscored = [result for result in score.results if not result.readings]
+    for result in score.results:
+        if not result.readings:
+            continue
+        key = (result.start_frame, result.end_frame)
+        main = key in score.main_bounds
+        differs = (main and score.title_score is not None and result.value is not None
+                   and result.value != score.title_score)
+        frames_disagree = len(result.readings) > 1
+        seek = ""
+        if view.has_video and result.result_ms is not None:
+            seek = (f' <a href="/media?video={urllib.parse.quote(view.video_id)}&kind=video'
+                    f'#t={result.result_ms / 1000:.1f}" target="_blank">open</a>')
+        detail = (
+            f'<span class="{"warn" if frames_disagree else "muted"}">'
+            f'{_e(_readings_text(result.readings))}</span>'
+            + (' <span class="pill warn">frames disagree</span>' if frames_disagree else "")
+            + (_matches_calculated(score, result.value) if main else "")
+            + seek)
+        rows.append(
+            f'<tr><td><a href="#seg-{result.start_frame}-{result.end_frame}">'
+            f'result @ {_ms(result.result_ms)}</a> '
+            f'<span class="sid">{_e(result.outcome or "?")} · '
+            f'{"main" if main else "not main — excluded"}</span></td>'
+            f'<td class="{"warn" if differs else ""}">{_e(_score_text(result.value))}</td>'
+            f"<td>{detail}</td></tr>")
+    if unscored:
+        outcomes = Counter(result.outcome or "unknown" for result in unscored)
+        rows.append(
+            '<tr><td class="muted">other results</td><td>—</td><td class="muted">'
+            + _e(" · ".join(f"{count} {outcome}{'s' if count > 1 else ''}"
+                            for outcome, count in sorted(outcomes.items())))
+            + " with no score read</td></tr>")
+    calculated = score.calculated
+    if calculated.value is not None:
+        how = (f"{calculated.difficulty} · {calculated.team_count} confirmed teams in "
+               f"{calculated.sequence_id} · {_ms(calculated.total_battle_ms)} total battle time")
+    else:
+        how = calculated.issue or "unavailable"
+    rows.append(
+        "<tr><td>calculated</td>"
+        f"<td>{_e(_score_text(calculated.value))}</td>"
+        f'<td class="muted">{_e(how)}</td></tr>')
+    return (
+        '<div class="seg" id="score"><h2>score '
+        f'<span class="pill {css}">{_e(message)}</span></h2>'
+        '<div class="col"><table class="readings">'
+        "<tr><th>source</th><th>score</th><th>evidence</th></tr>"
+        + "".join(rows)
+        + "</table>"
+        f'<p class="hint">export would publish: {_e(_score_text(_published(score, decision)))}'
+        + ("" if decided else
+           " · default rule: the title must match every main result screen")
+        + " · calculated = plana's formula over the first main run, once every team in it "
+          "is confirmed.</p>"
+        + _render_score_decision_form(view)
+        + "</div></div>")
+
+
+def _segment_html(data: ReviewData, view: _VideoView, segment: dict[str, Any]) -> str:
+    """One segment card. The element id is the swap target for in-place saves."""
+    video_id = view.video_id
+    start = segment["start_frame"]
+    segment_scans = _bucket(view.scans, start)
+    segment_claims = _bucket(view.claims, start)
+    verdict = view.verdicts.get((int(start), int(segment["end_frame"])))
+    prefill, basis = _prefill_for(segment_claims, verdict)
+    slot_order = resolve_slot_order(segment_claims)
+    clash = order_discrepancy(segment_claims)
+    if verdict is None or verdict.status in ROSTERLESS_STATUSES:
+        # A signal-derived prefill is drawn in the order a save would store
+        # it, using the same function the write path uses, so the form is
+        # never showing an order the store would not agree with. An existing
+        # verdict is left in ITS stored order instead -- including the ones
+        # written before slot ordering existed, whose order is click order
+        # and which are never rewritten.
+        prefill = [item.sid for item in assign_slots(prefill, slot_order)]
+    in_roster = frozenset(prefill)
+    flags = ""
+    if segment["needs_rereview"]:
+        flags = (f'<span class="pill warn">needs re-review: '
+                 f'{_e(segment["reattach_note"])}</span>')
+    flags += _order_pills(segment_scans)
+    result = next((item for item in view.score.results
+                   if (item.start_frame, item.end_frame) == (int(start), int(segment["end_frame"]))),
+                  None)
+    if result is not None and result.value is not None:
+        differs = (view.score.title_score is not None
+                   and (result.start_frame, result.end_frame) in view.score.main_bounds
+                   and result.value != view.score.title_score)
+        flags += (f'<a class="pill{" warn" if differs else ""}" href="#score" '
+                  f'title="{_e(_readings_text(result.readings))}">'
+                  f'{_e(_score_text(result.value))}'
+                  + (" ≠ title" if differs else "") + "</a>")
+    seg_view = SegmentEvidence(
+        video_id=video_id,
+        start_frame=int(start),
+        end_frame=int(segment["end_frame"]),
+        has_video=view.has_video,
+        select_ms=_select_ms(
+            (segment_scans.get("character_select") or [None])[0]),
+        thumbnail=view.layout,
+        thumbnail_team=_thumbnail_team(segment_claims.get("thumbnail", [])),
+        marks=frozenset(
+            view.marked.get((int(start), int(segment["end_frame"])), ())),
+        form_id=f"tf-{start}-{segment['end_frame']}",
+    )
+    columns = "".join(
+        _render_claim_column(data, signal,
+                             (segment_scans.get(signal) or [None])[0],
+                             segment_claims.get(signal, []),
+                             in_roster=in_roster, segment_scoped=True,
+                             view=seg_view)
+        for signal in view.segment_signals)
+    return (
+        f'<div class="seg" id="seg-{_e(start)}-{_e(segment["end_frame"])}">'
+        f'<h2>frames {_e(start)}–{_e(segment["end_frame"])} '
+        f'<span class="muted">{_e(segment["result_outcome"])} · '
+        f'{_ms(segment["start_ms"])}–{_ms(segment["end_ms"])} · '
+        f'seen as attempt {_e(segment["attempt_seen"])} / '
+        f'team {_e(segment["team_seen"])} (debug only)</span>{flags}</h2>'
+        f'<div class="grid">{columns}</div>'
+        + _render_readings(
+            data.join,
+            (segment_scans.get("character_select") or [None])[0],
+            segment_claims.get("character_select", []))
+        + "<details><summary>signal evidence (raw)</summary><pre>"
+        + _e(json.dumps({
+            signal: json.loads(rows[0]["evidence_json"])
+            for signal, rows in sorted(segment_scans.items())
+        }, ensure_ascii=False, indent=1))
+        + "</pre></details>"
+        + _render_source_choice(data.join, segment_claims)
+        + _render_order_clash(data.join, clash)
+        + _render_sequence_form(video_id, segment, view.sequences.get((int(start), int(segment["end_frame"]))))
+        + _render_truth_form(
+            data, video_id, segment, prefill, basis, verdict,
+            _verdict_order(verdict) or slot_order,
+            _star_proposals(segment_claims, verdict,
+                            _bucket(view.claims, None).get("description")))
+        + "</div>")
+
+
+def render_segment(data: ReviewData, video_id: str, start: int, end: int) -> str:
+    """Fresh markup for one segment card, as ``render_video`` would draw it.
+
+    Returned after a save so the page can swap this single element instead of
+    reloading: a reload throws away every open section, every unsaved edit in
+    the other segments and the raid graph iframe (seconds of server compute).
+    """
+    view = _video_view(data, video_id)
+    if view is None:
+        raise ValueError("unknown video")
+    for segment in view.segments:
+        if (int(segment["start_frame"]), int(segment["end_frame"])) == (start, end):
+            return _segment_html(data, view, segment)
+    raise ValueError("no such segment")
+
+
+def render_score_section(data: ReviewData, video_id: str) -> str:
+    """Fresh markup for the score panel, swapped in place after a save."""
+    view = _video_view(data, video_id)
+    if view is None:
+        raise ValueError("unknown video")
+    return _render_score_section(view)
+
+
+def _video_status_block(video_id: str, status: Any) -> str:
+    """The drop/re-enable control at the top of a video page (swap target)."""
+    back = f"/video/{urllib.parse.quote(video_id)}"
+    if status is not None and status.status == "disabled":
+        # Kept on the page, not hidden. The segments and every truth row below
+        # still exist untouched -- the exclusion is a read-time filter, so the
+        # evidence for the decision stays right next to the decision.
+        return (
+            f'<div class="dropped" id="video-status"><h2>dropped from the dataset — '
+            f'{_e(status.reason)}</h2>'
+            + (f'<p class="hint">{_e(status.note)}</p>' if status.note else "")
+            + '<p class="hint">Segments and verdicts below are unchanged and are '
+              'still recorded; they are filtered out of exports and deviation '
+              'while the video is dropped.</p>'
+            + _enable_form(video_id, back=back) + "</div>")
+    return (f'<div class="dropped" id="video-status" style="background:none;'
+            f'border-color:#8884">{_disable_form(video_id, back=back)}</div>')
+
+
+def render_video(data: ReviewData, video_id: str) -> str:
+    view = _video_view(data, video_id)
+    if view is None:
+        return "<h1>unknown video</h1>"
+    video, videos, index = view.video, view.videos, view.index
 
     parts: list[str] = []
     previous = videos[index - 1] if index > 0 else None
@@ -1547,42 +2455,29 @@ def render_video(data: ReviewData, video_id: str) -> str:
            if following else '<span class="muted">end</span>')
         + '<a href="/">index</a></div></header>')
 
-    back = f"/video/{urllib.parse.quote(video_id)}"
-    dropped = status is not None and status.status == "disabled"
-    if dropped:
-        # Kept on the page, not hidden. The segments and every truth row below
-        # still exist untouched -- the exclusion is a read-time filter, so the
-        # evidence for the decision stays right next to the decision.
-        parts.append(
-            f'<div class="dropped"><h2>dropped from the dataset — '
-            f'{_e(status.reason)}</h2>'
-            + (f'<p class="hint">{_e(status.note)}</p>' if status.note else "")
-            + '<p class="hint">Segments and verdicts below are unchanged and are '
-              'still recorded; they are filtered out of exports and deviation '
-              'while the video is dropped.</p>'
-            + _enable_form(video_id, back=back) + "</div>")
-    else:
-        parts.append(f'<div class="dropped" style="background:none;'
-                     f'border-color:#8884">{_disable_form(video_id, back=back)}'
-                     "</div>")
+    dropped = view.status is not None and view.status.status == "disabled"
+    parts.append(_video_status_block(video_id, view.status))
+    parts.append(_render_score_section(view))
 
     # Above every segment and outside the dropped-body dimming: one graph for
     # the whole video, and it is just as informative for a video that was
     # dropped as for one that was kept.
     parts.append(_raid_graph_section(video_id))
 
-    if dropped:
-        parts.append('<div class="dropped-body">')
+    # Always present so a drop/re-enable can dim or un-dim the segments in place
+    # by toggling the class, instead of re-rendering them.
+    body_class = ' class="dropped-body"' if dropped else ""
+    parts.append(f'<div id="video-body"{body_class}>')
 
-    video_scans = bucket(scans, None)
-    video_claims = bucket(claims, None)
+    video_scans = _bucket(view.scans, None)
+    video_claims = _bucket(view.claims, None)
     video_columns = "".join(
         _render_claim_column(data, signal,
                              (video_scans.get(signal) or [None])[0],
                              video_claims.get(signal, []))
         # Left un-toggleable on purpose: this panel is a candidate pool for the
         # whole video, so there is no single roster a click could edit.
-        for signal in video_signals
+        for signal in view.video_signals
         if video_scans.get(signal)
         and video_scans[signal][0]["status"] == "claimed")
     if video_columns:
@@ -1592,74 +2487,11 @@ def render_video(data: ReviewData, video_id: str) -> str:
             "</span></h2>"
             f'<div class="grid">{video_columns}</div></div>')
 
-    for segment in segments:
-        start = segment["start_frame"]
-        segment_scans = bucket(scans, start)
-        segment_claims = bucket(claims, start)
-        verdict = verdicts.get((int(start), int(segment["end_frame"])))
-        prefill, basis = _prefill_for(segment_claims, verdict)
-        slot_order = resolve_slot_order(segment_claims)
-        clash = order_discrepancy(segment_claims)
-        if verdict is None or verdict.status in ROSTERLESS_STATUSES:
-            # A signal-derived prefill is drawn in the order a save would store
-            # it, using the same function the write path uses, so the form is
-            # never showing an order the store would not agree with. An existing
-            # verdict is left in ITS stored order instead -- including the ones
-            # written before slot ordering existed, whose order is click order
-            # and which are never rewritten.
-            prefill = [item.sid for item in assign_slots(prefill, slot_order)]
-        in_roster = frozenset(prefill)
-        flags = ""
-        if segment["needs_rereview"]:
-            flags = (f'<span class="pill warn">needs re-review: '
-                     f'{_e(segment["reattach_note"])}</span>')
-        view = SegmentEvidence(
-            video_id=video_id,
-            start_frame=int(start),
-            end_frame=int(segment["end_frame"]),
-            has_video=has_video,
-            select_ms=_select_ms(
-                (segment_scans.get("character_select") or [None])[0]),
-            thumbnail=layout,
-            thumbnail_team=_thumbnail_team(segment_claims.get("thumbnail", [])),
-            marks=frozenset(
-                marked.get((int(start), int(segment["end_frame"])), ())),
-            form_id=f"tf-{start}-{segment['end_frame']}",
-        )
-        columns = "".join(
-            _render_claim_column(data, signal,
-                                 (segment_scans.get(signal) or [None])[0],
-                                 segment_claims.get(signal, []),
-                                 in_roster=in_roster, segment_scoped=True,
-                                 view=view)
-            for signal in segment_signals)
-        parts.append(
-            f'<div class="seg" id="seg-{_e(start)}-{_e(segment["end_frame"])}">'
-            f'<h2>frames {_e(start)}–{_e(segment["end_frame"])} '
-            f'<span class="muted">{_e(segment["result_outcome"])} · '
-            f'{_ms(segment["start_ms"])}–{_ms(segment["end_ms"])} · '
-            f'seen as attempt {_e(segment["attempt_seen"])} / '
-            f'team {_e(segment["team_seen"])} (debug only)</span>{flags}</h2>'
-            f'<div class="grid">{columns}</div>'
-            + _render_readings(
-                data.join,
-                (segment_scans.get("character_select") or [None])[0],
-                segment_claims.get("character_select", []))
-            + "<details><summary>signal evidence (raw)</summary><pre>"
-            + _e(json.dumps({
-                signal: json.loads(rows[0]["evidence_json"])
-                for signal, rows in sorted(segment_scans.items())
-            }, ensure_ascii=False, indent=1))
-            + "</pre></details>"
-            + _render_order_clash(data.join, clash)
-            + _render_sequence_form(video_id, segment, sequences.get((int(start), int(segment["end_frame"]))))
-            + _render_truth_form(
-                data, video_id, segment, prefill, basis, verdict, slot_order,
-                _star_proposals(segment_claims, verdict))
-            + "</div>")
-    if dropped:
-        parts.append("</div>")
+    for segment in view.segments:
+        parts.append(_segment_html(data, view, segment))
+    parts.append("</div>")
     parts.append(f"<script>{_picker_script(data.join)}</script>")
+    parts.append(f"<script>{FETCH_FORMS_SCRIPT}</script>")
     return "".join(parts)
 
 
@@ -1685,33 +2517,88 @@ def _picker_script(join: StudentJoin) -> str:
         json.dumps(DEFAULT_PORTRAIT_URL_TEMPLATE),
         MAX_ROSTER_SIZE,
         json.dumps([[state.code, state.label] for state in STAR_STATES]),
+        json.dumps(_GRIP, ensure_ascii=False),
     )
+
+
+def _index_rows(connection: Any, video_id: str | None = None) -> list[dict]:
+    """Per-video progress rows for the index; one video when ``video_id`` is given."""
+    return _fetch(connection, """
+        SELECT v.video_id, v.raid_boss, v.source_path,
+               count(DISTINCT s.start_frame) AS segments,
+               sum(CASE WHEN s.needs_rereview THEN 1 ELSE 0 END) AS rereview,
+               count(DISTINCT CASE WHEN coalesce(td.seq, ti.seq) IS NOT NULL
+                                   THEN s.start_frame END) AS reviewed
+        FROM video v
+        LEFT JOIN segment s
+               ON s.video_id = v.video_id
+              AND s.last_seen_run = v.last_seen_run
+        LEFT JOIN truth_current td
+               ON td.video_id = s.video_id
+              AND td.start_frame = s.start_frame
+              AND td.end_frame = s.end_frame
+        LEFT JOIN truth_current ti
+               ON ti.video_id = s.video_id
+              AND s.reattach_decision = 'reattached'
+              AND ti.start_frame = s.reattach_from_start
+              AND ti.end_frame = s.reattach_from_end
+        WHERE (? IS NULL OR v.video_id = ?)
+        GROUP BY 1, 2, 3 ORDER BY 1""", [video_id, video_id])
+
+
+def _index_scores(data: ReviewData, rows: list[dict[str, Any]]) -> dict[str, ScoreComparison]:
+    """Each listed video's score comparison; artifact reads happen outside the lock."""
+    state = {}
+    with data.lock:
+        for row in rows:
+            segments = _current_segments(data.connection, row["video_id"])
+            state[row["video_id"]] = (segments,
+                                      *_segment_decisions(data.connection, row["video_id"], segments))
+    return {row["video_id"]: _score_for(data, row["video_id"], row["source_path"],
+                                        *state[row["video_id"]])
+            for row in rows}
+
+
+def _index_item(row: dict[str, Any], status: Any, score: ScoreComparison | None = None,
+                decision: ScoreDecision | None = None) -> str:
+    """One <li> of the index video list (also the swap target after a drop)."""
+    video_id = row["video_id"]
+    body = (
+        f'<a href="/video/{_e(video_id)}">{_e(video_id)}</a> '
+        + (_score_pill(score, decision) + " " if score is not None else "")
+        + f'<span class="sid">{_e(row["raid_boss"])} · '
+        f'{row["reviewed"]}/{row["segments"]} reviewed'
+        + (f' · <span class="warn">{row["rereview"]} need re-review</span>'
+           if row["rereview"] else "")
+        + "</span>")
+    if status is None or status.status != "disabled":
+        return f'<li id="row-{_e(video_id)}">{body}</li>'
+    # Greyed rather than removed, with undo inline: the point of recording a
+    # drop is that someone can see it was made and reverse it in one click.
+    return (f'<li class="dropped-row" id="row-{_e(video_id)}">{body} '
+            f'<span class="pill warn">dropped: {_e(status.reason)}</span> '
+            + (f'<span class="hint">{_e(status.note)}</span> '
+               if status.note else "")
+            + _enable_form(video_id, back="/") + "</li>")
 
 
 def render_index(data: ReviewData) -> str:
     with data.lock:
         connection = data.connection
-        rows = _fetch(connection, """
-            SELECT v.video_id, v.raid_boss,
-                   count(DISTINCT s.start_frame) AS segments,
-                   sum(CASE WHEN s.needs_rereview THEN 1 ELSE 0 END) AS rereview,
-                   count(DISTINCT t.start_frame) AS reviewed
-            FROM video v
-            LEFT JOIN segment s USING (video_id)
-            LEFT JOIN truth_current t
-                   ON t.video_id = s.video_id
-                  AND t.start_frame = s.start_frame
-                  AND t.end_frame = s.end_frame
-            GROUP BY 1, 2 ORDER BY 1""")
+        rows = _index_rows(connection)
         progress = _fetch(connection, """
             SELECT status, count(*) AS n FROM truth_current
             GROUP BY 1 ORDER BY 1""")
         totals = _fetch(connection, """
-            SELECT signal, count(*) FILTER (WHERE status = 'claimed') AS claimed,
+            SELECT c.signal, count(*) FILTER (WHERE c.status = 'claimed') AS claimed,
                    count(*) AS scanned
-            FROM scan_current WHERE start_frame IS NOT NULL
+            FROM scan_current c
+            JOIN segment s USING (video_id, start_frame, end_frame)
+            JOIN video v ON v.video_id = s.video_id
+                        AND v.last_seen_run = s.last_seen_run
             GROUP BY 1 ORDER BY 1""")
         statuses = current_video_status(connection)
+        decisions = current_score_decisions(connection)
         # Counted on enabled videos only: a `not_a_team` inside a dropped video
         # says nothing about segmentation quality on data we actually ship.
         not_a_team = int(_fetch(connection, """
@@ -1773,27 +2660,14 @@ def render_index(data: ReviewData) -> str:
         f'{row["claimed"]} / {row["scanned"]} segments</span></li>'
         for row in totals)
 
-    def item(row: dict[str, Any]) -> str:
-        video_id = row["video_id"]
-        status = statuses.get(video_id)
-        body = (
-            f'<a href="/video/{_e(video_id)}">{_e(video_id)}</a> '
-            f'<span class="sid">{_e(row["raid_boss"])} · '
-            f'{row["reviewed"]}/{row["segments"]} reviewed'
-            + (f' · <span class="warn">{row["rereview"]} need re-review</span>'
-               if row["rereview"] else "")
-            + "</span>")
-        if status is None or status.status != "disabled":
-            return f"<li>{body}</li>"
-        # Greyed rather than removed, with undo inline: the point of recording a
-        # drop is that someone can see it was made and reverse it in one click.
-        return (f'<li class="dropped-row">{body} '
-                f'<span class="pill warn">dropped: {_e(status.reason)}</span> '
-                + (f'<span class="hint">{_e(status.note)}</span> '
-                   if status.note else "")
-                + _enable_form(video_id, back="/") + "</li>")
-
-    items = "".join(item(row) for row in rows)
+    scores = _index_scores(data, rows)
+    decided = {video_id for video_id, decision in decisions.items()
+               if decision.overrides and video_id in scores}
+    undecided = {video_id: score for video_id, score in scores.items() if video_id not in decided}
+    conflicts = [video_id for video_id, score in undecided.items() if score.status == "conflict"]
+    items = "".join(_index_item(row, statuses.get(row["video_id"]), scores.get(row["video_id"]),
+                                decisions.get(row["video_id"]))
+                    for row in rows)
     reviewed = sum(row["n"] for row in progress)
     total = sum(row["segments"] for row in rows)
     verdicts = ", ".join(f'{row["status"]} {row["n"]}' for row in progress) or "none"
@@ -1804,12 +2678,14 @@ def render_index(data: ReviewData) -> str:
             + (f' <span class="muted">+ {disabled} dropped</span>'
                if disabled else "")
             + "</h1></header>"
+            + _rescan_banner(data)
             + '<form id="export-form" method="post" action="/export"><label>Season '
-              f'<input name="season" required maxlength="80" value="{_e(data.store.stem)}">'
+              f'<input name="season" required maxlength="80" value="{_e(data.store.stem.removesuffix(".review"))}">'
               '</label> <button type="submit">Download reviewed export</button>'
               '<p class="hint">ZIP containing the season database, JSON, CSV tables, and HTML report. '
               'Only settled reviewed teams are published.</p></form>'
             + _EXPORT_PROGRESS_SCRIPT
+            + f"<script>{FETCH_FORMS_SCRIPT}</script>"
             + "<h3>dataset</h3><ul>"
             + f'<li>{len(rows) - disabled} enabled · {disabled} dropped'
             + (f' <span class="sid">({_e(reasons)})</span>' if reasons else "")
@@ -1822,6 +2698,19 @@ def render_index(data: ReviewData) -> str:
               '<span class="hint">segmenter split out a non-team transition — '
               'if this grows, fix phase_normalization rather than hand-dropping'
               "</span></li></ul>"
+            + "<h3>score</h3><ul>"
+            + "".join(
+                f'<li>{_e(label)} <span class="sid">'
+                f'{sum(1 for score in undecided.values() if score.status == status)} videos</span></li>'
+                for status, label in (("agree", "title matches result screen"),
+                                      ("conflict", "title and result screen disagree"),
+                                      ("unverified", "title score not checked"),
+                                      ("no_title_score", "no title score")))
+            + f'<li>decided by a reviewer <span class="sid">{len(decided)} videos</span></li>'
+            + (f'<li class="hint">conflicts: ' + ", ".join(
+                f'<a href="/video/{_e(video_id)}#score">{_e(video_id)}</a>' for video_id in conflicts)
+               + "</li>" if conflicts else "")
+            + "</ul>"
             + f"<h3>review progress</h3><ul><li>{reviewed} / {total} segments "
             + f'<span class="sid">({_e(verdicts)})</span></li></ul>'
             + f"<h3>segment-scope coverage</h3><ul>{coverage}</ul>"
@@ -1886,12 +2775,35 @@ def _submit_truth(data: ReviewData, form: dict[str, list[str]]) -> tuple[str, in
             # here rather than trusted from the page so a stale tab or a
             # hand-rolled POST cannot smuggle in an order.
             order = resolve_slot_order(_segment_claims(connection, video_id, start, end))
+            assignments = _role_assignments(data.join, submitted, order)
+            # The one exception: the reviewer dragged the roster into an order,
+            # which `manual_order` says explicitly. Then the form order IS the
+            # information, and it still goes through the same role placement,
+            # so a dragged special can never land in a striker slot.
+            if (form.get("manual_order") or [""])[0] == "1":
+                # Baseline is the order the form offered (the posted prefill,
+                # with added students after it), not `submitted`: with no
+                # signal order the fallback is submitted order, which is the
+                # dragged order itself and would always look unchanged.
+                prefill = [sid for sid in form.get("prefill", []) if sid in submitted]
+                offered = _role_assignments(
+                    data.join,
+                    prefill + [sid for sid in submitted if sid not in prefill],
+                    order)
+                assignments = _role_assignments(
+                    data.join, submitted, _reviewer_order(data.join, submitted))
+                # An order that differs from the one offered is the reviewer
+                # overriding it, which is `corrected` for the same reason a
+                # star-only change is.
+                if ({item.sid: item.slot_index for item in assignments}
+                        != {item.sid: item.slot_index for item in offered}):
+                    status = "corrected"
             members = [
                 TruthMember(assignment.sid,
                             slot_index=assignment.slot_index,
                             star=submitted_stars.get(assignment.sid),
                             slot_source=assignment.slot_source)
-                for assignment in _role_assignments(data.join, submitted, order)
+                for assignment in assignments
             ]
         write_truth(
             connection, video_id=video_id, start_frame=start, end_frame=end,
@@ -1967,6 +2879,24 @@ def _submit_video_status(data: ReviewData, form: dict[str, list[str]]) -> str:
     return back if back.startswith("/") else "/"
 
 
+def _submit_score_decision(data: ReviewData, form: dict[str, list[str]]) -> str:
+    """Append a score decision. ``choice`` is ``<source>:<score>``. Returns where to redirect."""
+    video_id = (form.get("video_id") or [""])[0]
+    if not video_id:
+        raise ValueError("missing field: video_id")
+    source, _, raw = (form.get("choice") or [""])[0].partition(":")
+    if source not in SCORE_SOURCES:
+        raise ValueError(f"unknown score choice: {source!r}")
+    try:
+        value = int(raw) if raw else None
+    except ValueError as error:
+        raise ValueError(f"score must be a whole number: {raw!r}") from error
+    with data.lock:
+        set_score_decision(data.connection, video_id=video_id, source=source, score=value,
+                           note=(form.get("note") or [""])[0])
+    return f"/video/{urllib.parse.quote(video_id)}#score"
+
+
 def _ms(value: Any) -> str:
     if value is None:
         return "?"
@@ -2011,10 +2941,103 @@ _EXPORT_PROGRESS_SCRIPT = r"""
 </script>
 """
 
+def _rescan_banner(data: ReviewData) -> str:
+    """One line on what the background ingest is doing, kept live by polling.
+
+    New data is announced with a reload link rather than swapped in: the index
+    re-sorting itself under the reviewer's cursor is the disorientation the
+    fetch-based forms exist to avoid.
+    """
+    if data.rescanner is None:
+        return ""
+    status = data.rescanner.status()
+    return (f'<p id="rescan" class="hint" role="status" aria-live="polite" '
+            f'data-written="{_e(status["written"])}">'
+            f'{_e(_rescan_text(status))}</p>'
+            f"<script>{_RESCAN_SCRIPT}</script>")
+
+
+def _rescan_text(status: dict[str, Any]) -> str:
+    if status["state"] == "ingesting":
+        return (f'reading analyses {status["done"]}/{status["done"] + status["pending"]}'
+                f' · {status["current"]}')
+    if status["state"] == "error":
+        return f'background ingest failed: {status["error"]}'
+    if status["state"] == "starting":
+        return "checking analyses…"
+    text = f'{status["total"]} analyses, up to date'
+    if status["unreadable"]:
+        text += (f' · {len(status["unreadable"])} unreadable (still being written?): '
+                 + ", ".join(status["unreadable"][:3]))
+    return text
+
+
+_RESCAN_SCRIPT = r"""
+(() => {
+  const line = document.getElementById('rescan');
+  if (!line) return;
+  const seen = Number(line.dataset.written);
+  const tick = async () => {
+    let status;
+    try {
+      status = await (await fetch('/rescan-status', {cache: 'no-store'})).json();
+    } catch (error) { return; }
+    line.textContent = status.text;
+    const fresh = status.written - seen;
+    if (fresh > 0) {
+      const rereview = status.recent.slice(0, fresh)
+        .reduce((sum, item) => sum + item[2], 0);
+      line.append(' · ' + fresh + ' video' + (fresh === 1 ? '' : 's') + ' updated'
+        + (rereview ? ' (' + rereview + ' segments need re-review)' : '') + ' — ');
+      const link = document.createElement('a');
+      link.href = location.pathname;
+      link.textContent = 'reload';
+      line.append(link);
+    }
+  };
+  setInterval(tick, 3000);
+})();
+"""
+
+
 def serve(*, store: str | Path, join: StudentJoin,
-          host: str = "127.0.0.1", port: int = 8731) -> None:
+          host: str = "127.0.0.1", port: int = 8731,
+          corpus: list[str] | None = None,
+          description_db: Path | None = None,
+          discovery_db: Path | None = None,
+          card_floor: float | None = None,
+          card_margin: float = 0.0) -> None:
+    """Serve the review page, keeping the store in step with ``corpus``.
+
+    ``corpus`` is a list of analysis paths or globs. Without one, the server
+    tracks whatever the store was last ingested from, so an existing store
+    keeps refreshing with no flags; a store never ingested is served as is.
+    """
+    from .ingest import stored_corpus
+    from .rescan import Rescanner
+    from .signals import DEFAULT_CARD_FLOOR
+
     # Writable, because the review page is now also the write path.
-    data = ReviewData(Path(store), join, connect(store), threading.Lock())
+    connection = connect(store)
+    stored_patterns, stored_description = stored_corpus(connection)
+    patterns = list(corpus or stored_patterns)
+    if description_db is None and stored_description:
+        description_db = Path(stored_description)
+    lock = threading.Lock()
+    rescanner = None
+    if patterns:
+        rescanner = Rescanner(
+            connection=connection, lock=lock, store=Path(store),
+            patterns=patterns, join=join, description_db=description_db,
+            card_floor=DEFAULT_CARD_FLOOR if card_floor is None else card_floor,
+            card_margin=card_margin)
+        print(f"tracking {', '.join(patterns)}"
+              + (f" (descriptions: {description_db})" if description_db else ""))
+    if discovery_db is not None:
+        print(f"export metadata: {discovery_db}")
+    data = ReviewData(Path(store), join, connection, lock, rescanner, discovery_db)
+    if rescanner is not None:
+        rescanner.start()
     export_slot = threading.BoundedSemaphore(1)
     export_status = {"message": "No export running"}
     status_lock = threading.Lock()
@@ -2036,11 +3059,31 @@ def serve(*, store: str | Path, join: StudentJoin,
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+            elif parsed.path == "/rescan-status":
+                status = data.rescanner.status() if data.rescanner else {
+                    "state": "off", "written": 0, "recent": []}
+                status["text"] = (_rescan_text(status) if data.rescanner
+                                  else "not tracking any analyses")
+                payload = json.dumps(status).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
             elif parsed.path == "/":
+                if data.rescanner is not None:
+                    data.rescanner.poke()
                 self._html(render_index(data))
             elif parsed.path.startswith("/video/"):
                 self._html(render_video(
                     data, urllib.parse.unquote(parsed.path[len("/video/"):])))
+            elif parsed.path == "/score-panel":
+                video_id = (urllib.parse.parse_qs(parsed.query).get("video") or [""])[0]
+                try:
+                    self._text(200, render_score_section(data, video_id), "text/html")
+                except ValueError as error:
+                    self.send_error(404, str(error))
             elif parsed.path == "/raid-graph":
                 self._raid_graph(urllib.parse.parse_qs(parsed.query))
             elif parsed.path == "/media":
@@ -2050,35 +3093,57 @@ def serve(*, store: str | Path, join: StudentJoin,
 
         def do_POST(self) -> None:  # noqa: N802 - http.server API
             path = urllib.parse.urlparse(self.path).path
-            if path not in ("/truth", "/video-status", "/sequence", "/export"):
+            if path not in ("/truth", "/video-status", "/sequence", "/export", "/score-decision"):
                 self.send_error(404)
                 return
             length = int(self.headers.get("Content-Length") or 0)
             form = urllib.parse.parse_qs(
                 self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            # Sent by the page's own fetch handler (FETCH_FORMS_SCRIPT). Without
+            # it -- no JS, curl, an old tab -- the plain POST/303 path is kept.
+            ajax = self.headers.get("X-Requested-With") == "fetch"
             try:
                 if path == "/export":
                     self._export(form)
                     return
-                if path == "/sequence":
+                if path == "/score-decision":
+                    location = _submit_score_decision(data, form)
+                    if ajax:
+                        self._text(200, render_score_section(
+                            data, (form.get("video_id") or [""])[0]), "text/html")
+                        return
+                elif path == "/sequence":
                     video_id, start, end = _submit_sequence(data, form)
-                    location = (f"/video/{urllib.parse.quote(video_id)}"
-                                f"#seg-{start}-{end}")
                 elif path == "/truth":
                     video_id, start, end = _submit_truth(data, form)
-                    location = (f"/video/{urllib.parse.quote(video_id)}"
-                                f"#seg-{start}-{end}")
                 else:
                     location = _submit_video_status(data, form)
+                    if ajax:
+                        self._status_reply(form, location)
+                        return
+                if path not in ("/video-status", "/score-decision"):
+                    if ajax:
+                        self._text(200, render_segment(data, video_id, start, end),
+                                   "text/html")
+                        return
+                    location = (f"/video/{urllib.parse.quote(video_id)}"
+                                f"#seg-{start}-{end}")
             except ValueError as error:
-                self.send_error(400, str(error))
+                if ajax:
+                    self._text(400, str(error))
+                else:
+                    self.send_error(400, str(error))
                 return
             except Exception as error:  # noqa: BLE001
                 # Anything not anticipated used to escape do_POST and drop the
                 # connection, which shows in the browser as a dead button with
                 # no message at all. A 500 carrying the exception is the only
                 # way the reviewer learns their verdict was not saved.
-                self.send_error(500, f"{type(error).__name__}: {error}")
+                message = f"{type(error).__name__}: {error}"
+                if ajax:
+                    self._text(500, message)
+                else:
+                    self.send_error(500, message)
                 return
             # POST-then-redirect: a reload must not silently append a second
             # verdict for the same segment.
@@ -2086,6 +3151,33 @@ def serve(*, store: str | Path, join: StudentJoin,
             self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _text(self, code: int, body: str, kind: str = "text/plain") -> None:
+            """Bare body for the fetch path: the page shows it, so no error page."""
+            payload = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", f"{kind}; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _status_reply(self, form: dict[str, list[str]], back: str) -> None:
+            """Fresh status markup for a drop/re-enable, shaped by where it was pressed."""
+            video_id = (form.get("video_id") or [""])[0]
+            with data.lock:
+                status = current_video_status(data.connection).get(video_id)
+                decision = current_score_decisions(data.connection, video_id).get(video_id)
+                rows = _index_rows(data.connection, video_id)
+            dropped = status is not None and status.status == "disabled"
+            if back.startswith("/video/"):
+                reply = {"kind": "video", "dropped": dropped,
+                         "html": _video_status_block(video_id, status)}
+            else:
+                reply = {"kind": "row", "dropped": dropped,
+                         "html": _index_item(rows[0], status, _index_scores(data, rows)[video_id],
+                                             decision) if rows else ""}
+            self._text(200, json.dumps(reply), "application/json")
 
         def _export(self, form: dict[str, list[str]]) -> None:
             from .export import create_review_bundle
@@ -2263,7 +3355,13 @@ def serve(*, store: str | Path, join: StudentJoin,
         pass
     finally:
         server.server_close()
-        data.connection.close()
+        if rescanner is not None:
+            rescanner.stop()
+            # The write in flight finishes under the lock before the close.
+            with lock:
+                data.connection.close()
+        else:
+            data.connection.close()
 
 
-__all__ = ["ReviewData", "render_index", "render_video", "serve"]
+__all__ = ["ReviewData", "render_index", "render_segment", "render_video", "serve"]

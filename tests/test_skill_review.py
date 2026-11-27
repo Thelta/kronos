@@ -12,6 +12,7 @@ import duckdb
 import numpy as np
 import pytest
 
+from kronos_analyzer.analysis_store import ANALYSIS_STORE_SCHEMA_VERSION
 from kronos_analyzer.skill_review import engine
 from kronos_analyzer.skill_review.store import Store
 from kronos_analyzer.skill_review.web import App, make_server
@@ -180,7 +181,7 @@ def test_http_security_and_visible_page_acceptance(tmp_path):
     server=make_server(app,port=0);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     base=f'http://127.0.0.1:{server.server_port}'
     try:
-        assert b'Skill training review' in urlopen(base).read()
+        assert b'Training review' in urlopen(base).read()
         page=json.load(urlopen(base+'/api/candidates'))
         payload=json.dumps(dict(page_token=page['page_token'],edits=[dict(id='a',revision=0,action='accepted')])).encode()
         with pytest.raises(HTTPError) as error:
@@ -226,8 +227,8 @@ def test_prepare_resume_and_source_invalidation(tmp_path,monkeypatch):
     writer.release()
     analysis=tmp_path/'analysis.duckdb'
     with duckdb.connect(str(analysis)) as db:
-        db.execute('CREATE TABLE analysis_run(skill_model_sha256 VARCHAR,canonical_source_sha256 VARCHAR,raid_skill_config_json VARCHAR,embedding_dim INTEGER,image_size INTEGER,input_layout VARCHAR,input_color VARCHAR,input_mean_json VARCHAR,input_std_json VARCHAR)')
-        db.execute("INSERT INTO analysis_run VALUES ('model','source','{}',2,128,'NCHW','RGB','[0,0,0]','[1,1,1]')")
+        db.execute('CREATE TABLE analysis_run(schema_version INTEGER,skill_model_sha256 VARCHAR,canonical_source_sha256 VARCHAR,raid_skill_config_json VARCHAR,embedding_dim INTEGER,image_size INTEGER,input_layout VARCHAR,input_color VARCHAR,input_mean_json VARCHAR,input_std_json VARCHAR)')
+        db.execute("INSERT INTO analysis_run VALUES (?,'model','source','{}',2,128,'NCHW','RGB','[0,0,0]','[1,1,1]')",[ANALYSIS_STORE_SCHEMA_VERSION])
         db.execute('''CREATE TABLE skill_detections(frame_index INTEGER, video_time_ms INTEGER,detection_index INTEGER,
             roi_left INTEGER,roi_top INTEGER,roi_right INTEGER,roi_bottom INTEGER,
             box_x1 FLOAT,box_y1 FLOAT,box_x2 FLOAT,box_y2 FLOAT,skill_card_id VARCHAR,

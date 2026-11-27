@@ -18,6 +18,7 @@ from kronos_analyzer.roster_review.stars import (
     STAR_STATES,
     decode,
     encode,
+    from_description,
     from_l1_roster,
     from_thumbnail,
 )
@@ -32,6 +33,7 @@ from kronos_analyzer.roster_review.web import (
     _star_pairs,
     _star_proposals,
     _star_select,
+    _thumbnail_team,
 )
 
 
@@ -81,6 +83,98 @@ def test_thumbnail_collapse_is_direct():
     assert from_thumbnail({"star_value": 2, "star_color": "blue"}) == 22
     assert from_thumbnail({"star_value": 5, "star_color": "yellow"}) == 15
     assert from_thumbnail({"star_value": None, "star_color": "blue"}) is None
+
+
+def test_description_collapse_reads_weapon_as_blue():
+    # The weapon star is the blue count; it is what makes the description's
+    # bare `star` colourable at all.
+    assert from_description({"star": 5, "weapon_star": 2}) == (22, True)
+    assert from_description({"weapon_star": 1}) == (21, True)
+    assert from_description({"star": 3}) == (13, True)
+    # Uploaders often omit the weapon, so a bare 5 may be any blue.
+    assert from_description({"star": 5}) == (15, False)
+    # The parser flags this combination; proposing either half picks a side.
+    assert from_description({"star": 3, "weapon_star": 2}) == (None, False)
+    assert from_description({"star": 5, "weapon_star": 5}) == (None, False)
+    assert from_description({}) == (None, False)
+
+
+def _rows(sid: str, evidence: str) -> list[dict]:
+    return [{"sid": sid, "evidence_json": evidence}]
+
+
+def test_description_star_prefills_last_and_only_when_certain():
+    certain = _star_proposals(
+        {"description": _rows("10053", '{"star":5,"weapon_star":3}')},
+        verdict=None)["10053"]
+    assert (certain.prefill, certain.prefill_source) == (23, "description")
+
+    bare_five = _star_proposals(
+        {"description": _rows("10053", '{"star":5}')}, verdict=None)["10053"]
+    assert bare_five.prefill is None
+    # Still offered, marked as unsure.
+    assert [alt["x"] for alt in bare_five.alternatives()] == ["desc: yellow 5?"]
+
+    footage_wins = _star_proposals(
+        {"thumbnail": _rows("10053", '{"star_value":2,"star_color":"blue"}'),
+         "description": _rows("10053", '{"star":5,"weapon_star":3}')},
+        verdict=None)["10053"]
+    assert (footage_wins.prefill, footage_wins.prefill_source) == (22, "thumbnail")
+    assert [alt["v"] for alt in footage_wins.alternatives()] == [23]
+
+
+def test_description_agreeing_with_l1_does_not_add_a_second_button():
+    proposal = _star_proposals(
+        {"thumbnail": _rows("10053", '{"star_value":4,"star_color":"yellow"}'),
+         "l1_roster": _rows("10053", '{"star_yellow":"5","star_blue":"2"}'),
+         "description": _rows("10053", '{"star":5,"weapon_star":2}')},
+        verdict=None)["10053"]
+    assert [alt["x"] for alt in proposal.alternatives()] == ["l1: blue 2"]
+
+
+def test_video_scoped_description_supplies_stars_only_for_named_students():
+    proposals = _star_proposals(
+        {"thumbnail": _rows("10053", '{"star_value":null,"star_color":null}')},
+        verdict=None,
+        video_description=[
+            {"sid": "10053", "evidence_json": '{"star":4}'},
+            {"sid": "99999", "evidence_json": '{"star":4}'},
+        ])
+    assert proposals["10053"].prefill == 14
+    assert "99999" not in proposals
+
+
+def test_description_ingest_carries_weapon_star(tmp_path):
+    import sqlite3
+
+    from kronos_analyzer.roster_review.signals import _load_description_teams
+
+    path = tmp_path / "desc.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "CREATE TABLE description_parses (id INTEGER, video_id TEXT, error TEXT);"
+        "CREATE TABLE description_teams (id INTEGER, parse_id INTEGER, "
+        "team_index INTEGER, header TEXT);"
+        "CREATE TABLE description_team_members (team_id INTEGER, slot_index INTEGER, "
+        "student_id INTEGER, student_en_name TEXT, student_jp_name TEXT, level INTEGER, "
+        "star INTEGER, weapon_star INTEGER, explicit_slot INTEGER, raw_line TEXT);"
+        "INSERT INTO description_parses VALUES (1, 'v', NULL);"
+        "INSERT INTO description_teams VALUES (7, 1, 0, 'A');"
+        "INSERT INTO description_team_members VALUES "
+        "(7, 1, 10053, 'x', NULL, 90, 5, 3, 0, 'x UE50');")
+    connection.commit()
+    connection.close()
+
+    member = _load_description_teams(path)["v"][0]["members"][0]
+    assert (member["star"], member["weapon_star"]) == (5, 3)
+
+
+def test_thumbnail_team_uses_team_index_not_row():
+    # Two teams side by side share row 0. Joining on the row boxed the first
+    # team for both segments.
+    members = [{"evidence_json":
+                '{"team_index":1,"row_index":0,"column_index":1}'}]
+    assert _thumbnail_team(members) == 1
 
 
 def test_star_pairs_drops_junk_without_losing_the_roster():

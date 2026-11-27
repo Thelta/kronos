@@ -2,6 +2,12 @@
 
 Date: 2026-09-19
 
+2026-09-23 update: see [Issues by module](issues-by-module.md) for the added
+analysis-storage investigation and consolidated module-level status. Skill-use
+inference and L1-star prefilling have since changed; the findings below remain
+historical evidence and regression examples, not claims that the old code is
+still current. No fixes or storage cleanup were performed by this report update.
+
 ## Scope and evidence
 
 This report consolidates the issues investigated in the roster documentation task. It records findings and proposed acceptance criteria; it does not implement fixes. Findings describe the local artifacts and code inspected during September 14–19, 2026. They should not be read as proof that every newer analysis or export has the same result.

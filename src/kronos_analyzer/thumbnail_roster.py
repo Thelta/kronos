@@ -5,7 +5,7 @@ import itertools
 import math
 from typing import Any, Literal, Sequence
 
-from .character_prediction import CharacterCardPredictor, star_state_label
+from .character_prediction import CharacterCardPredictor, star_state_color_value, star_state_label
 from .character_recognition import CharacterRecognizer
 from .inference_layers import Detection, YOLOModelLayer
 
@@ -711,8 +711,8 @@ def _decode_star_state(
     probabilities: Any,
 ) -> tuple[
     str,
-    str,
-    int,
+    str | None,
+    int | None,
     float,
     float,
     tuple[ThumbnailStarStatePrediction, ...],
@@ -728,12 +728,12 @@ def _decode_star_state(
         for rank, state_index in enumerate(ranked, start=1)
     )
     best = predictions[0]
-    color, raw_value = best.state.rsplit("_", 1)
+    color, value = star_state_color_value(best.state)
     margin = best.probability - predictions[1].probability
     return (
         best.state,
         color,
-        int(raw_value),
+        value,
         best.probability,
         margin,
         predictions,

@@ -39,9 +39,12 @@ differently:
                l1-yellow rows and zero the other way; blue-first gives 10 and
                24, i.e. a small two-directional disagreement).
 
-``description`` carries a bare ``star`` with no colour at all. It is deliberately
-not collapsed here: a colour would have to be invented, and inventing one is
-exactly the reconciliation this tool exists to avoid.
+``description`` carries ``star`` (the yellow count) and ``weapon_star`` (the
+               unique-weapon star, which IS the blue count). Weapon wins when
+               present, as blue does for ``l1_roster``. The one reading that is
+               not certain is a bare ``star 5``: uploaders routinely omit the
+               weapon, so it may be yellow 5 or any blue. It is proposed but
+               flagged, and never prefills a box on its own.
 """
 
 from __future__ import annotations
@@ -143,6 +146,39 @@ def from_l1_roster(evidence: dict[str, Any]) -> int | None:
     return encode(YELLOW, evidence.get("star_yellow"))
 
 
+def from_description(evidence: dict[str, Any]) -> tuple[int | None, bool]:
+    """``(code, certain)`` from the uploader's ``star`` / ``weapon_star``.
+
+    A star below 5 next to a weapon star is a contradiction the parser already
+    flags (``invalid_star_weapon_combo``); proposing either half would pick a
+    side, so it proposes nothing.
+    """
+    star = evidence.get("star")
+    weapon = evidence.get("weapon_star")
+    try:
+        star = int(star) if star not in (None, "") else None
+    except (TypeError, ValueError):
+        star = None
+    if weapon not in (None, ""):
+        if star is not None and star < 5:
+            return None, False
+        code = encode(BLUE, weapon)
+        return code, code is not None
+    code = encode(YELLOW, star)
+    if code is None:
+        return None, False
+    return code, star != 5
+
+
+def raw_description_reading(evidence: dict[str, Any]) -> str:
+    """The uploader's ``star`` / ``weapon_star`` pair, for a tooltip."""
+    parts = []
+    for key in ("star", "weapon_star"):
+        if evidence.get(key) not in (None, ""):
+            parts.append(f"{key}={evidence[key]}")
+    return " ".join(parts)
+
+
 def raw_l1_reading(evidence: dict[str, Any]) -> str:
     """The untouched ``star_yellow`` / ``star_blue`` pair, for a tooltip.
 
@@ -169,7 +205,9 @@ __all__ = [
     "StarState",
     "decode",
     "encode",
+    "from_description",
     "from_l1_roster",
     "from_thumbnail",
+    "raw_description_reading",
     "raw_l1_reading",
 ]

@@ -115,6 +115,17 @@ class ExternalSources:
     # the ingest run, so it cannot go stale against a re-analysis.
     _thumbnail_cache: dict[str, "ThumbnailReading | None"] = field(
         default_factory=dict, repr=False)
+    # Same reason: the description -> segment match is one decision per video,
+    # and every segment invocation needs it.
+    _description_match_cache: dict[str, "DescriptionMatch"] = field(
+        default_factory=dict, repr=False)
+
+    def description_match(self, video: VideoEvidence, teams: list[dict[str, Any]],
+                          join: StudentJoin) -> "DescriptionMatch":
+        """This video's description teams matched onto its segments by roster."""
+        if video.video_id not in self._description_match_cache:
+            self._description_match_cache[video.video_id] = _match_description(video, teams, join)
+        return self._description_match_cache[video.video_id]
 
     def description_teams(self, video_id: str) -> list[dict[str, Any]] | None:
         """Latest terminal parse for a video, as ``[{header, members: [...]}]``."""
@@ -152,6 +163,13 @@ class ThumbnailReading:
     teams: tuple[ThumbnailAnalysisTeam, ...]
     by_segment: dict[tuple[str, int, int], ThumbnailAnalysisTeam]
     problems: tuple[dict[str, Any], ...]
+    # L1's per-segment association decision (overlap, margin, reason, order
+    # flag), keyed by L1's ``(attempt_index, team_index_in_attempt)``. Read,
+    # never recomputed here.
+    decisions: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
+    # L1 found the order teams were played in differs from the thumbnail's
+    # reading order (row, then column) somewhere in this video.
+    order_mismatch: bool = False
 
 
 def _translate_assignments(
@@ -217,6 +235,12 @@ def _read_thumbnail(video: VideoEvidence) -> ThumbnailReading | None:
         teams=summary.teams,
         by_segment=by_segment,
         problems=problems,
+        decisions={
+            (int(decision["attempt_index"]), int(decision["team_index_in_attempt"])): decision
+            for decision in summary.association.get("segments", ())
+            if isinstance(decision, dict) and "attempt_index" in decision
+        },
+        order_mismatch=bool(summary.association.get("order_mismatch")),
     )
 
 
@@ -301,7 +325,7 @@ def _load_description_teams(path: Path) -> dict[str, list[dict[str, Any]]]:
         members_by_team: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for row in connection.execute(
             "SELECT team_id, slot_index, student_id, student_en_name, "
-            "student_jp_name, level, star, explicit_slot, raw_line "
+            "student_jp_name, level, star, weapon_star, explicit_slot, raw_line "
             "FROM description_team_members ORDER BY team_id, slot_index"):
             members_by_team[int(row["team_id"])].append(dict(row))
 
@@ -358,7 +382,10 @@ def cards_signal(context: SignalContext) -> Claim | None:
 
     total = sum(by_sid.values())
     members: list[ClaimMember] = []
-    for rank, (sid, count) in enumerate(by_sid.most_common(), start=1):
+    # Ties broken by sid: `card_counts` comes from an unordered GROUP BY, so
+    # `most_common()` alone ranked equal counts differently on every ingest.
+    ranked = sorted(by_sid.items(), key=lambda item: (-item[1], item[0]))
+    for rank, (sid, count) in enumerate(ranked, start=1):
         share = count / total
         if share < context.card_floor:
             continue
@@ -483,44 +510,102 @@ def character_select_signal(context: SignalContext) -> Claim | None:
             "episode_frames": list(segment.select_episode or ()),
             "episode_ms": list(segment.select_episode_ms or ()),
             "episode_frame_count": segment.select_frame_count,
+            # Deployed-run frames dropped whole because a slot showed 参加不可.
+            "ineligible_frame_count": segment.ineligible_select_frames,
+            # Episode frames outside the last continuous run of the deployed
+            # 部隊 tab (other squads browsed, roster before an edit).
+            "outside_run_frame_count": segment.outside_run_select_frames,
+            "deployed_squad": segment.deployed_squad,
+            # The game cannot deploy a squad holding a used student: badges
+            # inside the tab-selected run mean a tab or badge misread.
+            "badge_in_deployed_run": (
+                segment.deployed_squad is not None and segment.ineligible_select_frames > 0
+            ),
             "slots_seen": len(segment.slot_readings),
             "slots_unresolved": unresolved_slots,
         },
     )
 
 
+@dataclass(frozen=True, slots=True)
+class DescriptionMatch:
+    """Description teams matched onto segments, keyed by segment frame bounds.
+
+    ``by_segment`` maps a segment key to ``(team position, decision)``, where
+    the decision is :class:`~kronos_analyzer.roster_matching.SegmentDecision`.
+    """
+
+    by_segment: dict[tuple[str, int, int], tuple[int, Any]]
+    order_mismatch: bool
+    decisions: tuple[Any, ...] = ()
+
+
+def _match_description(video: VideoEvidence, teams: list[dict[str, Any]],
+                       join: StudentJoin) -> DescriptionMatch:
+    """Give each segment the description team closest to its observed roster.
+
+    The same rule L1 uses for the thumbnail (:mod:`..roster_matching`): per
+    segment, abstaining when the overlap is weak or a second team comes close.
+    The author's listing order is only compared, never trusted.
+    """
+    from ..roster_matching import match_teams_to_segments, segment_rosters
+
+    team_students = {
+        index: frozenset(str(member["student_id"]) for member in team["members"]
+                         if member.get("student_id") is not None
+                         and str(member["student_id"]) in join.students)
+        for index, team in enumerate(teams)
+    }
+    rosters = segment_rosters(video, join=join)
+    result = match_teams_to_segments(team_students, [roster.students for roster in rosters])
+    by_segment = {
+        video.segments[decision.segment].key: (decision.team, decision)
+        for decision in result.segments if decision.team is not None
+    }
+    return DescriptionMatch(by_segment=by_segment, order_mismatch=result.order_mismatch,
+                            decisions=result.segments)
+
+
 def description_signal(context: SignalContext) -> Claim | None:
     """Team compositions the uploader wrote in the video description.
 
-    Scope is decided per video, not globally. When the author labelled exactly
-    as many teams as the video has segments, each team is attached to the
-    matching segment in start-frame order; otherwise the parse is recorded once
-    for the whole video. The alignment basis is written into the evidence so a
-    reviewer can see whether a segment-scoped claim was earned or assumed --
-    ordinal alignment is a guess about the author's intent, and it is the one
-    place this signal can be systematically wrong.
+    The whole parse is always recorded once for the video, as a candidate pool.
+    A segment additionally gets the one team whose students best match what L1
+    observed for it (``roster_overlap``, the same rule as the thumbnail), so
+    the author's listing order and team count do not matter, and one team may
+    cover several segments. Where the played order differs from the listed
+    order, the segment claim says so (``order_mismatch``); that is information
+    for review, not a reason to doubt the match.
     """
     teams = context.sources.description_teams(context.video.video_id)
     if not teams:
         return None
 
-    segment_scoped = len(teams) > 1 and len(teams) == len(context.video.segments)
-    if segment_scoped:
-        if context.segment is None:
+    match = context.sources.description_match(context.video, teams, context.join)
+    alignment: dict[str, Any]
+    if context.segment is not None:
+        hit = match.by_segment.get(context.segment.key)
+        if hit is None:
             return None
-        order = [
-            (segment.start_frame, segment.end_frame)
-            for segment in sorted(context.video.segments,
-                                  key=lambda item: (item.start_frame, item.end_frame))
-        ]
-        index = order.index((context.segment.start_frame, context.segment.end_frame))
+        index, decision = hit
         selected = [teams[index]]
-        basis = "ordinal"
+        basis = "roster_overlap"
+        alignment = {
+            "description_team_index": index,
+            "alignment_overlap": decision.overlap,
+            "alignment_margin": decision.margin,
+            "reading_rank": decision.reading_rank,
+            "play_rank": decision.play_rank,
+            "order_mismatch": decision.order_mismatch,
+        }
     else:
-        if context.segment is not None:
-            return None
         selected = teams
         basis = "video"
+        alignment = {
+            "segments_assigned": len(match.by_segment),
+            "order_mismatch": match.order_mismatch,
+            "segment_reasons": [decision.reason for decision in match.decisions],
+        }
 
     members: list[ClaimMember] = []
     seen: set[str] = set()
@@ -551,6 +636,9 @@ def description_signal(context: SignalContext) -> Claim | None:
                     "student_jp_name": member.get("student_jp_name"),
                     "level": member.get("level"),
                     "star": member.get("star"),
+                    # The unique-weapon star; the blue half of the badge. Without
+                    # it `star` alone cannot say which colour it is.
+                    "weapon_star": member.get("weapon_star"),
                     "raw_line": member.get("raw_line"),
                 },
             ))
@@ -562,6 +650,7 @@ def description_signal(context: SignalContext) -> Claim | None:
             "segment_count": len(context.video.segments),
             "headers": [team["header"] for team in selected],
             "unresolved_members": unresolved,
+            **alignment,
         },
     )
 
@@ -642,11 +731,15 @@ def thumbnail_signal(context: SignalContext) -> Claim | None:
     there is exactly one place in the codebase that decides which thumbnail team
     belongs to which segment, and it is the place that can see the thumbnail.
 
-    L1's rule is ``ordinal_exact_team_count``: thumbnail team *k* in reading
-    order is segment *k*, and only when the counts are equal. There is no
-    "one segment so it must be this one" shortcut -- a video whose thumbnail
-    shows two teams and whose segmentation found one has a disagreement worth
-    surfacing, not a free assignment.
+    L1's rule is ``roster_overlap``: each segment takes the thumbnail team that
+    shares the most students with its L1-observed roster (skill cards plus
+    character select), abstaining when that overlap is weak or a second team
+    comes within a margin. One team may cover several segments (a restart, or a
+    team segmentation split in two). Layout and reading order play no part in
+    the choice; where the played order disagrees with the thumbnail's reading
+    order, L1 flags it and the flag travels here as ``order_mismatch``. There is
+    no "one segment so it must be this one" shortcut -- a segment with no roster
+    evidence stays unassigned.
 
     Scope is decided per invocation. A segment gets a claim only when L1 attached
     a team to it. The video always gets one when any team was reconstructed, as a
@@ -667,12 +760,22 @@ def thumbnail_signal(context: SignalContext) -> Claim | None:
             # claim below instead, which is a row that does get stored.
             return None
         members, unresolved = _thumbnail_members((team,), context.join)
+        decision = reading.decisions.get(
+            (context.segment.attempt_seen, context.segment.team_seen), {})
         return Claim(
             members=tuple(members),
             evidence={
                 "source": "l1",
                 # L1's vocabulary, not an inline name of this module's own.
                 "alignment": reading.association_status,
+                # How clearly L1's roster overlap chose this pairing.
+                "alignment_overlap": decision.get("overlap"),
+                "alignment_margin": decision.get("margin"),
+                # 0-based positions among the teams L1 placed: where this team
+                # sits in thumbnail reading order, and when it was first played.
+                "reading_rank": decision.get("reading_rank"),
+                "play_rank": decision.get("play_rank"),
+                "order_mismatch": bool(decision.get("order_mismatch")),
                 "analysis_id": reading.analysis_id,
                 "team_index": team.team_index,
                 "row_index": team.row_index,
@@ -701,6 +804,7 @@ def thumbnail_signal(context: SignalContext) -> Claim | None:
             "thumbnail_team_count": len(reading.teams),
             "segment_count": len(context.video.segments),
             "segments_assigned": len(reading.by_segment),
+            "order_mismatch": reading.order_mismatch,
             "team_status": [team.status for team in reading.teams],
             # Empty unless an assignment could not be tied to a segment; see
             # `_translate_assignments`. Non-empty means L1 and L2 disagree about

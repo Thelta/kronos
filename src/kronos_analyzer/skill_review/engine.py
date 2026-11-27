@@ -188,6 +188,9 @@ def prepare(store, settings, job, cancel):
             with duckdb.connect(str(Path(source['analysis']).resolve()), read_only=True) as db:
                 row = db.execute('SELECT * FROM analysis_run').fetchone()
                 meta = dict(zip([x[0] for x in db.description], row))
+                from ..analysis_store import ANALYSIS_STORE_SCHEMA_VERSION
+                if meta.get('schema_version') != ANALYSIS_STORE_SCHEMA_VERSION:
+                    raise ValueError('Unsupported analysis schema; regenerate analysis using the native-state skill model')
                 model_hash = meta.get('skill_model_sha256')
                 if not model_hash:
                     raise ValueError('Analysis has no skill model fingerprint')
@@ -368,11 +371,20 @@ def validate_sources(items, settings):
             checked.add(item['video'])
 
 
-def export_dataset(store, settings, job, cancel, items):
+def export_dataset(store, settings, job, cancel, items, *, category='skill'):
     from kronos_shared.synthetic import SkillClassificationRow
     if not items:
         raise ValueError('Accept at least one crop before exporting')
-    validate_sources(items, settings)
+    if category == 'thumbnail':
+        from .thumbnail import validate_sources as validate_thumbnail_sources
+        validate_thumbnail_sources(items, settings)
+    elif category == 'stars':
+        from .star_review import validate_sources as validate_star_sources
+        validate_star_sources(items, settings)
+    elif category == 'skill':
+        validate_sources(items, settings)
+    else:
+        raise ValueError('Unknown training category')
     check_cancel(cancel)
     splits = assign_splits(items)
     # Conflicting labels for identical pixels must not silently enter training.
@@ -399,26 +411,36 @@ def export_dataset(store, settings, job, cancel, items):
             if key in seen:
                 continue
             seen.add(key)
-            selected = next(m for m in item['matches'] if m['skill_card_id']==item['label'])
+            selected = next(m for m in item['matches'] if (m.get('label_id') or m.get('skill_card_id'))==item['label'])
             name = f'images/{item["id"]}.png'
-            row = SkillClassificationRow(image_path=name, subset=splits[item['video']]['split'],
-                mode='real', character_id=selected['character_id'], skill_card_id=item['label'],
-                assist=False, seed=0, background_kind='real_video',
+            common = dict(image_path=name, subset=splits[item['video']]['split'],
+                mode='real', character_id=selected['character_id'], assist=False, seed=0,
                 card_box=[0,0,item['width'],item['height']], portrait_box=[0,0,item['width'],item['height']],
-                card_source='reviewed_real', render_mode=None, source_split=splits[item['video']]['split'])
+                source_split=splits[item['video']]['split'])
+            if category in {'thumbnail', 'stars'}:
+                from kronos_shared.synthetic import SyntheticClassificationRow
+                row = SyntheticClassificationRow(**common, background_kind='real_thumbnail',
+                    portrait_path=None, attack_type=None, role=None, level=None,
+                    star_value=selected['star_value'] if category == 'stars' else None,
+                    star_color=selected['star_color'] if category == 'stars' else None,
+                    identity_only=category == 'thumbnail', stars_only=category == 'stars')
+            else:
+                row = SkillClassificationRow(**common, background_kind='real_video', skill_card_id=item['label'],
+                    card_source='reviewed_real', render_mode=None)
             payload = row.to_dict(); manifest.append(payload)
             (root/name).write_bytes(data)
             if (len(manifest)-1)%1000 == 0:
                 if shard is not None:
                     shard.close()
-                shard = stack.enter_context(tarfile.open(root/f'skill-real-{(len(manifest)-1)//1000:06d}.tar', 'w'))
+                prefix = 'portrait-stars' if category == 'stars' else 'portrait-real' if category == 'thumbnail' else 'skill-real'
+                shard = stack.enter_context(tarfile.open(root/f'{prefix}-{(len(manifest)-1)//1000:06d}.tar', 'w'))
             for suffix, content in [('png', data), ('json', json.dumps(payload).encode())]:
                 info = tarfile.TarInfo(f'{item["id"]}.{suffix}'); info.size = len(content)
                 shard.addfile(info, io.BytesIO(content))
     (root/'manifest.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in manifest), encoding='utf-8')
     (root/'provenance.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in provenance), encoding='utf-8')
     (root/'dataset.json').write_text(json.dumps(dict(version=VERSION, created=now(), samples=len(manifest),
-        splits=splits, supplemental=True, requires='Combine with synthetic empty examples and the canonical gallery'), indent=2), encoding='utf-8')
+        splits=splits, category=category, supplemental=True, requires='Combine with synthetic empty examples and the canonical gallery'), indent=2), encoding='utf-8')
     bundle = root.with_suffix('.zip')
     with zipfile.ZipFile(bundle, 'w', compression=zipfile.ZIP_STORED) as archive:
         for path in sorted(root.rglob('*')):

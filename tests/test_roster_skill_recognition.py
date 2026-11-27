@@ -108,7 +108,10 @@ def test_unreviewed_and_empty_cards_are_unchanged(tmp_path):
     path = artifact(tmp_path, [])
     unreviewed = only_card(1)
     empty = only_card(0)
-    empty = replace(empty, raid=replace(empty.raid, skills=[replace(empty.raid.skills[0], empty_flag=True)]))
+    empty = replace(empty, raid=replace(empty.raid, skills=[replace(
+        empty.raid.skills[0], empty_flag=True, empty_probability=1.,
+        native_state="empty", state_probabilities=(0., 0., 0., 0., 1.),
+    )]))
     result, unresolved = reconcile_roster_skills(path, [empty, unreviewed], {(0, 0): ("1",)}, make_join())
     assert result == (empty, unreviewed)
     assert not unresolved

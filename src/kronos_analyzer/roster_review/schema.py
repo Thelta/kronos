@@ -54,6 +54,7 @@ CREATE SEQUENCE IF NOT EXISTS truth_seq START 1;
 CREATE SEQUENCE IF NOT EXISTS video_status_seq START 1;
 CREATE SEQUENCE IF NOT EXISTS evidence_wrong_seq START 1;
 CREATE SEQUENCE IF NOT EXISTS sequence_override_seq START 1;
+CREATE SEQUENCE IF NOT EXISTS score_decision_seq START 1;
 
 CREATE TABLE IF NOT EXISTS review_meta (
     schema_version INTEGER NOT NULL,
@@ -126,6 +127,26 @@ CREATE TABLE IF NOT EXISTS video_status (
     reviewed_at TIMESTAMP NOT NULL
 );
 
+-- Which artifact each video was last read from, and in what state. Lets the
+-- review server rescan its corpus and re-read only what changed: size + mtime
+-- of the artifact, plus a hash of the ingest config (tool version, signals,
+-- description store fingerprint), so a new description parse or a new signal
+-- re-reads the corpus too. `readable = FALSE` records an artifact that could
+-- not be opened -- usually one an analyzer is still writing -- so it is retried
+-- when its fingerprint changes rather than on every pass. Bookkeeping only:
+-- dropping this table costs one full re-read, never a human decision.
+CREATE TABLE IF NOT EXISTS video_source (
+    source_key  VARCHAR PRIMARY KEY,   -- normalised absolute path
+    source_path VARCHAR NOT NULL,      -- as the corpus spelled it
+    video_id    VARCHAR,
+    size        BIGINT  NOT NULL,
+    mtime_ns    BIGINT  NOT NULL,
+    config_hash VARCHAR NOT NULL,
+    run_id      BIGINT  NOT NULL,
+    readable    BOOLEAN NOT NULL,
+    checked_at  TIMESTAMP NOT NULL
+);
+
 -- What a signal ran and concluded, whether or not it named anybody. Without
 -- this, "signal said nothing" and "signal was never asked" are indistinguishable
 -- and every coverage number downstream is a guess.
@@ -195,6 +216,9 @@ CREATE TABLE IF NOT EXISTS truth (
 -- a signal at save time (see :mod:`.slots`), and `slot_source` names which one,
 -- so a consumer can keep only the positions it trusts.
 --   thumbnail | description | character_select -- that signal supplied it
+--   reviewer                                   -- dragged into place by hand on
+--                                                 the review page; strikers
+--                                                 still 1-4, specials 5-6
 --   form                                       -- no signal placed this member;
 --                                                 the position is an ordinal,
 --                                                 not a fact about the team
@@ -278,6 +302,25 @@ CREATE TABLE IF NOT EXISTS sequence_override (
     CHECK (sequence_kind IN ('main', 'showcase', 'other'))
 );
 
+-- Which score a video publishes when its sources disagree. Append-only like
+-- `video_status`: the highest `seq` per video_id is current. `source` names the
+-- evidence the reviewer trusted and `score` is its value at decision time, so
+-- the export publishes exactly what was looked at even if a re-analysis later
+-- reads the screen differently. `auto` returns the video to the export's
+-- default rule (title must agree with every main result screen).
+-- Not version-bumped: a new table changes no existing guarantee.
+CREATE TABLE IF NOT EXISTS score_decision (
+    seq         BIGINT PRIMARY KEY,
+    video_id    VARCHAR NOT NULL,
+    source      VARCHAR NOT NULL,
+    score       BIGINT,
+    note        VARCHAR NOT NULL DEFAULT '',
+    reviewed_at TIMESTAMP NOT NULL,
+    CHECK (source IN ('auto', 'title', 'result', 'calculated', 'none')),
+    CHECK ((source IN ('auto', 'none')) = (score IS NULL)),
+    CHECK (score IS NULL OR score > 0)
+);
+
 CREATE TABLE IF NOT EXISTS truth_scan (
     seq          BIGINT  NOT NULL,
     signal       VARCHAR NOT NULL,
@@ -319,6 +362,13 @@ JOIN (
     SELECT video_id, MAX(seq) AS seq FROM video_status GROUP BY 1
 ) latest USING (video_id, seq);
 
+CREATE OR REPLACE VIEW score_decision_current AS
+SELECT d.*
+FROM score_decision d
+JOIN (
+    SELECT video_id, MAX(seq) AS seq FROM score_decision GROUP BY 1
+) latest USING (video_id, seq);
+
 -- The dataset's video list. A video with no decision is enabled: the absence of
 -- a row means nobody has excluded it, which is the safe default -- forgetting to
 -- write an `enabled` row must never silently drop a video from the dataset.
@@ -336,23 +386,6 @@ JOIN (
     FROM truth GROUP BY 1, 2, 3
 ) latest USING (video_id, start_frame, end_frame, seq);
 
-CREATE OR REPLACE VIEW claim_current AS
-SELECT c.*
-FROM signal_claim c
-JOIN (
-    SELECT video_id,
-           COALESCE(start_frame, -1) AS start_key,
-           COALESCE(end_frame, -1)   AS end_key,
-           signal,
-           MAX(run_id) AS run_id
-    FROM signal_claim GROUP BY 1, 2, 3, 4
-) latest
-  ON c.video_id = latest.video_id
- AND COALESCE(c.start_frame, -1) = latest.start_key
- AND COALESCE(c.end_frame, -1) = latest.end_key
- AND c.signal = latest.signal
- AND c.run_id = latest.run_id;
-
 CREATE OR REPLACE VIEW scan_current AS
 SELECT s.*
 FROM signal_scan s
@@ -369,6 +402,20 @@ JOIN (
  AND COALESCE(s.end_frame, -1) = latest.end_key
  AND s.signal = latest.signal
  AND s.run_id = latest.run_id;
+
+-- Claims from the run that produced the current scan, so a signal that named
+-- students once and abstains after a re-analysis shows nothing rather than its
+-- stale names. Every claim row has a scan row from the same run (a claim is
+-- only staged alongside one), so joining through `scan_current` loses nothing.
+CREATE OR REPLACE VIEW claim_current AS
+SELECT c.*
+FROM signal_claim c
+JOIN scan_current s
+  ON c.video_id = s.video_id
+ AND COALESCE(c.start_frame, -1) = COALESCE(s.start_frame, -1)
+ AND COALESCE(c.end_frame, -1) = COALESCE(s.end_frame, -1)
+ AND c.signal = s.signal
+ AND c.run_id = s.run_id;
 
 -- Derived, never stored. `kind` is from the human's point of view:
 --   missing -- truth names a student the signal did not
@@ -517,8 +564,9 @@ def connect(path: str | Path, *, read_only: bool = False) -> duckdb.DuckDBPyConn
         # `review-ingest` cannot both hold the store. The raw message names a
         # PID and nothing else, which is not actionable.
         raise RuntimeError(
-            f"review store {path} is locked by another process -- stop "
-            f"`review-serve` before running `review-ingest` (and vice versa)."
+            f"review store {path} is locked by another process -- "
+            f"`review-serve` keeps the store up to date itself, so stop it "
+            f"before running `review-ingest` or a second server."
         ) from error
     if not read_only:
         connection.execute(DDL)

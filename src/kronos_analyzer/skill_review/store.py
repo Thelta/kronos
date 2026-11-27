@@ -83,7 +83,7 @@ class Store:
                            [item['id'], video, fingerprint, json.dumps(item), item.get('proposed')])
             db.execute('UPDATE videos SET complete=1 WHERE video=? AND fingerprint=?', [video, fingerprint])
 
-    def page(self, status='pending', offset=0, video=''):
+    def page(self, status='pending', offset=0, video='', limit=24):
         if status not in {'pending', 'accepted', 'rejected', 'skipped', 'unresolved', 'all'}:
             raise ValueError('Unknown status filter')
         clauses, args = ['active=1'], []
@@ -96,7 +96,7 @@ class Store:
         where = ' AND '.join(clauses)
         with self.db() as db:
             total = db.execute('SELECT count(*) FROM candidates WHERE '+where, args).fetchone()[0]
-            rows = db.execute('SELECT * FROM candidates WHERE '+where+' ORDER BY video,json_extract(payload,\'$.start_frame\'),json_extract(payload,\'$.frame_index\'),id LIMIT 24 OFFSET ?', args+[max(0, offset)]).fetchall()
+            rows = db.execute('SELECT * FROM candidates WHERE '+where+' ORDER BY video,json_extract(payload,\'$.start_frame\'),json_extract(payload,\'$.frame_index\'),id LIMIT ? OFFSET ?', args+[min(24,max(1,limit)),max(0, offset)]).fetchall()
         return [self.unpack(r) for r in rows], total
 
     @staticmethod
@@ -119,9 +119,24 @@ class Store:
                     if not previous:
                         raise ValueError('No previous decision to restore')
                     after = json.loads(previous[0])
+                elif json.loads(row['payload']).get('category') == 'missing':
+                    from .detector_review import validate_boxes
+                    action=edit['action'];label=row['label'];reason=edit.get('reason','')
+                    if action in {'label','accepted'}:
+                        if 'boxes' not in edit:
+                            raise ValueError('Submit the displayed thumbnail boxes')
+                        boxes=validate_boxes(edit['boxes'])
+                        if action=='accepted' and edit.get('complete') is not True:
+                            raise ValueError('Confirm that all visible portraits are boxed')
+                        label=json.dumps(dict(boxes=boxes,complete=action=='accepted'))
+                    elif action not in {'skipped','rejected'}:
+                        raise ValueError('Unknown decision')
+                    if action=='rejected' and reason not in {'bad_crop','unreadable','source_mismatch'}:
+                        raise ValueError('Choose a rejection reason')
+                    after=dict(status='pending' if action=='label' else action,label=label,reason=reason)
                 else:
                     label = edit.get('label', row['label'])
-                    valid = {m['skill_card_id'] for m in json.loads(row['payload'])['matches']}
+                    valid = {m.get('label_id') or m.get('skill_card_id') for m in json.loads(row['payload'])['matches']}
                     if label is not None and label not in valid:
                         raise ValueError('Choose a roster-valid card')
                     action = edit['action']
@@ -130,7 +145,7 @@ class Store:
                     if action == 'accepted' and not label:
                         raise ValueError('Unresolved crops require a card selection')
                     reason = edit.get('reason', '')
-                    if action == 'rejected' and reason not in {'bad_crop', 'unreadable', 'incorrect_roster', 'missing_card'}:
+                    if action == 'rejected' and reason not in {'bad_crop', 'unreadable', 'incorrect_roster', 'missing_card', 'source_mismatch'}:
                         raise ValueError('Choose a rejection reason')
                     after = dict(status='pending' if action == 'label' else action, label=label, reason=reason)
                 db.execute('INSERT INTO history(candidate,previous,current,created) VALUES (?,?,?,?)',

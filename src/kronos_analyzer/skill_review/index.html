@@ -1,12 +1,29 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Skill training review</title>
+<title>Training review</title>
 <style>
-:root{color-scheme:light;font-family:system-ui,sans-serif;color:#292524;background:#faf8f5;font-size:14px}body{margin:0}main{max-width:1400px;margin:auto;padding:24px}h1{font-size:23px;margin:0 0 20px}h2{font-size:16px}button,input,select{font:inherit;padding:8px;border:1px solid #bcb8b3;border-radius:4px;background:#fff;color:inherit}button{cursor:pointer}button:hover{background:#eeeae5}button:disabled{opacity:.5;cursor:default}.primary{background:#292524;color:white;border-color:#292524}.primary:hover{background:#44403c}.settings{display:flex;gap:16px;flex-wrap:wrap;align-items:end}.settings label{flex:1;min-width:250px}.settings input{display:block;width:100%;box-sizing:border-box;margin-top:6px}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:16px 0;border-bottom:1px solid #d6d3ce;margin-bottom:16px}#job{margin:14px 0 8px}#error{color:#a32920;white-space:pre-wrap}#counts{color:#57534e}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}.tile{background:#fff;border:1px solid #d6d3ce;padding:12px}.tile header{display:flex;align-items:center;gap:8px;margin-bottom:10px}.tile h2{margin:0;font-size:14px;overflow-wrap:anywhere}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}.pair img{width:100%;height:116px;object-fit:contain;background:#f5f5f4}.pair p{margin:6px 0;font-size:12px}.tile select{width:100%;margin:8px 0}.tile .actions{display:flex;gap:6px;flex-wrap:wrap}.tile .actions button{padding:6px 8px}.meta{font-size:12px;color:#57534e;overflow-wrap:anywhere;line-height:1.5}.context{width:100%;margin-top:8px}.unresolved{color:#a32920}details{margin-top:12px}summary{cursor:pointer}#diagnostics{max-height:220px;overflow:auto;white-space:pre-wrap}.pagination{display:flex;gap:12px;align-items:center;margin:20px 0}a{color:#85400e}#exports a{display:block;margin:8px 0}.tile[data-status=accepted]{border-top:3px solid #477653}.tile[data-status=rejected]{opacity:.7}input[type=checkbox]{width:18px;height:18px}button:focus-visible,a:focus-visible,select:focus-visible{outline:2px solid #b45309;outline-offset:2px}
+:root{color-scheme:dark;font-family:system-ui,sans-serif;color:#e1e1e1;background:#121212;font-size:14px}body{margin:0}main{max-width:1400px;margin:auto;padding:24px}h1{font-size:23px;margin:0 0 20px}h2{font-size:16px}button,input,select{font:inherit;padding:8px;border:1px solid #555;border-radius:4px;background:#1e1e1e;color:inherit}button{cursor:pointer}button:hover{background:#303030}button:disabled{opacity:.5;cursor:default}.primary{background:#363636;color:#f5f5f5;border-color:#363636}.primary:hover{background:#484848}.settings{display:flex;gap:16px;flex-wrap:wrap;align-items:end}.settings label{flex:1;min-width:250px}.settings input{display:block;width:100%;box-sizing:border-box;margin-top:6px}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:16px 0;border-bottom:1px solid #414141;margin-bottom:16px}#job{margin:14px 0 8px}#error{color:#ef9a9a;white-space:pre-wrap}#counts{color:#b7b7b7}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}.tile{background:#1e1e1e;border:1px solid #414141;padding:12px}.tile header{display:flex;align-items:center;gap:8px;margin-bottom:10px}.tile h2{margin:0;font-size:14px;overflow-wrap:anywhere}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}.pair img{width:100%;height:116px;object-fit:contain;background:#181818}.pair p{margin:6px 0;font-size:12px}.tile select{width:100%;margin:8px 0}.tile .actions{display:flex;gap:6px;flex-wrap:wrap}.tile .actions button{padding:6px 8px}.meta{font-size:12px;color:#b7b7b7;overflow-wrap:anywhere;line-height:1.5}.context{width:100%;margin-top:8px}.unresolved{color:#ef9a9a}details{margin-top:12px}summary{cursor:pointer}#diagnostics{max-height:220px;overflow:auto;white-space:pre-wrap}.pagination{display:flex;gap:12px;align-items:center;margin:20px 0}a{color:#d5b8f5}#exports a{display:block;margin:8px 0}.tile[data-status=accepted]{border-top:3px solid #81b48a}.tile[data-status=rejected]{opacity:.7}input[type=checkbox]{width:18px;height:18px}button:focus-visible,a:focus-visible,select:focus-visible{outline:2px solid #bb86fc;outline-offset:2px}
+
+.card-picker{position:relative;margin:8px 0}
+.card-picker>summary{display:flex;align-items:center;gap:10px;list-style:none;padding:8px;border:1px solid #666;border-radius:4px;background:#252525}
+.card-picker>summary::-webkit-details-marker{display:none}
+.card-picker>summary::after{content:'▾';margin-left:auto;flex-shrink:0}
+.card-picker[open]>summary::after{content:'▴'}
+.card-picker img{width:64px;height:50px;object-fit:contain;background:#181818;flex-shrink:0}
+.picker-copy{display:flex;flex-direction:column;gap:3px;min-width:0;text-align:left;overflow-wrap:anywhere}
+.picker-copy strong{font-size:14px;font-weight:600}
+.picker-copy span{font-size:12px;color:#b7b7b7}
+.picker-options{position:absolute;z-index:5;left:0;right:0;top:100%;max-height:340px;overflow:auto;overscroll-behavior:contain;border:1px solid #666;background:#1e1e1e;padding:4px;box-shadow:0 2px 8px #0006}
+.picker-option{display:flex;align-items:center;gap:10px;width:100%;border:0;border-radius:0;padding:8px;min-height:64px;background:transparent}
+.picker-option[aria-pressed=true]{background:#363039;box-shadow:inset 3px 0 #bb86fc}
+.picker-option:hover{background:#333}
+.card-picker summary:focus-visible,.picker-option:focus-visible{outline:2px solid #bb86fc;outline-offset:-2px}
+@media(max-width:400px){main{padding:16px}.grid{grid-template-columns:minmax(0,1fr)}.settings label{min-width:0;flex-basis:100%}}
 </style>
 <main>
-<h1>Skill training review</h1>
-<div class="settings"><label>Roster review database<input id="review_store"></label><label>Canonical skill gallery<input id="canonical_cache"></label><button class="primary" id="prepare">Prepare review</button></div>
+<h1>Training review</h1>
+<div class="toolbar"><label>Review <select id="mode"><option value="skill">Wrong skill cards</option><option value="thumbnail">Wrong thumbnail identities</option><option value="stars">Wrong thumbnail stars</option><option value="missing">Missing thumbnail portraits</option></select></label></div>
+<div class="settings"><label>Roster review database<input id="review_store"></label><label>Canonical skill gallery<input id="canonical_cache"></label><label hidden id="portrait_cache_label">Canonical portrait gallery<input id="portrait_cache"></label><label hidden id="portrait_model_label">Portrait model<input id="portrait_model"></label><button class="primary" id="prepare">Prepare review</button></div>
 <p id="job" role="status" aria-live="polite">Loading…</p><div id="counts"></div><p id="error" role="alert"></p>
 <div class="toolbar"><button id="cancel">Cancel job</button><button id="export">Export accepted</button><span>Completed batches are available while preparation continues.</span></div>
 <div class="toolbar"><label>Status <select id="filter"><option value="pending">Pending</option><option value="unresolved">Unresolved</option><option value="accepted">Accepted</option><option value="rejected">Rejected</option><option value="skipped">Skipped</option><option value="all">All</option></select></label><label>Video <select id="video"><option value="">All videos</option></select></label><button id="refresh">Refresh queue</button><button id="acceptPage" class="primary">Accept page</button><button id="acceptSelected">Accept selected</button></div>
@@ -18,16 +35,209 @@
 <script>
 const token='__TOKEN__';let offset=0,items=[],pageToken='',total=0,initialized=false,busy=false;
 const $=id=>document.getElementById(id);
+let mode='skill', generation=0;
+const matchId=m=>m.label_id||m.skill_card_id;
+const pageSize=()=>mode==='missing'?1:24;
+const settingKeys=['review_store','canonical_cache','portrait_cache','portrait_model'];
 function element(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
 function error(e){$('error').textContent=e.message||String(e)}
 async function api(path,body){const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Review-Token':token},body:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error(`Request failed (${r.status})`)}if(!r.ok)throw Error(d.error||r.statusText);return d}
-async function status(){const s=await api('/api/status');if(!initialized){for(const k of ['review_store','canonical_cache'])$(k).value=s.settings[k];initialized=true}busy=s.running;$('prepare').disabled=busy;$('export').disabled=busy||!s.counts.accepted;$('cancel').disabled=!busy;$('job').textContent=s.job?`${s.job.state}: ${s.job.message}`:'Ready to prepare review';$('counts').textContent=Object.entries(s.counts).map(([k,v])=>`${v} ${k}`).join(' · ');const selected=$('video').value;$('video').replaceChildren(new Option('All videos',''),...s.videos.map(v=>new Option(v,v)));$('video').value=selected;$('diagnostics').textContent=s.diagnostics.map(d=>`${d.video||'Job'}: ${d.message}`).join('\n');$('exports').replaceChildren(...s.exports.map(e=>{const a=element('a',`Download dataset · ${e.created}`);a.href='/exports/'+e.id;return a}));}
-async function queue(){const d=await api(`/api/candidates?status=${$('filter').value}&offset=${offset}&video=${encodeURIComponent($('video').value)}`);if(offset&&offset>=d.total){offset=Math.max(0,Math.floor((d.total-1)/24)*24);return queue()}items=d.items;total=d.total;pageToken=d.page_token;render();}
+async function status(){const g=generation;const s=await api('/api/status?mode='+mode);if(g!==generation)return;if(!initialized){for(const k of settingKeys)$(k).value=s.settings[k]||'';initialized=true}busy=s.running;$('prepare').disabled=busy;$('export').disabled=busy||!s.counts.accepted;$('cancel').disabled=!busy;$('job').textContent=s.job?`${s.job.state}: ${s.job.message}`:'Ready to prepare review';$('counts').textContent=Object.entries(s.counts).map(([k,v])=>`${v} ${k}`).join(' · ');const selected=$('video').value;$('video').replaceChildren(new Option('All videos',''),...s.videos.map(v=>new Option(v,v)));$('video').value=selected;$('diagnostics').textContent=s.diagnostics.map(d=>`${d.video||'Job'}: ${d.message}`).join('\n');$('exports').replaceChildren(...s.exports.map(e=>{const a=element('a',`Download dataset · ${e.created}`);a.href='/exports/'+e.id+'?mode='+mode;return a}));}
+async function queue(){const g=generation;const d=await api(`/api/candidates?mode=${mode}&status=${$('filter').value}&offset=${offset}&video=${encodeURIComponent($('video').value)}`);if(g!==generation)return;if(offset&&offset>=d.total){offset=Math.max(0,Math.floor((d.total-1)/pageSize())*pageSize());return queue()}items=d.items;total=d.total;pageToken=d.page_token;render();}
 function button(text,fn){const b=element('button',text);b.onclick=()=>Promise.resolve().then(fn).catch(error);return b}
-function image(id,alt){const im=element('img');im.src='/media/'+encodeURIComponent(id);im.alt=alt;im.loading='lazy';return im}
-function render(){$('grid').replaceChildren();for(const item of items){const tile=element('article',undefined,'tile');tile.dataset.status=item.status;const head=element('header');const check=element('input');check.type='checkbox';check.dataset.id=item.id;check.setAttribute('aria-label','Select crop');head.append(check,element('h2',`${item.video} · ${(item.video_time_ms/1000).toFixed(1)}s`));tile.append(head);const pair=element('div',undefined,'pair');const observed=element('div');observed.append(image(item.crop_media,'Observed skill card'),element('p','Observed'));const reference=element('div');const referenceImage=element('div');reference.append(referenceImage,element('p','Proposed correction'));pair.append(observed,reference);tile.append(pair);const select=element('select');select.setAttribute('aria-label','Correct skill card');select.append(new Option('Choose a roster-valid card',''));for(const m of item.matches)select.append(new Option(`${m.skill_card_id} · ${m.similarity===null?'unscored':m.similarity.toFixed(3)}`,m.skill_card_id));select.value=item.label||'';const refreshReference=()=>{const match=item.matches.find(m=>m.skill_card_id===select.value);referenceImage.replaceChildren(...(match?[image(match.reference_media,'Canonical skill card')]:[element('p','Unresolved')]));};refreshReference();select.onchange=async()=>{try{await decide([{id:item.id,revision:item.revision,action:'label',label:select.value||null}])}catch(e){error(e)}};tile.append(element('p',`Original: ${item.original||'Unidentified'}`,'meta'),select,element('p',`${item.status} · team frames ${item.start_frame}–${item.end_frame} · slot ${item.x_slot??'?'}${item.margin!==null?' · margin '+item.margin.toFixed(3):''}`,'meta'));if(item.unresolved_reason)tile.append(element('p',item.unresolved_reason.replaceAll('_',' '),'unresolved'));if(item.detection_rejection)tile.append(element('p','Detection: '+item.detection_rejection,'meta'));const actions=element('div',undefined,'actions');const accept=button('Accept',()=>decide([{id:item.id,revision:item.revision,action:'accepted',label:select.value||null}]));accept.disabled=!item.label;actions.append(accept,button('Skip',()=>decide([{id:item.id,revision:item.revision,action:'skipped'}])),button('Undo',()=>decide([{id:item.id,revision:item.revision,action:'undo'}])));tile.append(actions);const details=element('details');details.append(element('summary','Frame context and rejection'));const context=image(item.context_media,'Full video frame');context.className='context';details.append(context);const reasons=element('select');reasons.setAttribute('aria-label','Rejection reason');for(const [value,name]of Object.entries({bad_crop:'Bad crop / not a card',unreadable:'Unreadable',incorrect_roster:'Incorrect roster',missing_card:'Missing viable card'}))reasons.append(new Option(name,value));details.append(reasons,button('Reject',()=>decide([{id:item.id,revision:item.revision,action:'rejected',reason:reasons.value}])));if(item.reason)details.append(element('p','Saved reason: '+item.reason));tile.append(details);$('grid').append(tile)}if(!items.length)$('grid').append(element('p',busy?'No crops in this filter yet. Refresh after the next video finishes.':'No crops in this filter.'));$('pageInfo').textContent=total?`${offset+1}–${Math.min(offset+24,total)} of ${total}`:'0 crops';$('prev').disabled=offset===0;$('next').disabled=offset+24>=total;$('acceptPage').disabled=!items.some(i=>i.label&&i.status==='pending');}
-async function decide(edits){$('error').textContent='';await api('/api/decisions',{page_token:pageToken,edits});await queue();await status()}
+function image(id,alt){const im=element('img');im.src='/media/'+encodeURIComponent(id)+'?mode='+mode;im.alt=alt;im.loading='lazy';return im}
+const naturalNames = new Intl.Collator('en', {numeric:true, sensitivity:'base'});
+function cardCopy(match) {
+    const copy = element('span', undefined, 'picker-copy');
+    copy.append(element('strong', match.name_en || 'Unknown unit'),
+        element('span', matchId(match)),
+        element('span', match.similarity === null ? 'Unscored' : `Similarity ${match.similarity.toFixed(3)}`));
+    return copy;
+}
+function starPicker(item) {
+    const wrapper=element('label','Visible star rating');
+    const select=element('select'); select.setAttribute('aria-label','Visible star rating');
+    select.append(new Option('Unreadable / choose rating',''));
+    for (const match of item.matches) select.append(new Option(match.name_en,matchId(match)));
+    select.value=item.label||'';
+    select.onchange=()=>decide([{id:item.id,revision:item.revision,action:'label',label:select.value||null}]).catch(error);
+    wrapper.append(select);return wrapper;
+}
+function cardPicker(item) {
+    const picker = element('details', undefined, 'card-picker');
+    const summary = element('summary');
+    summary.setAttribute('aria-label', mode==='thumbnail'?'Correct portrait identity':'Correct skill card');
+    const selected = item.matches.find(m => matchId(m) === item.label);
+    if (selected) summary.append(image(selected.reference_media, selected.name_en || matchId(selected)), cardCopy(selected));
+    else summary.append(element('span', 'Choose a roster-valid card'));
+    const options = element('div', undefined, 'picker-options');
+    options.setAttribute('role', 'group');
+    options.setAttribute('aria-label', 'Roster identities, sorted by English name');
+    const sorted = [...item.matches].sort((a,b) =>
+        naturalNames.compare(a.name_en || matchId(a), b.name_en || matchId(b)) ||
+        naturalNames.compare(matchId(a), matchId(b)));
+    for (const match of sorted) {
+        const option = button('', () => decide([{id:item.id, revision:item.revision, action:'label', label:matchId(match)}]));
+        option.className = 'picker-option';
+        option.setAttribute('aria-pressed', String(matchId(match) === item.label));
+        option.setAttribute('aria-label', `${match.name_en || 'Unknown unit'} · ${matchId(match)}`);
+        option.append(image(match.reference_media, ''), cardCopy(match));
+        options.append(option);
+    }
+    const clear = button('Leave unresolved', () => decide([{id:item.id, revision:item.revision, action:'label', label:null}]));
+    clear.className = 'picker-option'; options.append(clear);
+    picker.append(summary, options);
+    picker.addEventListener('toggle', () => {
+        if (!picker.open) return;
+        document.querySelectorAll('.card-picker[open]').forEach(other => {if(other !== picker) other.open = false});
+    });
+    picker.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {picker.open = false; summary.focus(); event.preventDefault()}
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault(); picker.open = true;
+            const buttons = [...options.querySelectorAll('button')];
+            const current = buttons.indexOf(document.activeElement);
+            const next = current < 0 ? (event.key === 'ArrowDown' ? 0 : buttons.length-1) :
+                (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+            buttons[next].focus();
+        }
+    });
+    return picker;
+}
+document.addEventListener('click', event => {
+    document.querySelectorAll('.card-picker[open]').forEach(picker => {if(!picker.contains(event.target)) picker.open = false});
+});
+let detectorDirty=false;
+window.addEventListener('beforeunload',event=>{if(detectorDirty){event.preventDefault();event.returnValue=''}});
+function detectorEditor(item) {
+    const tile=element('article',undefined,'tile');tile.style.gridColumn='1 / -1';
+    tile.append(element('h2',item.video+' · full thumbnail'),
+        element('p',`${item.missing_slots} missing slots · ${item.unresolved_slots} unresolved identities · ${item.association_status}`,'meta'),
+        element('p','Box every visible portrait card, including existing detections. Missing slots are hints; inspect the entire image for missed rows.'));
+    let boxes=structuredClone(item.label?JSON.parse(item.label).boxes:item.seed_boxes), selected=-1, gesture=null;
+    const history=[];
+    const tools=element('div',undefined,'toolbar');
+    const action=element('select');action.setAttribute('aria-label','Box editing tool');
+    action.append(new Option('Draw missing box','draw'),new Option('Select / move / resize','select'));
+    const zoom=element('select');zoom.setAttribute('aria-label','Thumbnail zoom');
+    for(const value of [100,150,200,300])zoom.append(new Option(value+'%',value));
+    const info=element('span');tools.append(action,zoom,info);tile.append(tools);
+    const viewport=element('div');viewport.style.cssText='overflow:auto;max-height:70vh;border:1px solid #555';
+    const canvas=element('canvas');canvas.width=item.width;canvas.height=item.height;
+    canvas.style.cssText='display:block;width:100%;touch-action:none;cursor:crosshair';
+    canvas.setAttribute('aria-label','Thumbnail portrait box editor');
+    viewport.append(canvas);tile.append(viewport);
+    const ctx=canvas.getContext('2d'),img=new Image();
+    img.src='/media/'+encodeURIComponent(item.crop_media)+'?mode=missing';
+    const complete=element('input');complete.type='checkbox';
+    const confirmLabel=element('label');confirmLabel.style.cssText='display:flex;align-items:center;gap:8px;margin:16px 0';
+    confirmLabel.append(complete,document.createTextNode('I checked the entire thumbnail: all visible portraits are boxed, and false boxes are removed.'));
+    const dirty=element('p',item.label?'Saved annotation':'Prefilled boxes have not been confirmed','meta');
+    function dirtyState(value){
+        detectorDirty=value;complete.checked=false;
+        for(const id of ['mode','filter','video','refresh','prev','next'])$(id).disabled=value;
+        if(!value){$('prev').disabled=offset===0;$('next').disabled=offset+1>=total}
+        dirty.textContent=value?'Unsaved boxes — save before changing images.':item.label?'Saved annotation':'Prefilled boxes have not been confirmed';
+    }
+    function draw(){
+        ctx.clearRect(0,0,canvas.width,canvas.height);if(img.complete&&img.naturalWidth)ctx.drawImage(img,0,0);
+        const scale=canvas.width/canvas.getBoundingClientRect().width;
+        boxes.forEach((b,i)=>{
+            const [x1,y1,x2,y2]=b;ctx.strokeStyle=i===selected?'#ffffff':'#f3c95b';ctx.lineWidth=2*scale;
+            ctx.strokeRect(x1*item.width,y1*item.height,(x2-x1)*item.width,(y2-y1)*item.height);
+            ctx.font=`${12*scale}px sans-serif`;ctx.fillStyle='#111';ctx.fillRect(x1*item.width,y1*item.height,26*scale,17*scale);
+            ctx.fillStyle='#fff';ctx.fillText(String(i+1),x1*item.width+3*scale,y1*item.height+13*scale);
+            if(i===selected)ctx.fillRect(x2*item.width-4*scale,y2*item.height-4*scale,8*scale,8*scale);
+        });
+        info.textContent=`${boxes.length} boxes${selected>=0?' · selected '+(selected+1):''}`;
+    }
+    img.onload=draw;img.onerror=()=>error(Error('Could not load thumbnail'));
+    zoom.onchange=()=>{canvas.style.width=zoom.value+'%';draw()};
+    const observer=new ResizeObserver(draw);observer.observe(canvas);
+    // Disconnect when this image is replaced by a later queue render.
+    canvas.cleanup=()=>observer.disconnect();
+    function point(e){const r=canvas.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]}
+    canvas.onpointerdown=e=>{
+        if(e.button!==0||!img.naturalWidth)return;
+        const p=point(e);history.push(structuredClone(boxes));
+        if(action.value==='draw'){selected=boxes.length;boxes.push([p[0],p[1],p[0],p[1]]);gesture={type:'draw',start:p}}
+        else {
+            const r=canvas.getBoundingClientRect();
+            const resize=selected>=0&&Math.abs(p[0]-boxes[selected][2])<10/r.width&&Math.abs(p[1]-boxes[selected][3])<10/r.height;
+            if(!resize)selected=boxes.findLastIndex(b=>p[0]>=b[0]&&p[0]<=b[2]&&p[1]>=b[1]&&p[1]<=b[3]);
+            if(selected<0){history.pop();draw();return}
+            gesture={type:resize?'resize':'move',start:p,box:[...boxes[selected]]};
+        }
+        canvas.setPointerCapture(e.pointerId);draw();
+    };
+    canvas.onpointermove=e=>{
+        if(!gesture)return;const p=point(e),g=gesture;
+        if(g.type==='draw')boxes[selected]=[Math.min(p[0],g.start[0]),Math.min(p[1],g.start[1]),Math.max(p[0],g.start[0]),Math.max(p[1],g.start[1])];
+        else if(g.type==='resize')boxes[selected]=[g.box[0],g.box[1],Math.max(g.box[0]+1/item.width,p[0]),Math.max(g.box[1]+1/item.height,p[1])];
+        else {const dx=Math.max(-g.box[0],Math.min(1-g.box[2],p[0]-g.start[0])),dy=Math.max(-g.box[1],Math.min(1-g.box[3],p[1]-g.start[1]));boxes[selected]=[g.box[0]+dx,g.box[1]+dy,g.box[2]+dx,g.box[3]+dy]}
+        draw();
+    };
+    canvas.onpointerup=()=>{if(!gesture)return;gesture=null;const b=boxes[selected];if((b[2]-b[0])*item.width<2||(b[3]-b[1])*item.height<2){boxes=history.pop();selected=-1}else dirtyState(true);draw()};
+    canvas.onpointercancel=()=>{if(gesture){boxes=history.pop();gesture=null;selected=-1;draw()}};
+    tools.append(button('Delete selected',()=>{if(selected<0)return;history.push(structuredClone(boxes));boxes.splice(selected,1);selected=-1;dirtyState(true);draw()}),
+        button('Undo box edit',()=>{if(!history.length)return;boxes=history.pop();selected=-1;dirtyState(true);draw()}),
+        button('Discard unsaved edits',()=>{boxes=structuredClone(item.label?JSON.parse(item.label).boxes:item.seed_boxes);history.length=0;selected=-1;dirtyState(false);draw()}));
+    tile.append(dirty,confirmLabel);
+    const actions=element('div',undefined,'actions');
+    actions.append(button('Save boxes',()=>decide([{id:item.id,revision:item.revision,action:'label',boxes}])),
+        button('Accept complete image',()=>{if(!complete.checked)throw Error('Confirm that you checked every portrait first');return decide([{id:item.id,revision:item.revision,action:'accepted',boxes,complete:true}])}),
+        button('Skip image',()=>decide([{id:item.id,revision:item.revision,action:'skipped'}])),
+        button('Reject unreadable image',()=>decide([{id:item.id,revision:item.revision,action:'rejected',reason:'unreadable'}])),
+        button('Undo saved decision',()=>decide([{id:item.id,revision:item.revision,action:'undo'}])));
+    tile.append(actions);return tile;
+}
+function render() {
+    document.querySelectorAll('canvas').forEach(c=>c.cleanup?.());
+    $('grid').replaceChildren();
+    for (const item of items) {
+        if(mode==='missing'){$('grid').append(detectorEditor(item));continue}
+        const tile = element('article', undefined, 'tile'); tile.dataset.status = item.status;
+        const head = element('header');
+        const check = element('input'); check.type='checkbox'; check.dataset.id=item.id; check.setAttribute('aria-label','Select crop');
+        const location = mode!=='skill' ? `thumbnail row ${item.thumbnail_team_index+1}` : `${(item.video_time_ms/1000).toFixed(1)}s`;
+        head.append(check, element('h2', `${item.video} · ${location}`)); tile.append(head);
+        const pair = element('div', undefined, 'pair');
+        const observed = element('div'); observed.append(image(item.crop_media,'Observed crop'),element('p','Observed'));
+        const reference = element('div');
+        const selected = item.matches.find(m => matchId(m) === item.label);
+        if(mode==='stars') {
+            observed.firstChild.style.height='190px';
+            reference.append(element('p',`Model: ${item.observed_star_label}`),
+                element('p',`Reviewed roster: ${item.reviewed_star_label}`),
+                element('p',`Selected: ${selected?selected.name_en:'Unresolved'}`),
+                element('p','Confirm the visible badge. Thumbnail stars may differ from gameplay.','meta'));
+        } else reference.append(selected ? image(selected.reference_media, 'Canonical reference') : element('p','Unresolved'), element('p','Proposed correction'));
+        pair.append(observed, reference); tile.append(pair);
+        const original = item.original_name_en ? `${item.original_name_en} · ${item.original}` : (item.original || 'Unidentified');
+        tile.append(element('p', `${mode==='stars'?'Unit':'Original'}: ${original}`, 'meta'), mode==='stars'?starPicker(item):cardPicker(item),
+            element('p', `${item.status} · team frames ${item.start_frame}–${item.end_frame} · slot ${item.x_slot??'?'}${item.margin!==null?' · margin '+item.margin.toFixed(3):''}`, 'meta'));
+        if (item.unresolved_reason) tile.append(element('p',item.unresolved_reason.replaceAll('_',' '),'unresolved'));
+        if (item.detection_rejection) tile.append(element('p','Detection: '+item.detection_rejection,'meta'));
+        const actions = element('div', undefined, 'actions');
+        const accept = button('Accept', () => decide([{id:item.id,revision:item.revision,action:'accepted',label:item.label}])); accept.disabled=!item.label;
+        if(mode==='stars' && item.observed_star) actions.append(button('Model reading is correct',()=>decide([{id:item.id,revision:item.revision,action:'accepted',label:item.observed_star}])));
+        actions.append(accept, button('Skip',()=>decide([{id:item.id,revision:item.revision,action:'skipped'}])),
+            button('Undo',()=>decide([{id:item.id,revision:item.revision,action:'undo'}]))); tile.append(actions);
+        const details = element('details'); details.append(element('summary','Source context and rejection'));
+        const context = image(item.context_media,'Source image'); context.className='context'; details.append(context);
+        const reasons = element('select'); reasons.setAttribute('aria-label','Rejection reason');
+        for (const [value,name] of Object.entries({bad_crop:'Bad crop / not a card',unreadable:'Unreadable',incorrect_roster:'Incorrect roster',missing_card:'Missing viable card',source_mismatch:'Thumbnail does not show this team'})) reasons.append(new Option(name,value));
+        details.append(reasons, button('Reject',()=>decide([{id:item.id,revision:item.revision,action:'rejected',reason:reasons.value}])));
+        if (item.reason) details.append(element('p','Saved reason: '+item.reason)); tile.append(details); $('grid').append(tile);
+    }
+    if (!items.length) $('grid').append(element('p',busy?'No crops in this filter yet. Refresh after the next video finishes.':'No crops in this filter.'));
+    $('pageInfo').textContent=total?`${offset+1}–${Math.min(offset+pageSize(),total)} of ${total}`:'0 crops';
+    $('prev').disabled=offset===0; $('next').disabled=offset+pageSize()>=total;
+    $('acceptPage').hidden=$('acceptSelected').hidden=mode==='missing';
+    $('acceptPage').disabled=!items.some(i=>i.label&&i.status==='pending');
+}
+async function decide(edits){$('error').textContent='';await api('/api/decisions',{mode,page_token:pageToken,edits});detectorDirty=false;for(const id of ['mode','filter','video','refresh'])$(id).disabled=false;await queue();await status()}
 async function accept(selected){const checked=new Set([...document.querySelectorAll('input[data-id]:checked')].map(c=>c.dataset.id));const edits=items.filter(i=>i.label&&i.status==='pending'&&(!selected||checked.has(i.id))).map(i=>({id:i.id,revision:i.revision,action:'accepted',label:i.label}));if(!edits.length)throw Error('No pending resolved crops selected');await decide(edits)}
 function bind(id,fn){$(id).onclick=()=>Promise.resolve().then(()=>{$('error').textContent='';return fn()}).catch(error)}
-bind('prepare',async()=>{await api('/api/prepare',{review_store:$('review_store').value,canonical_cache:$('canonical_cache').value});await status()});bind('cancel',async()=>{await api('/api/cancel',{});await status()});bind('export',async()=>{await api('/api/export',{});await status()});bind('refresh',queue);bind('acceptPage',()=>accept(false));bind('acceptSelected',()=>accept(true));bind('prev',()=>{offset=Math.max(0,offset-24);return queue()});bind('next',()=>{offset+=24;return queue()});for(const id of ['filter','video'])$(id).onchange=()=>{offset=0;queue().catch(error)};status().then(queue).catch(error);setInterval(()=>status().catch(error),2500);
+bind('prepare',async()=>{await api('/api/prepare',{mode,...Object.fromEntries(settingKeys.map(k=>[k,$(k).value]))});await status()});bind('cancel',async()=>{await api('/api/cancel',{});await status()});bind('export',async()=>{await api('/api/export',{mode});await status()});bind('refresh',queue);bind('acceptPage',()=>accept(false));bind('acceptSelected',()=>accept(true));bind('prev',()=>{offset=Math.max(0,offset-pageSize());return queue()});bind('next',()=>{offset+=pageSize();return queue()});for(const id of ['filter','video'])$(id).onchange=()=>{offset=0;queue().catch(error)};$('mode').onchange=async()=>{mode=$('mode').value;generation++;initialized=false;offset=0;items=[];pageToken='';$('video').value='';$('grid').replaceChildren();$('canonical_cache').parentElement.hidden=mode!=='skill';$('portrait_cache_label').hidden=mode!=='thumbnail';$('portrait_model_label').hidden=mode!=='thumbnail';try{await status();await queue()}catch(e){error(e)}};status().then(queue).catch(error);setInterval(()=>status().catch(error),2500);
 </script></html>

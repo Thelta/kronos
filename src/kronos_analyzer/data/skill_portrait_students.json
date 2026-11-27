@@ -873,6 +873,10 @@
    "sid": "20051",
    "source": "costume"
   },
+  "Skill_Portrait_CH0328": {
+   "sid": "20061",
+   "source": "costume"
+  },
   "Skill_Portrait_CH0331": {
    "sid": "10133",
    "source": "costume"
@@ -909,6 +913,34 @@
    "sid": "10136",
    "source": "costume"
   },
+  "Skill_Portrait_CH0344": {
+   "sid": "10146",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0345": {
+   "sid": "10147",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0346": {
+   "sid": "10148",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0347": {
+   "sid": "20060",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0347_01": {
+   "sid": "20060",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0347_02": {
+   "sid": "20060",
+   "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0348": {
+   "sid": "26016",
+   "source": "costume"
+  },
   "Skill_Portrait_CH0355": {
    "sid": "10143",
    "source": "costume"
@@ -932,6 +964,14 @@
   "Skill_Portrait_CH0356_01": {
    "sid": "10145",
    "source": "form_conversion"
+  },
+  "Skill_Portrait_CH0368": {
+   "sid": "10149",
+   "source": "costume"
+  },
+  "Skill_Portrait_CH0369": {
+   "sid": "10150",
+   "source": "costume"
   },
   "Skill_Portrait_CH9996": {
    "sid": "26011",
@@ -1361,6 +1401,10 @@
    "sid": "10107",
    "source": "path_name"
   },
+  "Skill_Portrait_chiaki_swimsuit": {
+   "sid": "26016",
+   "source": "path_name"
+  },
   "Skill_Portrait_chihiro": {
    "sid": "20013",
    "source": "path_name"
@@ -1561,6 +1605,10 @@
    "sid": "16014",
    "source": "path_name"
   },
+  "Skill_Portrait_ibuki_swimsuit": {
+   "sid": "20060",
+   "source": "path_name"
+  },
   "Skill_Portrait_ichika": {
    "sid": "10077",
    "source": "path_name"
@@ -1579,6 +1627,10 @@
   },
   "Skill_Portrait_iroha": {
    "sid": "20016",
+   "source": "path_name"
+  },
+  "Skill_Portrait_iroha_swimsuit": {
+   "sid": "10148",
    "source": "path_name"
   },
   "Skill_Portrait_izumi": {
@@ -1653,6 +1705,10 @@
    "sid": "10078",
    "source": "path_name"
   },
+  "Skill_Portrait_kasumi_swimsuit": {
+   "sid": "20061",
+   "source": "path_name"
+  },
   "Skill_Portrait_kayoko": {
    "sid": "13005",
    "source": "dev_name"
@@ -1717,6 +1773,10 @@
    "sid": "10050",
    "source": "path_name"
   },
+  "Skill_Portrait_kokoro": {
+   "sid": "10149",
+   "source": "path_name"
+  },
   "Skill_Portrait_konoka": {
    "sid": "10137",
    "source": "path_name"
@@ -1727,6 +1787,10 @@
   },
   "Skill_Portrait_kotama_camp": {
    "sid": "10084",
+   "source": "path_name"
+  },
+  "Skill_Portrait_kotone": {
+   "sid": "10150",
    "source": "path_name"
   },
   "Skill_Portrait_kotori": {
@@ -1759,6 +1823,10 @@
   },
   "Skill_Portrait_makoto": {
    "sid": "20033",
+   "source": "path_name"
+  },
+  "Skill_Portrait_makoto_swimsuit": {
+   "sid": "10146",
    "source": "path_name"
   },
   "Skill_Portrait_mari": {
@@ -2079,6 +2147,10 @@
   },
   "Skill_Portrait_satsuki": {
    "sid": "20040",
+   "source": "path_name"
+  },
+  "Skill_Portrait_satsuki_swimsuit": {
+   "sid": "10147",
    "source": "path_name"
   },
   "Skill_Portrait_saya": {
@@ -3345,6 +3417,41 @@
    "path": "kisaki_swimsuit",
    "role": "striker"
   },
+  "10146": {
+   "jp": "マコト（水着）",
+   "en": "Makoto (Swimsuit)",
+   "dev": "CH0344",
+   "path": "makoto_swimsuit",
+   "role": "striker"
+  },
+  "10147": {
+   "jp": "サツキ（水着）",
+   "en": "Satsuki (Swimsuit)",
+   "dev": "CH0345",
+   "path": "satsuki_swimsuit",
+   "role": "striker"
+  },
+  "10148": {
+   "jp": "イロハ（水着）",
+   "en": "Iroha (Swimsuit)",
+   "dev": "CH0346",
+   "path": "iroha_swimsuit",
+   "role": "striker"
+  },
+  "10149": {
+   "jp": "ココロ",
+   "en": "Kokoro",
+   "dev": "CH0368",
+   "path": "kokoro",
+   "role": "striker"
+  },
+  "10150": {
+   "jp": "コトネ",
+   "en": "Kotone",
+   "dev": "CH0369",
+   "path": "kotone",
+   "role": "striker"
+  },
   "13000": {
    "jp": "アカネ",
    "en": "Akane",
@@ -4017,6 +4124,20 @@
    "path": "mutsuki_dress",
    "role": "special"
   },
+  "20060": {
+   "jp": "イブキ（水着）",
+   "en": "Ibuki (Swimsuit)",
+   "dev": "CH0347",
+   "path": "ibuki_swimsuit",
+   "role": "special"
+  },
+  "20061": {
+   "jp": "カスミ（水着）",
+   "en": "Kasumi (Swimsuit)",
+   "dev": "CH0328",
+   "path": "kasumi_swimsuit",
+   "role": "special"
+  },
   "23000": {
    "jp": "アイリ",
    "en": "Airi",
@@ -4190,6 +4311,13 @@
    "en": "Ichika (Swimsuit)",
    "dev": "CH0292",
    "path": "ichika_swimsuit",
+   "role": "special"
+  },
+  "26016": {
+   "jp": "チアキ（水着）",
+   "en": "Chiaki (Swimsuit)",
+   "dev": "CH0348",
+   "path": "chiaki_swimsuit",
    "role": "special"
   }
  }
