@@ -17,3 +17,8 @@ tmp
 .codex-remote-attachments/
 /ghidrassist_*.db
 /test
+
+# local scratch
+/scratchpad/
+/.test-tmp/
+*.stackdump
