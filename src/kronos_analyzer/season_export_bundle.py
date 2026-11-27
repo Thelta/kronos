@@ -1,14 +1,13 @@
 """Portable, read-only presentations of a season snapshot.
 
-All formats are generated from the same database. CSV retains relational
-tables; JSON also nests members under teams. No source media is copied.
+The bundle carries the release database itself (season.duckdb), the skill-card
+uses and timelines as one zstd Parquet file per video, and a report
+generated from the same database. No source media is copied.
 """
 from __future__ import annotations
 
-import csv
 from datetime import date, datetime
 import html
-import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,8 @@ import tempfile
 from typing import Any
 from urllib.parse import urlencode
 import zipfile
+
+from .season_calendar import SEASON_KEY_PATTERN
 
 
 def _json_default(value: Any) -> str:
@@ -49,33 +50,6 @@ def _team_key(row: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(row.get(k) for k in ("youtube_video_id", "attempt_index", "team_index"))
 
 
-def dataset_json(tables: dict[str, list[dict[str, Any]]]) -> str:
-    members: dict[tuple, list[dict]] = {}
-    for member in tables.get("team_members", []):
-        members.setdefault(_team_key(member), []).append(member)
-    payload = dict(tables)
-    payload["teams"] = [dict(team, members=members.get(_team_key(team), []))
-                        for team in tables.get("teams", [])]
-    # Analysis-schema v2/v3 snapshots kept metadata in satellite tables. Keep
-    # those presentations readable even though release-schema v4 stores the
-    # fields directly on videos.
-    descriptions = {row["youtube_video_id"]: row["description"] for row in tables.get("video_descriptions", [])}
-    scores = {row["youtube_video_id"]: row["score"] for row in tables.get("title_scores", [])}
-    channels = {row["youtube_video_id"]: {key: row[key] for key in ("channel_id", "channel_name")}
-                for row in tables.get("video_channels", [])}
-    if descriptions or scores or channels:
-        payload["videos"] = [
-            dict(row, **channels.get(row.get("youtube_video_id"), {}),
-                 **({"description": descriptions[row["youtube_video_id"]]}
-                    if row.get("youtube_video_id") in descriptions else {}),
-                 **({"title_score": scores[row["youtube_video_id"]]}
-                    if row.get("youtube_video_id") in scores else {}))
-            for row in tables.get("videos", [])
-        ]
-    return json.dumps(payload, ensure_ascii=False, indent=2,
-                      default=_json_default, allow_nan=False) + "\n"
-
-
 def _cell(value: Any) -> str:
     if value is None:
         return ""
@@ -86,10 +60,25 @@ def _cell(value: Any) -> str:
     return str(value)
 
 
+def _student_names() -> dict[str, str]:
+    """sid -> name for the report; the release itself stores sids only."""
+    try:
+        from .roster_review.join import load_join
+        return {sid: student.name_en or student.name for sid, student in load_join().students.items()}
+    except Exception:  # the report is a convenience; never fail a publication over names
+        return {}
+
+
+def _season_row(tables: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """The season's row: ``seasons`` (v6) or ``season_metadata`` (earlier releases)."""
+    return (tables.get("seasons") or tables.get("season_metadata") or [{}])[0]
+
+
 def render_report(tables: dict[str, list[dict[str, Any]]],
-                  warnings: list[dict[str, Any]] | None = None) -> str:
+                  warnings: list[dict[str, Any]] | None = None,
+                  names: dict[str, str] | None = None) -> str:
     e = lambda value: html.escape(_cell(value), quote=True)
-    meta = (tables.get("season_metadata") or [{}])[0]
+    meta = _season_row(tables)
     teams = tables.get("teams", [])
     members: dict[tuple, list[dict]] = {}
     for member in tables.get("team_members", []):
@@ -105,19 +94,24 @@ def render_report(tables: dict[str, list[dict[str, Any]]],
         display_members = []
         for member in roster:
             state = decode(member.get("star"))
-            display_members.append(dict(member, star=state.label if state else None))
+            sid = member.get("sid", member.get("student_id"))
+            display_members.append(dict(
+                member, sid=sid,
+                name=member.get("canonical_name") or (names or {}).get(str(sid)),
+                build=member["build"] if "build" in member else state.label if state else None))
         rows = "".join(
             "<tr>" + "".join(f"<td>{e(member.get(field))}</td>" for field in
-                            ("slot", "student_id", "canonical_name", "level", "star", "slot_source")) + "</tr>"
-            for member in sorted(display_members, key=lambda m: m.get("slot", m.get("slot_index")) or 99))
+                            ("slot", "sid", "name", "level", "build")) + "</tr>"
+            for member in sorted(display_members, key=lambda m: next(
+                (m[key] for key in ("slot", "slot_index") if m.get(key) is not None), 99)))
         details = {k: v for k, v in team.items()
                    if k not in {"video_id", "youtube_video_id", "team_id"}}
         sections.append(
             f'<section><h2><a href="{e(url)}">{e(video)}</a> · '
             f'{e(team.get("sequence_id", team.get("attempt_index")))} / '
             f'Team {e(team.get("sequence_order", team.get("team_index")))}</h2>'
-            '<table><thead><tr><th>Slot</th><th>Student ID</th><th>Student</th>'
-            '<th>Level</th><th>Stars</th><th>Position source</th></tr></thead>'
+            '<table><thead><tr><th>Slot</th><th>sid</th><th>Student</th>'
+            '<th>Level</th><th>Build</th></tr></thead>'
             f'<tbody>{rows}</tbody></table><details><summary>Team details and review</summary>'
             f'<dl>{"".join(f"<dt>{e(k)}</dt><dd>{e(v)}</dd>" for k, v in details.items())}</dl>'
             '</details></section>')
@@ -137,7 +131,7 @@ def render_report(tables: dict[str, list[dict[str, Any]]],
         f'{e(row.get("message"))}</li>' for row in (warnings or []))
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>{e(meta.get("season", "Season"))} review export</title>'
+            f'<title>{e(meta.get("label") or meta.get("season", "Season"))} review export</title>'
             '<style>body{font:15px system-ui,sans-serif;margin:0;color:#242424;background:#fff}'
             'main{max-width:1100px;margin:auto;padding:24px}h1{font-size:24px}h2{font-size:18px}'
             'section{border-top:1px solid #ddd;padding:16px 0}a{color:#175b88}'
@@ -147,9 +141,10 @@ def render_report(tables: dict[str, list[dict[str, Any]]],
             'dd{margin:0;overflow-wrap:anywhere}dt{color:#555}.note{color:#555}'
             '@media print{details{display:block}a{color:inherit}section{break-inside:avoid}}'
             '</style></head><body><main>'
-            f'<h1>{e(meta.get("season", "Season"))} review export</h1>'
+            f'<h1>{e(" · ".join(str(meta[key]) for key in ("label", "season") if meta.get(key)) or "Season")}'
+            ' review export</h1>'
             f'<p>{len(videos)} videos · {len(teams)} reviewed teams</p>'
-            '<p class="note">Empty values are unknown. Stars use yellow 1–5 (11–15) or blue 1–4 (21–24). '
+            '<p class="note">Empty values are unknown. Build one–five is yellow stars 1–5; UE30–UE60 is blue stars 1–4. '
             'Partial attempts do not establish complete-run damage totals.</p>'
             + '<section><h2>Validation warnings</h2>'
             + (f'<ul>{warning_rows}</ul>' if warning_rows else '<p>None.</p>')
@@ -160,7 +155,8 @@ def render_report(tables: dict[str, list[dict[str, Any]]],
 
 
 def write_export_bundle(database: str | Path, output: str | Path) -> Path:
-    """Atomically publish one ZIP containing DB, JSON, CSV tables and report."""
+    """Atomically publish one ZIP containing season.duckdb, per-video skill-use Parquet, sidecars and report."""
+    from .reviewed_export import SKILL_CARD_USES_DIR, SKILL_INFERENCE_DIR, TIMELINES_DIR, release_files
     database, output = Path(database).resolve(), Path(output).resolve()
     if database == output:
         raise ValueError("Bundle output must differ from the source database")
@@ -175,40 +171,37 @@ def write_export_bundle(database: str | Path, output: str | Path) -> Path:
         with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".zip", delete=False) as stream:
             temporary = Path(stream.name)
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            season = str((tables.get("season_metadata") or [{"season": "season"}])[0]["season"])
-            prefix = season.replace("/", "_").replace("\\", "_")
-            schema_version = int((tables.get("season_metadata") or [{"schema_version": 0}])[0].get("schema_version", 0))
+            meta = _season_row(tables)
+            season = str(meta.get("season", "season"))
+            # v6 seasons are <REGION>/<DATE>, which becomes two folders.
+            prefix = season if SEASON_KEY_PATTERN.fullmatch(season) else season.replace("/", "_").replace("\\", "_")
+            schema_version = int(meta.get("schema_version", 0))
             base = f"{prefix}/" if schema_version >= 4 else ""
-            archive.write(database, f"{base}season.duckdb")
-            archive.writestr(f"{base}dataset.json", dataset_json(tables))
-            archive.writestr(f"{base}report.html", render_report(tables, warning_rows))
+            archive.writestr(f"{base}report.html", render_report(tables, warning_rows, _student_names()))
             if validation.is_file():
                 archive.write(validation, f"{base}validation.json")
-            timeline_dir = database.parent / "timelines"
-            if timeline_dir.is_dir():
-                for timeline in sorted(timeline_dir.glob("*.parquet")):
-                    archive.write(timeline, f"{base}timelines/{timeline.name}")
-            skill_dir = database.parent / "skill-inference"
-            if skill_dir.is_dir():
-                for diagnostic in sorted(skill_dir.glob("*.json")):
-                    archive.write(diagnostic, f"{base}skill-inference/{diagnostic.name}")
-            # Query column metadata even for empty tables so their CSV is usable.
-            import duckdb
-            with duckdb.connect(str(database), read_only=True) as connection:
-                for name, rows in tables.items():
-                    quoted = '"' + name.replace('"', '""') + '"'
-                    columns = [r[0] for r in connection.execute(f"SELECT * FROM {quoted} LIMIT 0").description]
-                    stream = io.StringIO(newline="")
-                    writer = csv.writer(stream)
-                    writer.writerow(columns)
-                    for row in rows:
-                        writer.writerow([_cell(row.get(k)) for k in columns])
-                    archive.writestr(f"{base}csv/{name}.csv", stream.getvalue())
+            # Per-video files keep their path below the release, so
+            # `<folder>/<source>/<video_id>` survives into the archive.
+            for timeline in release_files(database.parent / TIMELINES_DIR, ".parquet"):
+                archive.write(timeline, base + timeline.relative_to(database.parent).as_posix())
+            for diagnostic in release_files(database.parent / SKILL_INFERENCE_DIR, ".json"):
+                archive.write(diagnostic, base + diagnostic.relative_to(database.parent).as_posix())
+            archive.write(database, f"{base}season.duckdb")
+            # v5 keeps skill-card uses beside the database, one Parquet file per
+            # video. Parquet is already compressed, so it is stored, not deflated again.
+            for uses in release_files(database.parent / SKILL_CARD_USES_DIR, ".parquet"):
+                archive.write(uses, base + uses.relative_to(database.parent).as_posix(),
+                              compress_type=zipfile.ZIP_STORED)
             archive.writestr(f"{base}README.txt", "Reviewed season export\n\nOpen report.html for the review report.\n"
-                             "dataset.json contains tables with members nested under teams.\n"
-                             "Per-video timelines are Parquet files in timelines/.\nSkill transitions and evidence are in skill-inference/.\n"
+                             "season.duckdb holds the release tables (seasons, videos, teams, team_members).\n"
+                             "seasons.season is <REGION>/<DATE> from plana's raid calendar; videos.season_id points at a video's season.\n"
+                             "Skill-card uses are one Parquet file per video in skill_card_uses/<source>/; query them with DuckDB, e.g.\n"
+                             "  SELECT * FROM 'skill_card_uses/youtube/<video_id>.parquet'\n"
+                             "Per-video timelines are Parquet files in timelines/<source>/.\n"
+                             "Skill transitions and evidence are in skill-inference/<source>/.\n"
+                             "<source> is the video's videos.source value (youtube).\n"
                              "validation.json contains warnings and exclusions outside the release database.\n"
-                             "CSV empty cells represent unknown values. groggy and extras are reserved.\n")
+                             "NULL values are unknown. groggy and extras are reserved.\n")
         os.replace(temporary, output)
         temporary = None
     finally:

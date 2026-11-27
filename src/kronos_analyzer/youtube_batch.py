@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import queue
 import sqlite3
@@ -224,6 +224,9 @@ class BatchRunner:
         analyzer: VideoAnalyzer,
         discover: DiscoveryRunner | None = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        video_ids: Iterable[str] = (),
+        direct_video_ids: bool = False,
+        raid_boss: str | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
@@ -236,6 +239,9 @@ class BatchRunner:
         self.analyzer = analyzer
         self.discover = discover
         self.batch_size = batch_size
+        self.video_ids = frozenset(_safe_video_id(value) for value in video_ids)
+        self.direct_video_ids = direct_video_ids
+        self.raid_boss = raid_boss
         self._state_lock = threading.RLock()
         # Discovery is best-effort in the loop.  Keep retry state in memory so
         # transient API failures do not hammer the provider every poll.
@@ -444,6 +450,12 @@ class BatchRunner:
             if result.attempted_count == 0:
                 time.sleep(idle_seconds)
 
+    def queue_counts(self) -> dict[str, int]:
+        """Return how many videos sit in each persistent queue state."""
+
+        with self._state_lock:
+            return {state: len(self._read_queue(state)) for state in ("not-analyzed", "analyzed", "failure")}
+
     def _read_queue(self, state: str) -> list[str]:
         path = self.paths.queue_path(state)
         if not path.exists():
@@ -561,6 +573,24 @@ class BatchRunner:
 
     def _eligible_candidates(self) -> list[BatchCandidate]:
         candidates = load_candidates(self.catalog_path, self.season) if self.catalog_path.is_file() else []
+        if self.direct_video_ids and self.video_ids:
+            known_ids = {candidate.video_id for candidate in candidates}
+            missing = self.video_ids - known_ids
+            if missing:
+                label = self.raid_boss
+                if not label and self.catalog_path.is_file():
+                    with closing(sqlite3.connect(f"{self.catalog_path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+                        row = connection.execute(
+                            "SELECT label FROM raid_seasons WHERE UPPER(season) = ?", (self.season,)
+                        ).fetchone()
+                    label = row[0] if row else None
+                if not label:
+                    raise ValueError("Direct video analysis needs a raid boss. Pass --raid-boss when local season metadata is unavailable.")
+                from .raid_boss_catalog import resolve_raid_boss
+
+                label = resolve_raid_boss(label).label
+                candidates.extend(BatchCandidate(video_id, video_id, "", 0, label)
+                                  for video_id in sorted(missing))
         states = ("not-analyzed", "analyzed", "failure")
         with self._state_lock:
             first_run = not any(self.paths.queue_path(state).exists() for state in states)
@@ -579,7 +609,12 @@ class BatchRunner:
             pending = set(queues["not-analyzed"])
         # Exclusions never change a persistent queue file; they merely make an
         # ID unrunnable until the user removes its channel from the shared list.
-        return [candidate for candidate in candidates if candidate.video_id in pending and not self._is_banned(candidate)]
+        return [
+            candidate for candidate in candidates
+            if candidate.video_id in pending
+            and (not self.video_ids or candidate.video_id in self.video_ids)
+            and not self._is_banned(candidate)
+        ]
 
 
 def load_candidates(catalog_path: Path, season: str) -> list[BatchCandidate]:

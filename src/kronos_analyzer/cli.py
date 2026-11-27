@@ -3,36 +3,46 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
-from .character_select import annotate_vis_image, extract_students
+from .character_select import (
+    annotate_vis_image,
+    detect_selected_squad_in_dump,
+    extract_students,
+)
 from .battle_cost_recognition import (
     BattleCostAcceptancePolicy,
     BattleCostModelConfig,
     BattleCostModelLayer,
 )
-from .config import CHARACTER_SELECT_CONFIG
+from .config import BURST_SAMPLING_CONFIG, CHARACTER_SELECT_CONFIG
 from .ocr_engine import OCRBackendConfig, create_ocr_engine
 from .ocr_tensorrt_cache import prepare_ocr_tensorrt_caches
 from .raid import extract_raid_fields
 from .result import extract_result_fields
+from .scene_detection import SceneDetectionResult, classify_scene
 from .schemas import OCRDump
 from .video import analyze_video, create_video_source
-from .ort_runtime import OrtRuntimeConfig, configure_cuda_device_schedule
+from .ort_runtime import OrtRuntimeConfig, TensorRTShapeProfile, configure_cuda_device_schedule
 from .video_discovery import DEFAULT_MAX_RESULTS_PER_QUERY, DEFAULT_QUERY_SLICE_HOURS
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class SceneDetectionResult:
-    scene: str | None
-    matched_keywords: dict[str, list[dict[str, object]]]
-    matched_scenes: list[str]
-    failure_reason: str | None
+def _battle_cost_profile(args: argparse.Namespace) -> TensorRTShapeProfile | None:
+    """Fixed 1..COST_BATCH_SIZE TensorRT range so no batch triggers a rebuild."""
+
+    if args.battle_cost_provider != "tensorrt":
+        return None
+    from .inference_layers import static_image_batch_profile
+    from .offline_analyzer import COST_BATCH_SIZE
+
+    return static_image_batch_profile(args.battle_cost_model, COST_BATCH_SIZE)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,6 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument("--input", required=True, help="Video file to analyze.")
     video_parser.add_argument("--cost-gauge-flash-experiment", action="store_true",
                               help="Enable experimental single-frame gauge flash correction (default: off).")
+    video_parser.add_argument("--no-burst-sampling", action="store_true",
+                              help="Disable the post-analysis burst pass after skill-use dim ends.")
     video_parser.add_argument("--output", default="outputs/video", help="Output directory.")
     video_parser.add_argument(
         "--raid-boss",
@@ -132,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum OCR recognition bucket batch size.",
     )
     video_parser.add_argument(
+        "--ocr-det-postprocess", choices=("rapidocr", "torch_ccl"), default="rapidocr",
+        help="Staged CUDA detector postprocessing (torch_ccl is experimental).",
+    )
+    video_parser.add_argument(
         "--ocr-rec-preprocess",
         choices=("opencv", "torch_two_stage", "torch_fused"),
         default="torch_fused",
@@ -165,27 +181,27 @@ def build_parser() -> argparse.ArgumentParser:
     thumbnail_parser.add_argument("--video-id", required=True, help="YouTube video identifier for the thumbnail.")
     thumbnail_parser.add_argument("--analysis", type=Path, required=True, help="Canonical per-video analysis DuckDB.")
     thumbnail_parser.add_argument("--artifact-output", type=Path, required=True, help="Versioned thumbnail analysis JSON.")
-    thumbnail_parser.add_argument("--yolo-model", type=Path, required=True)
-    thumbnail_parser.add_argument("--character-model", type=Path, required=True)
-    thumbnail_parser.add_argument("--cache", type=Path, required=True, help="Matching portrait embedding cache.")
-    thumbnail_parser.add_argument("--students-json", type=Path, required=True, help="Local SchaleDB students.min.json.")
-    thumbnail_parser.add_argument(
-        "--students-en-json",
-        type=Path,
-        required=True,
-        help="Local English SchaleDB students.min.json paired with --students-json.",
-    )
-    thumbnail_parser.add_argument("--provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
-    thumbnail_parser.add_argument("--device-id", type=int, default=0)
-    thumbnail_parser.add_argument("--input-size", type=int, default=1280)
-    thumbnail_parser.add_argument("--proposal-confidence", type=float, default=0.05)
-    thumbnail_parser.add_argument("--anchor-confidence", type=float, default=0.25)
-    thumbnail_parser.add_argument("--nms-iou", type=float, default=0.50)
-    thumbnail_parser.add_argument("--minimum-similarity", type=float, default=0.45)
-    thumbnail_parser.add_argument("--minimum-margin", type=float, default=0.12)
-    thumbnail_parser.add_argument("--topk", type=int, default=5)
-    thumbnail_parser.add_argument("--yolo-canvas-fallback", action="store_true")
+    _add_thumbnail_model_arguments(thumbnail_parser)
     thumbnail_parser.set_defaults(handler=handle_analyze_thumbnail)
+
+    thumbnails_parser = subparsers.add_parser(
+        "analyze-thumbnails",
+        help="Recognize thumbnail teams for a whole season, loading the models once, and attach them to L1.",
+    )
+    thumbnails_parser.add_argument("--thumbnails-dir", type=Path, required=True,
+                                   help="Directory of <video-id>.jpg thumbnails (see tools/download_season_thumbnails.py).")
+    thumbnails_parser.add_argument("--analysis-dir", type=Path, required=True,
+                                   help="Directory of <video-id>.analysis.duckdb artifacts; videos without one are skipped.")
+    thumbnails_parser.add_argument("--artifact-output-dir", type=Path, default=None,
+                                   help="Where <video-id>.json thumbnail artifacts go; defaults to --thumbnails-dir.")
+    thumbnails_parser.add_argument("--video-id", action="append", default=[],
+                                   help="Only process this video ID; repeatable.")
+    thumbnails_parser.add_argument("--force", action="store_true",
+                                   help="Reanalyze videos that already carry thumbnail evidence (a new current analysis is attached).")
+    thumbnails_parser.add_argument("--dry-run", action="store_true",
+                                   help="Report what would be processed without loading models or writing anything.")
+    _add_thumbnail_model_arguments(thumbnails_parser)
+    thumbnails_parser.set_defaults(handler=handle_analyze_thumbnails)
 
     discovery_parser = subparsers.add_parser(
         "discover-videos",
@@ -229,6 +245,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Discover, download, and analyze YouTube videos in score order.",
     )
     batch_parser.add_argument("--raid-season", required=True, help="JP Total Assault season, such as S87.")
+    batch_parser.add_argument("--video-id", action="append", default=[],
+                              help="Only process this YouTube video ID within the selected season; repeatable.")
+    batch_parser.add_argument("--no-discovery", action="store_true",
+                              help="Disable YouTube discovery; explicit video IDs can run without catalog entries.")
+    batch_parser.add_argument("--raid-boss", default=None,
+                              help="Boss for explicit videos when season metadata is unavailable locally.")
     batch_parser.add_argument(
         "--db-path",
         type=Path,
@@ -244,6 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument("--batch-size", type=int, default=20)
     batch_parser.add_argument("--cost-gauge-flash-experiment", action="store_true",
                               help="Enable experimental single-frame gauge flash correction (default: off).")
+    batch_parser.add_argument("--no-burst-sampling", action="store_true",
+                              help="Disable the post-analysis burst pass after skill-use dim ends.")
     batch_parser.add_argument("--loop", action="store_true", help="Keep polling after the current catalog is drained.")
     batch_parser.add_argument("--idle-seconds", type=float, default=300.0)
     batch_parser.add_argument("--yt-dlp", default="yt-dlp", help="yt-dlp executable name or path.")
@@ -297,6 +321,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=(16, 32, 64),
         default=32,
+    )
+    batch_parser.add_argument(
+        "--ocr-det-postprocess", choices=("rapidocr", "torch_ccl"), default="rapidocr",
+        help="Staged CUDA detector postprocessing (torch_ccl is experimental).",
     )
     batch_parser.add_argument(
         "--ocr-rec-preprocess",
@@ -369,10 +397,28 @@ def build_parser() -> argparse.ArgumentParser:
     review_ingest.add_argument("--description-db", type=Path, default=None, help="Description-parser SQLite store, e.g. outputs/youtube-descriptions/S87.sqlite3.")
     review_ingest.add_argument("--card-floor", type=float, default=0.02, help="Minimum share of segment detections for a skill-card id.")
     review_ingest.add_argument("--card-margin", type=float, default=0.0, help="Minimum ArcFace similarity_margin per detection.")
+    review_ingest.add_argument("--force", action="store_true", help="Re-read every artifact, not only changed ones.")
     review_ingest.set_defaults(handler=handle_review_ingest)
 
-    review_serve = subparsers.add_parser("review-serve", help="Serve the read-only roster review page on localhost.")
-    review_serve.add_argument("--store", type=Path, default=Path("outputs/roster-review/review.duckdb"))
+    review_serve = subparsers.add_parser(
+        "review-serve",
+        help="Serve the roster review page for analysis artifacts, ingesting them in the background.",
+    )
+    review_serve.add_argument(
+        "analysis", nargs="*",
+        help="Analysis .duckdb paths or globs. Re-read automatically when they change. "
+             "Omit to keep tracking whatever --store was built from.")
+    review_serve.add_argument(
+        "--store", type=Path, default=None,
+        help="Review store holding the verdicts. Defaults to <video>.review.duckdb next to a "
+             "single analysis, review.duckdb beside several, else outputs/roster-review/review.duckdb.")
+    review_serve.add_argument("--description-db", type=Path, default=None,
+                              help="Description-parser SQLite store; defaults to the one the store last used.")
+    review_serve.add_argument("--discovery-db", type=Path, default=None,
+                              help="Video-discovery SQLite supplying title, channel, description and title score "
+                                   "for the reviewed export; defaults to outputs/video-discovery/discovery.sqlite3.")
+    review_serve.add_argument("--card-floor", type=float, default=None)
+    review_serve.add_argument("--card-margin", type=float, default=0.0)
     review_serve.add_argument("--host", default="127.0.0.1")
     review_serve.add_argument("--port", type=int, default=8731)
     review_serve.set_defaults(handler=handle_review_serve)
@@ -387,13 +433,16 @@ def build_parser() -> argparse.ArgumentParser:
         "build-season-db",
         help="Import normalized YouTube analysis artifacts into a Plana-stats season DuckDB.",
     )
-    season_parser.add_argument("--season", required=True, help="Season identifier, for example S87.")
+    season_parser.add_argument("--season", required=True,
+                               help="Season, for example S87. Reviewed exports also take <REGION>/<DATE> "
+                                    "(JP/20260902) and resolve either form in plana's calendar.")
     season_parser.add_argument(
         "--youtube-analysis", action="append", nargs=2, metavar=("VIDEO_ID", "PATH"), required=True,
         help="YouTube video ID and read-only per-video analysis DuckDB; repeat for more videos.",
     )
     season_parser.add_argument("--output", type=Path, default=None,
-                               help="Defaults to outputs/plana-stats/<SEASON>.duckdb, or <SEASON>/season.duckdb for reviewed releases.")
+                               help="Defaults to outputs/plana-stats/<SEASON>.duckdb, or "
+                                    "outputs/plana-stats/<REGION>/<DATE>/season.duckdb for reviewed releases.")
     season_parser.add_argument("--review-store", type=Path, default=None,
                                help="Publish a fresh snapshot of settled reviewed teams from this review store.")
     season_parser.add_argument("--discovery-db", type=Path, default=None,
@@ -401,8 +450,38 @@ def build_parser() -> argparse.ArgumentParser:
     season_parser.add_argument("--students-json", type=Path, default=None,
                                help="Optional student catalog supplying SquadType roles.")
     season_parser.add_argument("--bundle", type=Path, default=None,
-                               help="Also write a ZIP with <SEASON>/season.duckdb, per-video Parquet timelines, validation, CSV, JSON and HTML.")
+                               help="Also write a ZIP with <SEASON>/tables/*.parquet, per-video Parquet timelines, validation and HTML.")
+    season_parser.add_argument("--release", type=Path, default=None, metavar="ROOT",
+                               help="Also publish the reviewed release into ROOT in plana's Homework layout "
+                                    "(rows upserted into <raid>/<armor>/all/, files into <raid>/<armor>/<REGION>/<DATE>/). "
+                                    "Needs --review-store, --discovery-db and --raid-meta.")
+    _add_release_arguments(season_parser, raid_meta_required=False)
     season_parser.set_defaults(handler=handle_build_season_db)
+
+    publish_parser = subparsers.add_parser(
+        "publish-release",
+        help="Upsert an already-built reviewed season into plana's Homework tree "
+             "(<raid>/<armor>/all/ database, <raid>/<armor>/<REGION>/<DATE>/ per-video files).",
+    )
+    publish_parser.add_argument("--database", type=Path, required=True,
+                                help="A reviewed schema-v6 season build's season.duckdb.")
+    publish_parser.add_argument("--root", type=Path, required=True,
+                                help="Homework tree root (<root>/<raid>/<armor>/all/ and <root>/<raid>/<armor>/<REGION>/<DATE>/).")
+    _add_release_arguments(publish_parser, raid_meta_required=True)
+    publish_parser.set_defaults(handler=handle_publish_release)
+
+    migrate_release_parser = subparsers.add_parser(
+        "migrate-release",
+        help="Convert a reviewed v4/v5 season release to schema v6 (seasons table, videos.season_id) in place.",
+    )
+    migrate_release_parser.add_argument("--database", type=Path, required=True,
+                                        help="The release's season.duckdb; its per-video folders sit beside it.")
+    migrate_release_parser.add_argument("--calendar", type=Path, default=None,
+                                        help="Local plana manifest.json (or its calendar) instead of downloading "
+                                             "the live /v2/manifest.json.")
+    migrate_release_parser.add_argument("--students-json", type=Path, default=None,
+                                        help="Student catalog for a v4 release's skill-use sids.")
+    migrate_release_parser.set_defaults(handler=handle_migrate_release)
 
     normalize_parser = subparsers.add_parser(
         "normalize-analysis",
@@ -514,7 +593,23 @@ def _add_description_visualizer_arguments(parser: argparse.ArgumentParser) -> No
     )
 
 
+def ensure_utf8_stdio(streams: Iterable[Any] | None = None) -> None:
+    """Write redirected stdout/stderr as UTF-8 instead of the ANSI code page.
+
+    On Windows a pipe or file inherits cp1252, which cannot encode the
+    Japanese names in summaries and crashes after the work is done. An
+    interactive console is left alone: it already writes UTF-16 natively.
+    """
+    for stream in streams if streams is not None else (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        encoding = (getattr(stream, "encoding", None) or "").replace("-", "").lower()
+        if reconfigure is None or encoding == "utf8" or stream.isatty():
+            continue
+        reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     configure_logging()
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -562,6 +657,9 @@ def handle_dump_ocr(args: argparse.Namespace) -> int:
                 )
                 scene_payload["students"] = [asdict(item) for item in students]
                 scene_payload["star_values"] = [asdict(item) for item in star_results]
+                squad = detect_selected_squad_in_dump(dump, image_array, CHARACTER_SELECT_CONFIG)
+                scene_payload["selected_squad"] = squad.selected_squad
+                scene_payload["squad_tab"] = asdict(squad)
                 if star_results:
                     annotate_vis_image(vis_path, star_results)
             elif scene == "raid":
@@ -593,6 +691,7 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         det_batch_num=mobile_ocr_batch_size,
         rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
         rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
+        det_postprocess=getattr(args, "ocr_det_postprocess", "rapidocr"),
     )
     prepare_ocr_tensorrt_caches(ocr_config)
     engine = create_ocr_engine(ocr_config)
@@ -606,6 +705,8 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
             preferred_provider=getattr(args, "raid_skill_provider", "tensorrt"),
             cuda_device_id=getattr(args, "raid_skill_device_id", 0),
         ),
+        yolo_max_batch_size=getattr(args, "raid_skill_yolo_batch_size", 8),
+        arcface_max_batch_size=getattr(args, "raid_skill_arcface_batch_size", 32),
     )
     battle_cost_classifier = BattleCostModelLayer(
         BattleCostModelConfig(
@@ -614,6 +715,7 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
                 preferred_provider=args.battle_cost_provider,
                 cuda_device_id=args.battle_cost_device_id,
             ),
+            profile=_battle_cost_profile(args),
             policy=BattleCostAcceptancePolicy(
                 min_value=args.battle_cost_min_value,
                 max_value=args.battle_cost_max_value,
@@ -626,6 +728,7 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     result = analyze_video(
         video_path=input_path,
         cost_gauge_flash_experiment=getattr(args, "cost_gauge_flash_experiment", False),
+        burst_sampling=None if getattr(args, "no_burst_sampling", False) else BURST_SAMPLING_CONFIG,
         engine=engine,
         raid_skill_analyzer=raid_skill_analyzer,
         battle_cost_classifier=battle_cost_classifier,
@@ -639,7 +742,7 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
         analysis_path=analysis_path,
         raid_boss=getattr(args, "raid_boss", "Decagrammaton: Binah"),
         pipeline_profile_path=(
-            output_dir / f"{input_path.stem}.pipeline-trace.json"
+            output_dir / f"{input_path.stem}.pipeline-trace.json.gz"
             if getattr(args, "pipeline_profile", False)
             else None
         ),
@@ -659,7 +762,34 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
     return 0
 
 
-def handle_analyze_thumbnail(args: argparse.Namespace) -> int:
+def _add_thumbnail_model_arguments(parser: argparse.ArgumentParser) -> None:
+    """Model, cache, student-catalog and threshold options shared by both thumbnail commands."""
+
+    parser.add_argument("--yolo-model", type=Path, required=True)
+    parser.add_argument("--character-model", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, required=True, help="Matching portrait embedding cache.")
+    parser.add_argument("--students-json", type=Path, required=True, help="Local SchaleDB students.min.json.")
+    parser.add_argument(
+        "--students-en-json",
+        type=Path,
+        required=True,
+        help="Local English SchaleDB students.min.json paired with --students-json.",
+    )
+    parser.add_argument("--provider", choices=("tensorrt", "cuda", "cpu"), default="tensorrt")
+    parser.add_argument("--device-id", type=int, default=0)
+    parser.add_argument("--input-size", type=int, default=1280)
+    parser.add_argument("--proposal-confidence", type=float, default=0.05)
+    parser.add_argument("--anchor-confidence", type=float, default=0.25)
+    parser.add_argument("--nms-iou", type=float, default=0.50)
+    parser.add_argument("--minimum-similarity", type=float, default=0.45)
+    parser.add_argument("--minimum-margin", type=float, default=0.12)
+    parser.add_argument("--topk", type=int, default=5)
+    parser.add_argument("--yolo-canvas-fallback", action="store_true")
+
+
+def _build_thumbnail_pipeline(args: argparse.Namespace) -> Any:
+    """Load the thumbnail models once and return ``analyze(image_path, video_id, analysis, artifact_output)``."""
+
     import cv2
 
     from .character_prediction import CharacterCardPredictor
@@ -670,11 +800,6 @@ def handle_analyze_thumbnail(args: argparse.Namespace) -> int:
     from .thumbnail_analysis_store import attach_thumbnail_analysis
     from .thumbnail_roster import ThumbnailRosterAnalyzer, ThumbnailRosterConfig
 
-    if not args.input.is_file():
-        raise FileNotFoundError(f"Thumbnail image was not found: {args.input}")
-    image = cv2.imread(str(args.input), cv2.IMREAD_COLOR)
-    if image is None:
-        raise ValueError(f"OpenCV could not decode thumbnail image: {args.input}")
     runtime = OrtRuntimeConfig(preferred_provider=args.provider, cuda_device_id=args.device_id)
     config = ThumbnailRosterConfig(
         proposal_confidence=args.proposal_confidence,
@@ -693,21 +818,66 @@ def handle_analyze_thumbnail(args: argparse.Namespace) -> int:
     recognizer = CharacterRecognizer.from_cache(
         character_layer, args.cache, CharacterRecognitionConfig(top_k=args.topk),
     )
-    result = ThumbnailRosterAnalyzer(detector, CharacterCardPredictor(character_layer), recognizer, config).analyze(image)
-    artifact = build_thumbnail_analysis_artifact(
-        result, video_id=args.video_id, source_image_path=args.input,
-        resolver=StudentIdentityResolver.from_json(args.students_json, en_path=args.students_en_json),
-        analyzer_config=asdict(config),
-        model_provenance={"yolo_model": str(args.yolo_model), "character_model": str(args.character_model),
-                          "canonical_cache": str(args.cache), "provider": args.provider},
-    )
-    artifact_path = write_thumbnail_analysis_artifact(args.artifact_output, artifact)
-    association = attach_thumbnail_analysis(args.analysis, artifact)
-    print(json.dumps({"artifact": str(artifact_path), "analysis": str(args.analysis), "teams": len(artifact.teams),
-                      "complete_teams": sum(team.status == "complete" for team in artifact.teams),
-                      "partial_teams": sum(team.status == "partial" for team in artifact.teams),
-                      "association": association}, ensure_ascii=False))
+    analyzer = ThumbnailRosterAnalyzer(detector, CharacterCardPredictor(character_layer), recognizer, config)
+    resolver = StudentIdentityResolver.from_json(args.students_json, en_path=args.students_en_json)
+    provenance = {"yolo_model": str(args.yolo_model), "character_model": str(args.character_model),
+                  "canonical_cache": str(args.cache), "provider": args.provider}
+
+    def analyze(image_path: Path, video_id: str, analysis: Path, artifact_output: Path) -> dict[str, Any]:
+        if not image_path.is_file():
+            raise FileNotFoundError(f"Thumbnail image was not found: {image_path}")
+        image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"OpenCV could not decode thumbnail image: {image_path}")
+        artifact = build_thumbnail_analysis_artifact(
+            analyzer.analyze(image), video_id=video_id, source_image_path=image_path,
+            resolver=resolver, analyzer_config=asdict(config), model_provenance=provenance,
+        )
+        artifact_path = write_thumbnail_analysis_artifact(artifact_output, artifact)
+        association = attach_thumbnail_analysis(analysis, artifact)
+        return {"artifact": str(artifact_path), "analysis": str(analysis), "teams": len(artifact.teams),
+                "complete_teams": sum(team.status == "complete" for team in artifact.teams),
+                "partial_teams": sum(team.status == "partial" for team in artifact.teams),
+                "association": association}
+
+    return analyze
+
+
+def handle_analyze_thumbnail(args: argparse.Namespace) -> int:
+    if not args.input.is_file():
+        raise FileNotFoundError(f"Thumbnail image was not found: {args.input}")
+    analyze = _build_thumbnail_pipeline(args)
+    print(json.dumps(analyze(args.input, args.video_id, args.analysis, args.artifact_output), ensure_ascii=False))
     return 0
+
+
+def handle_analyze_thumbnails(args: argparse.Namespace) -> int:
+    from .thumbnail_analysis_store import load_thumbnail_analysis
+    from .thumbnail_batch import plan_thumbnail_batch, run_thumbnail_batch
+
+    plan = plan_thumbnail_batch(
+        args.thumbnails_dir, args.analysis_dir, args.artifact_output_dir,
+        video_ids=args.video_id, force=args.force,
+        is_attached=lambda path: load_thumbnail_analysis(path) is not None,
+    )
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "to_process": [job.video_id for job in plan.jobs],
+                          "already_attached": len(plan.already_attached),
+                          "missing_analysis": len(plan.missing_analysis)}, ensure_ascii=False))
+        return 0
+    if not plan.jobs:
+        logger.info("No thumbnails to process")
+        analyze = None
+    else:
+        analyze = _build_thumbnail_pipeline(args)
+
+    def process(job: Any) -> None:
+        print(json.dumps(analyze(job.thumbnail, job.video_id, job.analysis, job.artifact_output),
+                         ensure_ascii=False), flush=True)
+
+    summary = run_thumbnail_batch(plan, process)
+    print(json.dumps(summary.as_dict(), ensure_ascii=False))
+    return 1 if summary.failed else 0
 
 
 def handle_discover_videos(args: argparse.Namespace) -> int:
@@ -789,6 +959,7 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
             return analyze_video(
                 video_path=source_path,
                 cost_gauge_flash_experiment=getattr(args, "cost_gauge_flash_experiment", False),
+                burst_sampling=None if getattr(args, "no_burst_sampling", False) else BURST_SAMPLING_CONFIG,
                 engine=engine,
                 raid_skill_analyzer=raid_skill_analyzer,
                 battle_cost_classifier=battle_cost_classifier,
@@ -802,7 +973,7 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
                 analysis_path=analysis_path,
                 raid_boss=candidate.raid_label,
                 pipeline_profile_path=(
-                    analysis_path.parent / f"{candidate.video_id}.pipeline-trace.json"
+                    analysis_path.parent / f"{candidate.video_id}.pipeline-trace.json.gz"
                     if getattr(args, "pipeline_profile", False) else None
                 ),
             )
@@ -817,17 +988,20 @@ def handle_youtube_batch(args: argparse.Namespace) -> int:
         paths=paths,
         downloader=YtDlpDownloader(args.yt_dlp),
         analyzer=analyze_candidate,
-        discover=discover,
+        discover=None if getattr(args, "no_discovery", False) else discover,
         batch_size=args.batch_size,
+        video_ids=getattr(args, "video_id", ()),
+        direct_video_ids=getattr(args, "no_discovery", False),
+        raid_boss=getattr(args, "raid_boss", None),
     )
 
     try:
         if args.loop:
             for result in runner.run_forever(idle_seconds=args.idle_seconds):
-                _log_youtube_batch_result(result)
+                _log_youtube_batch_result(result, runner)
         else:
             result = runner.run_batch()
-            _log_youtube_batch_result(result)
+            _log_youtube_batch_result(result, runner)
             return 2 if result.failures else 0
     except KeyboardInterrupt:
         logger.info("YouTube batch loop stopped")
@@ -840,6 +1014,7 @@ def _create_video_analysis_runtime(args: argparse.Namespace, *, engine: Any = No
             det_batch_num=getattr(args, "mobile_ocr_batch_size", 8),
             rec_batch_num=getattr(args, "ocr_rec_batch_size", 32),
             rec_preprocess=getattr(args, "ocr_rec_preprocess", "torch_fused"),
+            det_postprocess=getattr(args, "ocr_det_postprocess", "rapidocr"),
         )
         prepare_ocr_tensorrt_caches(ocr_config)
         engine = create_ocr_engine(ocr_config)
@@ -853,6 +1028,8 @@ def _create_video_analysis_runtime(args: argparse.Namespace, *, engine: Any = No
             preferred_provider=getattr(args, "raid_skill_provider", "tensorrt"),
             cuda_device_id=getattr(args, "raid_skill_device_id", 0),
         ),
+        yolo_max_batch_size=getattr(args, "raid_skill_yolo_batch_size", 8),
+        arcface_max_batch_size=getattr(args, "raid_skill_arcface_batch_size", 32),
     )
     battle_cost_classifier = BattleCostModelLayer(
         BattleCostModelConfig(
@@ -861,6 +1038,7 @@ def _create_video_analysis_runtime(args: argparse.Namespace, *, engine: Any = No
                 preferred_provider=args.battle_cost_provider,
                 cuda_device_id=args.battle_cost_device_id,
             ),
+            profile=_battle_cost_profile(args),
             policy=BattleCostAcceptancePolicy(
                 min_value=args.battle_cost_min_value,
                 max_value=args.battle_cost_max_value,
@@ -872,7 +1050,13 @@ def _create_video_analysis_runtime(args: argparse.Namespace, *, engine: Any = No
     return engine, raid_skill_analyzer, battle_cost_classifier
 
 
-def _log_youtube_batch_result(result: Any) -> None:
+def _log_youtube_batch_result(result: Any, runner: Any = None) -> None:
+    if runner is not None and result.attempted_count == 0 and not result.failures:
+        counts = runner.queue_counts()
+        logger.info(
+            "Nothing to process: all runnable videos are done (analyzed=%d); remaining are in failures (failed=%d, see failure.txt). Pending=%d",
+            counts["analyzed"], counts["failure"], counts["not-analyzed"],
+        )
     logger.info(
         "YouTube batch finished attempted=%d downloaded=%d analyzed=%d failures=%d discovery_ran=%s",
         result.attempted_count,
@@ -956,6 +1140,7 @@ def handle_review_ingest(args: argparse.Namespace) -> int:
         sources=ExternalSources(description_db=args.description_db),
         card_floor=args.card_floor,
         card_margin=args.card_margin,
+        force=args.force,
     )
     _print_review_summary(summary, join)
     return 0
@@ -1012,13 +1197,41 @@ def handle_review_serve(args: argparse.Namespace) -> int:
     from .roster_review.join import load_join
     from .roster_review.web import serve
 
+    store = args.store or _default_review_store(args.analysis)
     serve(
-        store=args.store,
+        store=store,
         join=load_join(),
         host=args.host,
         port=args.port,
+        corpus=args.analysis or None,
+        description_db=args.description_db,
+        discovery_db=args.discovery_db,
+        card_floor=args.card_floor,
+        card_margin=args.card_margin,
     )
     return 0
+
+
+def _default_review_store(patterns: list[str]) -> Path:
+    """Where verdicts live when no --store is given.
+
+    Next to the analysis, so reviewing one artifact needs nothing but its path
+    and the verdicts are found again by pointing at the same file. The analysis
+    itself is never written: a re-analysis replaces it wholesale and would take
+    the verdicts with it.
+    """
+    from .roster_review.evidence import video_id_for
+    from .roster_review.ingest import resolve_corpus
+
+    if not patterns:
+        return Path("outputs/roster-review/review.duckdb")
+    paths = resolve_corpus(patterns)
+    if not paths:
+        raise SystemExit(f"no analysis artifacts match: {' '.join(patterns)}")
+    if len(paths) == 1:
+        path = Path(paths[0])
+        return path.with_name(f"{video_id_for(path)}.review.duckdb")
+    return Path(os.path.commonpath([os.path.abspath(p) for p in paths])) / "review.duckdb"
 def _ocr_batch_size(value: str) -> int:
     batch_size = int(value)
     if not 1 <= batch_size <= 8:
@@ -1031,6 +1244,15 @@ def handle_build_season_db(args: argparse.Namespace) -> int:
 
     review_store = getattr(args, "review_store", None)
     bundle = getattr(args, "bundle", None)
+    release_root = getattr(args, "release", None)
+    if release_root is not None:
+        missing = [flag for flag, value in (("--review-store", review_store),
+                                            ("--discovery-db", getattr(args, "discovery_db", None)),
+                                            ("--raid-meta", getattr(args, "raid_meta", None)))
+                   if value is None]
+        if missing:
+            raise SystemExit("--release needs " + ", ".join(missing))
+    push_config = _release_push_config(args)
     if bundle is not None:
         protected = {Path(path).resolve() for _video, path in args.youtube_analysis}
         if review_store is not None:
@@ -1040,7 +1262,10 @@ def handle_build_season_db(args: argparse.Namespace) -> int:
     reviewed_options = {}
     if review_store is not None:
         from .roster_review.join import load_join
-        reviewed_options = {"review_store": review_store,
+        from .season_calendar import load_calendar, lookup_season
+        reviewed_options = {"calendar_season": lookup_season(load_calendar(getattr(args, "calendar", None)),
+                                                             args.season.strip().upper()),
+                            "review_store": review_store,
                             "student_join": load_join(students_path=getattr(args, "students_json", None)),
                             "discovery_path": getattr(args, "discovery_db", None)}
     result = build_season_database(
@@ -1052,12 +1277,111 @@ def handle_build_season_db(args: argparse.Namespace) -> int:
     if bundle is not None:
         from .season_export_bundle import write_export_bundle
         write_export_bundle(result.output_path, bundle)
+    release_summary = None
+    if release_root is not None:
+        release_summary = _publish_release(result.output_path, release_root, args, push_config)
     print(json.dumps({
         "output": str(result.output_path), "imported_video_ids": result.imported_video_ids,
         "bundle": str(bundle) if bundle is not None else None,
+        "release": release_summary,
         "skipped_video_ids": result.skipped_video_ids, "attempt_count": result.attempt_count,
         "skill_card_use_count": result.skill_card_use_count,
     }, indent=2))
+    return 0
+
+
+def _add_release_arguments(parser: argparse.ArgumentParser, *, raid_meta_required: bool) -> None:
+    """Options shared by `build-season-db --release` and `publish-release`."""
+    parser.add_argument("--raid-meta", type=Path, required=raid_meta_required, default=None,
+                        help="plana's data/raid_meta.json; its defense_type gives the armor.")
+    parser.add_argument("--calendar", type=Path, default=None,
+                        help="Local plana manifest.json (or its calendar) instead of downloading "
+                             "the live /v2/manifest.json. Reviewed builds read it for the <REGION>/<DATE> season.")
+    parser.add_argument("--push", action="store_true",
+                        help="Upload the season folder and the all/ database to S3 (season.duckdb as Brotli, Content-Encoding: br).")
+    parser.add_argument("--dry-run", action="store_true", help="With --push: print the uploads, send nothing.")
+    parser.add_argument("--s3-bucket", default=None, help="Upload bucket (default: S3_BUCKET).")
+    parser.add_argument("--s3-prefix", default=None,
+                        help="Key prefix for the Homework tree (default: v2/homework, matching plana's /v2/homework).")
+    parser.add_argument("--s3-path", default=None, help="s3://bucket/prefix instead of --s3-bucket/--s3-prefix.")
+    parser.add_argument("--s3-profile", default=None, help="AWS profile.")
+    parser.add_argument("--s3-region", default=None, help="AWS region.")
+    parser.add_argument("--cloudfront-distribution-id", default=None,
+                        help="Invalidate the season folder and all/ paths on this distribution.")
+
+
+def _release_push_config(args: argparse.Namespace):
+    """Validated upload settings, before any slow work; None without --push."""
+    if getattr(args, "dry_run", False) and not getattr(args, "push", False):
+        raise SystemExit("--dry-run only applies with --push")
+    if not getattr(args, "push", False):
+        return None
+    if getattr(args, "release", "unset") is None:
+        raise SystemExit("--push needs --release")
+    from .season_release import PushConfig, ReleasePublishError
+    try:
+        return PushConfig.from_destination(
+            bucket=args.s3_bucket or (None if args.s3_path else os.environ.get("S3_BUCKET")),
+            prefix=args.s3_prefix, s3_path=args.s3_path, profile=args.s3_profile,
+            region=args.s3_region, cloudfront_distribution_id=args.cloudfront_distribution_id,
+        )
+    except ReleasePublishError as error:
+        raise SystemExit(str(error)) from error
+
+
+def _publish_release(database: Path, root: Path, args: argparse.Namespace, push_config) -> dict:
+    from .season_release import publish_season_release, push_release
+    published = publish_season_release(database, root, raid_meta=args.raid_meta, calendar=args.calendar)
+    summary: dict = {
+        "all_dir": str(published.all_dir), "season_dir": str(published.season_dir), "all_seasons": list(published.all_seasons),
+        "raid": published.key.internal, "armor": published.key.armor,
+        "season": published.season.key, "label": published.season.label,
+    }
+    if push_config is not None:
+        pushed = push_release(published, root, push_config, dry_run=args.dry_run)
+        summary["push"] = {
+            "dry_run": pushed.dry_run, "bucket": push_config.bucket,
+            "uploads": [{"file": str(item.path), "key": item.key, "content_type": item.content_type,
+                         "content_encoding": item.content_encoding} for item in pushed.uploads],
+            "invalidation_paths": pushed.invalidation_paths if push_config.cloudfront_distribution_id else [],
+            "invalidation_id": pushed.invalidation_id,
+            "stale_remote_keys": pushed.stale_keys,
+        }
+    return summary
+
+
+def handle_publish_release(args: argparse.Namespace) -> int:
+    push_config = _release_push_config(args)
+    print(json.dumps(_publish_release(args.database, args.root, args, push_config), indent=2))
+    return 0
+
+
+def handle_migrate_release(args: argparse.Namespace) -> int:
+    import duckdb
+
+    from .reviewed_export import migrate_release_sidecars, migrate_release_to_v5, migrate_release_to_v6
+    from .season_calendar import load_calendar, lookup_season
+
+    database = Path(args.database).resolve()
+    with duckdb.connect(str(database)) as db:
+        tables = {str(row[0]) for row in db.execute("SHOW TABLES").fetchall()}
+        if "season_metadata" not in tables:
+            label, key = db.execute("SELECT label, season FROM seasons").fetchone()
+            print(json.dumps({"database": str(database), "season": key, "label": label, "migrated": False}, indent=2))
+            return 0
+        label = str(db.execute("SELECT season FROM season_metadata").fetchone()[0])
+        season = lookup_season(load_calendar(args.calendar), label)
+        join = None
+        if args.students_json is not None:
+            from .roster_review.join import load_join
+            join = load_join(students_path=args.students_json)
+        mapping = migrate_release_to_v5(db, join)
+        sources = {str(video): str(source) for video, source in
+                   db.execute("SELECT video_id, CAST(source AS VARCHAR) FROM videos").fetchall()}
+        migrate_release_sidecars(database.parent, mapping, sources)
+        migrate_release_to_v6(db, season)
+    print(json.dumps({"database": str(database), "season": season.key, "label": season.label,
+                      "migrated": True}, indent=2))
     return 0
 
 
@@ -1077,7 +1401,7 @@ def handle_predict_character_image(args: argparse.Namespace) -> int:
     import cv2
     import numpy as np
 
-    from .character_prediction import CharacterCardPredictor, star_state_label
+    from .character_prediction import CharacterCardPredictor, star_state_color_value, star_state_label
     from .character_recognition import CharacterRecognitionConfig, CharacterRecognizer
     from .inference_layers import ArcFaceModelConfig, CharacterArcFaceLayer
     from .ort_runtime import OrtRuntimeConfig
@@ -1114,6 +1438,7 @@ def handle_predict_character_image(args: argparse.Namespace) -> int:
         recognition = recognizer.recognize_embedding(prediction.embedding)
         state_probabilities = np.asarray(prediction.star_state_probabilities, dtype=np.float32)
         state_index = int(state_probabilities.argmax())
+        star_color, star_value = star_state_color_value(star_state_label(state_index))
         top_indices = np.argsort(state_probabilities)[::-1][: min(3, len(state_probabilities))]
         result = {
             "image": str(args.image),
@@ -1121,8 +1446,8 @@ def handle_predict_character_image(args: argparse.Namespace) -> int:
             "predicted_empty": False,
             "predicted_empty_probability": prediction.empty_probability,
             "predicted_star_state": star_state_label(state_index),
-            "predicted_star_value": (state_index % 5) + 1,
-            "predicted_star_color": "blue" if state_index >= 5 else "yellow",
+            "predicted_star_value": star_value,
+            "predicted_star_color": star_color,
             "predicted_star_confidence": float(state_probabilities[state_index]),
             "predicted_assist": prediction.assist_probability >= 0.5,
             "top_star_states": [
@@ -1213,130 +1538,9 @@ def detect_scene(dump: OCRDump) -> str | None:
 
 
 def detect_scene_details(dump: OCRDump) -> SceneDetectionResult:
-    keywords = {
-        "character_select": ["総力戦編成", "開始スキル", "部隊2", "プリセット"],
-        "raid": ["BATTLE BOSS", "COST", "AUTO", "区ギブアップ"],
-        "result": ["Battle Complete", "Ranking Point", "DEFEAT", "戦闘時間"]
-    }
-
-    from rapidfuzz import fuzz
-
+    """Classify one frame from OCR text using ``data/scene_definitions.json``."""
     logger.info("dump %s", " ".join(dump.combined_text.splitlines()))
-    if dump.line_count == 0:
-        return SceneDetectionResult(
-            scene=None,
-            matched_keywords={},
-            matched_scenes=[],
-            failure_reason="no_ocr_lines",
-        )
-
-    notification_matches = [
-        (index, line)
-        for index, line in enumerate(dump.lines)
-        if "通知" in line.text
-    ]
-    if notification_matches:
-        line_index, matched_line = notification_matches[0]
-        return SceneDetectionResult(
-            scene="raid_notification",
-            matched_keywords={
-                "raid_notification": [
-                    {
-                        "keyword": "通知",
-                        "score": 100.0,
-                        "line_index": line_index,
-                        "line_text": matched_line.text,
-                    }
-                ]
-            },
-            matched_scenes=["raid_notification"],
-            failure_reason=None,
-        )
-
-    matched_keywords: dict[str, list[dict[str, object]]] = {}
-    for scene, scene_keywords in keywords.items():
-        for keyword in scene_keywords:
-            line_index, matched_line, score = max(
-                [
-                    (
-                    index,
-                    line,
-                    100.0
-                    if keyword.upper() in line.text.upper()
-                    else float(fuzz.ratio(keyword.upper(), line.text.upper())),
-                    )
-                    for index, line in enumerate(dump.lines)
-                ],
-                key=lambda match: match[2],
-            )
-            if score > 80:
-                matched_keywords.setdefault(scene, []).append(
-                    {
-                        "keyword": keyword,
-                        "score": float(score),
-                        "line_index": line_index,
-                        "line_text": matched_line.text,
-                    }
-                )
-                logger.info("%s found.", keyword)
-
-    pause_line_index, pause_line, pause_score = max(
-        [
-            (
-                index,
-                line,
-                100.0
-                if "PAUSE" in line.text.upper()
-                else float(fuzz.ratio("PAUSE", line.text.upper())),
-            )
-            for index, line in enumerate(dump.lines)
-        ],
-        key=lambda match: match[2],
-    )
-    pause_matched = pause_score > 80
-    matched_scenes = [scene for scene in keywords if scene in matched_keywords]
-
-    confirmation_dialog_visible = all(
-        text in dump.combined_text for text in ("OK", "キャンセル")
-    )
-    if "character_select" in matched_keywords and confirmation_dialog_visible:
-        scene = None
-    elif "character_select" in matched_keywords:
-        scene = "character_select"
-    elif "result" in matched_keywords:
-        scene = "result"
-    elif "raid" in matched_keywords and pause_matched:
-        scene = "raid_pause"
-        matched_keywords[scene] = [
-            {
-                "keyword": "PAUSE",
-                "score": float(pause_score),
-                "line_index": pause_line_index,
-                "line_text": pause_line.text,
-            }
-        ]
-        matched_scenes.append(scene)
-    elif "raid" in matched_keywords:
-        scene = "raid"
-    else:
-        scene = None
-
-    return SceneDetectionResult(
-        scene=scene,
-        matched_keywords=matched_keywords,
-        matched_scenes=matched_scenes,
-        failure_reason=(
-            None
-            if scene is not None
-            else (
-                "character_select_confirmation_dialog"
-                if "character_select" in matched_keywords and confirmation_dialog_visible
-                else "no_scene_keyword_match"
-            )
-        ),
-    )
-        
-        
+    return classify_scene(dump)
 
 
 def format_scene_detection_reason(result: SceneDetectionResult) -> str:

@@ -6,7 +6,9 @@ import logging
 import re
 from typing import Any, Literal
 
-from .character_select import StudentResult
+from .character_select import StudentResult, is_mode_badge_student, mode_student_id
+from .config import CHARACTER_SELECT_CONFIG
+from .formation_frames import DeployedRunSelection, select_deployed_run
 from .student_names import load_student_names, resolve_name
 from .raid import RaidResult, RaidSkillResult
 from .result import ResultOutcome, ResultSceneResult
@@ -66,6 +68,9 @@ class SceneObservation:
     timer_resolution_method: str | None = None
     timer_reset_status: str | None = None
     scene_diagnostics: dict[str, Any] | None = None
+    # character_select only: selected 部隊 tab (1-4), None when unknown or
+    # when the payload predates tab detection.
+    selected_squad: int | None = None
 
 
 @dataclass
@@ -181,6 +186,10 @@ class TeamSegmentSummary:
     # separate from ``students`` because thumbnail and character-select data
     # have different provenance and slot geometry.
     thumbnail_team: Any | None = None
+    # How the roster's select frames were chosen (deployed squad, frames used,
+    # outside the deployed run, dropped by 参加不可 badges); None without a
+    # select group.
+    roster_frames: dict[str, Any] | None = None
 
 
 @dataclass
@@ -237,8 +246,59 @@ def _resolve_name(raw_name: str, known_names: list[str]) -> str:
     return resolve_name(raw_name, known_names)
 
 
+def _select_observations_with_students(observations: list[SceneObservation]) -> list[SceneObservation]:
+    return [obs for obs in observations if obs.scene == "character_select" and obs.students]
+
+
+def _deployed_run(observations: list[SceneObservation] | None) -> DeployedRunSelection[SceneObservation]:
+    """Frames of the squad actually deployed (see ``select_deployed_run``).
+
+    Every select frame of the group takes part -- including frames without
+    student rows, whose tab reading still marks squad switches and editing.
+    """
+    ordered = sorted(
+        (obs for obs in observations or [] if obs.scene == "character_select"),
+        key=lambda obs: obs.frame_index,
+    )
+    return select_deployed_run(ordered)
+
+
+def _roster_frame_counts(selection: DeployedRunSelection[SceneObservation]) -> dict[str, Any]:
+    return {
+        "deployed_squad": selection.deployed_squad,
+        "tab_known": selection.tab_known,
+        "frames_used": selection.used_count,
+        "frames_outside_deployed_run": selection.outside_run_count,
+        "frames_dropped_by_badges": selection.badge_dropped_count,
+    }
+
+
+def _character_select_warnings(observations: list[SceneObservation] | None) -> list[str]:
+    """Roster-selection warnings for one select group.
+
+    ``character_select_all_ineligible``: student frames were considered but
+    every one showed a "参加不可" badge.  Distinguishes "the select screen only
+    ever showed a used squad" from "no select screen was seen", which both
+    leave the team without a roster.
+
+    ``character_select_badge_in_deployed_run``: the tab-selected deployed run
+    still had badge-flagged frames -- the game forbids deploying such a squad,
+    so a tab or badge was misread.
+    """
+    selection = _deployed_run(observations)
+    warnings: list[str] = []
+    if selection.all_ineligible:
+        warnings.append("character_select_all_ineligible")
+    if selection.badge_in_deployed_run:
+        warnings.append("character_select_badge_in_deployed_run")
+    return warnings
+
+
 def _aggregate_students(observations: list[SceneObservation]) -> list[StudentResult]:
-    cs_observations = [obs for obs in observations if obs.scene == "character_select" and obs.students]
+    # Only the last continuous run of the deployed 部隊 tab is pooled, and
+    # frames there showing any "参加不可" slot are dropped whole before the
+    # per-slot vote (see formation_frames).
+    cs_observations = [obs for obs in _deployed_run(observations).frames if obs.students]
     if not cs_observations:
         return []
 
@@ -255,6 +315,7 @@ def _aggregate_students(observations: list[SceneObservation]) -> list[StudentRes
                 star_yellow=student.star_yellow,
                 star_blue=student.star_blue,
                 raw_name=student.raw_name or student.name,
+                mode=student.mode,
             )
             slot_data.setdefault(student.slot_index, []).append(resolved)
 
@@ -294,9 +355,26 @@ def _aggregate_students(observations: list[SceneObservation]) -> list[StudentRes
             star_yellow=best_yellow,
             star_blue=best_blue,
             raw_name=best_raw_name,
+            mode=(mode := _latest_read_mode(entries, best_name)),
+            student_id=mode_student_id(best_name, mode, CHARACTER_SELECT_CONFIG),
         ))
 
     return aggregated
+
+
+def _latest_read_mode(entries: list[StudentResult], name: str) -> int | None:
+    """Mode of a two-mode student as it stood at deployment.
+
+    The player can switch the mode on the select screen, so frames are not
+    voted: the mode comes from the latest frame (``entries`` are in frame
+    order) that passes the gate -- its 「N番」 tag was read and the slot
+    shows the voted student.  Frames with an unread tag are skipped, never
+    taken as evidence.  None when no frame passes.
+    """
+    for entry in reversed(entries):
+        if entry.mode is not None and entry.name == name:
+            return entry.mode
+    return None
 
 
 def aggregate_session(
@@ -364,7 +442,8 @@ def aggregate_session(
                 observation=observation,
                 transition="initial",
             )
-            _attach_students(current_segment, closed_cs_group)
+            for warning in _attach_students(current_segment, closed_cs_group):
+                _add_warning(warnings, warning)
             closed_cs_group = None
             team_segments.append(current_segment)
 
@@ -396,7 +475,8 @@ def aggregate_session(
                 observation=observation,
                 transition=transition,
             )
-            _attach_students(current_segment, closed_cs_group)
+            for warning in _attach_students(current_segment, closed_cs_group):
+                _add_warning(warnings, warning)
             closed_cs_group = None
             team_segments.append(current_segment)
             logger.info(
@@ -507,11 +587,21 @@ def parse_raid_timer_ms(text: str) -> int | None:
 def _attach_students(
     segment: TeamSegmentSummary,
     cs_group: list[SceneObservation] | None,
-) -> None:
+) -> list[str]:
+    """Attach the voted roster; return the group's roster-selection warnings."""
     if not cs_group:
-        return
+        return []
     students = _aggregate_students(cs_group)
     segment.students = students if students else None
+    segment.roster_frames = _roster_frame_counts(_deployed_run(cs_group))
+    warnings = _character_select_warnings(cs_group)
+    if any(
+        student.mode is None and is_mode_badge_student(student.name, CHARACTER_SELECT_CONFIG)
+        for student in students
+    ):
+        # A two-mode student was deployed but no frame read its 「N番」 tag.
+        warnings.append("character_select_mode_unread")
+    return warnings
 
 
 def _start_segment(

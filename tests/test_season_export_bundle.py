@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 import threading
 import zipfile
@@ -29,15 +28,19 @@ def test_bundle_uses_stable_team_keys_and_preserves_float_and_null(tmp_path):
         c.execute("CREATE TABLE export_exclusions (reason VARCHAR)")
     archive = write_export_bundle(database, tmp_path / "out.zip")
     with zipfile.ZipFile(archive) as z:
-        dataset = json.loads(z.read("dataset.json"))
-        assert [t["members"][0]["sid"] for t in dataset["teams"]] == ["10001", "20001"]
-        assert dataset["timeline_ticks"] == [{"cost": 3.125, "groggy": None, "extras": None}]
+        names = z.namelist()
         report = z.read("report.html").decode()
         assert "<script>bad</script>" not in report
         assert "&lt;script&gt;bad&lt;/script&gt;" in report
         assert 'watch?v=video&amp;t=2' in report
-        assert z.read("csv/export_exclusions.csv") == b"reason\r\n"
-        assert "season.duckdb" in z.namelist()
+        # The database ships as-is; no table is converted to Parquet, JSON or CSV.
+        assert "season.duckdb" in names
+        assert not any(n.endswith((".parquet", ".json", ".csv")) for n in names)
+        z.extractall(tmp_path / "unpacked")
+    with duckdb.connect(str(tmp_path / "unpacked" / "season.duckdb"), read_only=True) as c:
+        assert c.execute("SELECT sid FROM team_members ORDER BY sid").fetchall() == [("10001",), ("20001",)]
+        assert c.execute("SELECT cost, groggy, extras FROM timeline_ticks").fetchall() == [(3.125, None, None)]
+        assert c.execute("SELECT count(*) FROM export_exclusions").fetchone() == (0,)
 
 
 def test_bundle_failure_preserves_previous_archive(tmp_path, monkeypatch):
@@ -46,8 +49,8 @@ def test_bundle_failure_preserves_previous_archive(tmp_path, monkeypatch):
         c.execute("CREATE TABLE teams (x INTEGER)")
     output = tmp_path / "out.zip"
     output.write_bytes(b"previous")
-    monkeypatch.setattr("kronos_analyzer.season_export_bundle.dataset_json",
-                        lambda _: (_ for _ in ()).throw(RuntimeError("failed")))
+    monkeypatch.setattr("kronos_analyzer.season_export_bundle.render_report",
+                        lambda *_: (_ for _ in ()).throw(RuntimeError("failed")))
     with pytest.raises(RuntimeError):
         write_export_bundle(database, output)
     assert output.read_bytes() == b"previous"

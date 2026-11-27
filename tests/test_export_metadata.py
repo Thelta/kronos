@@ -47,17 +47,13 @@ def test_local_discovery_database(tmp_path):
     assert load_discovery_metadata(path) == {"v": ("39,123,123", "text", "UC123", "Example channel")}
 
 
-def test_channel_metadata_reaches_json_and_report():
-    import json
-    from kronos_analyzer.season_export_bundle import dataset_json, render_report
+def test_channel_metadata_reaches_report():
+    from kronos_analyzer.season_export_bundle import render_report
     with run_metadata("39,123,123", "description", channel_name="A < B & C") as db:
         row = db.execute("SELECT * FROM video_channels").fetchone()
         assert row == ("v", "UC123", "A < B & C")
         tables = {"videos": [{"youtube_video_id": "v"}], "video_channels": [
             dict(zip(("youtube_video_id", "channel_id", "channel_name"), row))]}
-        video = json.loads(dataset_json(tables))["videos"][0]
-        assert video["channel_id"] == "UC123"
-        assert video["channel_name"] == "A < B & C"
         assert "A &lt; B &amp; C" in render_report(tables)
 
 

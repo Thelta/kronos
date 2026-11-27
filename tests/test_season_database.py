@@ -25,8 +25,8 @@ def make_artifact(directory: str, name: str, ranking: int, *, raw_name: str | No
     connection = duckdb.connect(str(path))
     try:
         connection.execute("CREATE TABLE analysis_run (schema_version INTEGER, source_video_path VARCHAR, analysis_fps INTEGER, raid_boss VARCHAR, raid_timer_max_ms BIGINT)")
-        connection.execute("INSERT INTO analysis_run VALUES (9, 'sample.mp4', 5, 'Decagrammaton: Binah', 180000)")
-        connection.execute("CREATE TABLE skill_detections (frame_index BIGINT, detection_index INTEGER, box_x1 FLOAT, box_y1 FLOAT, box_x2 FLOAT, box_y2 FLOAT, yolo_confidence FLOAT, class_id INTEGER, class_name VARCHAR, empty_probability FLOAT, empty_flag BOOLEAN, skill_card_id VARCHAR, character_id VARCHAR, similarity FLOAT, similarity_margin FLOAT, selected BOOLEAN, x_slot INTEGER, rejection_reason VARCHAR, raised_flag BOOLEAN, raised_offset_ratio FLOAT)")
+        connection.execute("INSERT INTO analysis_run VALUES (12, 'sample.mp4', 5, 'Decagrammaton: Binah', 180000)")
+        connection.execute("CREATE TABLE skill_detections (frame_index BIGINT, detection_index INTEGER, box_x1 FLOAT, box_y1 FLOAT, box_x2 FLOAT, box_y2 FLOAT, yolo_confidence FLOAT, class_id INTEGER, class_name VARCHAR, empty_probability FLOAT, empty_flag BOOLEAN, skill_card_id VARCHAR, character_id VARCHAR, similarity FLOAT, similarity_margin FLOAT, selected BOOLEAN, x_slot INTEGER, rejection_reason VARCHAR, raised_flag BOOLEAN, raised_offset_ratio FLOAT, native_state VARCHAR, state_probabilities FLOAT[], copy_probability FLOAT, copy_flag BOOLEAN)")
         connection.execute("CREATE TABLE frame_events (frame_index BIGINT, video_time_ms BIGINT, scene VARCHAR, combined_text VARCHAR, scene_payload_json VARCHAR, frame_brightness FLOAT, brightness_state VARCHAR, brightness_darkened_triggered BOOLEAN, brightness_recovery_triggered BOOLEAN)")
         connection.execute("CREATE TABLE raid_timer_resolutions (frame_index BIGINT, resolved_timer_text VARCHAR, attempt_index INTEGER, team_index INTEGER, validation_status VARCHAR, resolution_method VARCHAR, reset_status VARCHAR)")
         connection.execute("CREATE TABLE raid_team_segments (attempt_index INTEGER, team_index INTEGER, transition_kind VARCHAR)")
@@ -73,6 +73,12 @@ def make_three_team_artifact(directory: str) -> Path:
     return path
 
 
+
+def _season(label):
+    """The plana calendar entry these tests build against (boss of make_artifact)."""
+    from kronos_analyzer.season_calendar import CalendarSeason
+    return CalendarSeason(region="JP", date="20000101", label=label, boss="Decagrammaton: Binah", internal="Binah")
+
 class SeasonDatabaseTests(unittest.TestCase):
     def test_reviewed_export_excludes_disabled_video_from_videos_table(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -95,7 +101,7 @@ class SeasonDatabaseTests(unittest.TestCase):
             output = Path(directory) / "season.duckdb"
             result = build_season_database(
                 "S87", [SeasonVideoInput("disabled", artifact)], output_path=output,
-                review_store=store_path, student_join=load_join(),
+                calendar_season=_season("S87"), review_store=store_path, student_join=load_join(),
             )
             self.assertEqual(result.imported_video_ids, ())
             import duckdb
@@ -138,7 +144,7 @@ class SeasonDatabaseTests(unittest.TestCase):
             output = Path(directory) / "season.duckdb"
             build_season_database(
                 "S87", [SeasonVideoInput("v", artifact)], output_path=output,
-                review_store=store_path, student_join=load_join(portraits_path=join_path),
+                calendar_season=_season("S87"), review_store=store_path, student_join=load_join(portraits_path=join_path),
             )
             import duckdb
             connection = duckdb.connect(str(output), read_only=True)
@@ -191,7 +197,7 @@ class SeasonDatabaseTests(unittest.TestCase):
             output = Path(directory) / "season.duckdb"
             build_season_database(
                 "S87", [SeasonVideoInput("v", artifact)], output_path=output,
-                review_store=store_path, student_join=load_join(),
+                calendar_season=_season("S87"), review_store=store_path, student_join=load_join(),
             )
             import duckdb
             connection = duckdb.connect(str(output), read_only=True)
@@ -208,12 +214,12 @@ class SeasonDatabaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must not overwrite"):
                 build_season_database(
                     "S87", [SeasonVideoInput("source", artifact)],
-                    output_path=artifact, review_store=Path(directory) / "review.duckdb",
+                    output_path=artifact, calendar_season=_season("S87"), review_store=Path(directory) / "review.duckdb",
                     student_join=join,
                 )
             self.assertTrue(artifact.is_file())
 
-    def test_reviewed_export_is_fresh_v4_and_uses_reviewed_roster(self) -> None:
+    def test_reviewed_export_is_fresh_v5_and_uses_reviewed_roster(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             artifact = make_artifact(directory, "reviewed.duckdb", 1)
             store_path = Path(directory) / "review.duckdb"
@@ -238,19 +244,20 @@ class SeasonDatabaseTests(unittest.TestCase):
             output = Path(directory) / "season.duckdb"
             result = build_season_database(
                 "S87", [SeasonVideoInput("reviewed", artifact)], output_path=output,
-                review_store=store_path, student_join=load_join(portraits_path=join_path),
+                calendar_season=_season("S87"), review_store=store_path, student_join=load_join(portraits_path=join_path),
             )
             self.assertEqual(result.attempt_count, 1)
             import duckdb
             connection = duckdb.connect(str(output), read_only=True)
-            self.assertEqual(connection.execute("SELECT schema_version FROM season_metadata").fetchone(), (4,))
+            self.assertEqual(connection.execute("SELECT season, schema_version FROM seasons").fetchone(), ("JP/20000101", 6))
             self.assertEqual(
-                connection.execute("SELECT student_id,role,slot,slot_source,star,star_color,star_count FROM team_members").fetchone(),
-                ("10000", "striker", 1, "form", 15, "yellow", 5),
+                # A NULL slot_index is role-placed: the striker lands in slot 0.
+                connection.execute("SELECT sid,slot,build::VARCHAR FROM team_members").fetchone(),
+                (10000, 0, "five"),
             )
             connection.close()
             import pyarrow.parquet as pq
-            timeline = pq.read_table(output.parent / "timelines" / "reviewed.parquet")
+            timeline = pq.read_table(output.parent / "timelines" / "youtube" / "reviewed.parquet")
             self.assertEqual(
                 (timeline["resolved_cost"][0].as_py(), timeline["groggy"][0].as_py(), timeline["extras"][0].as_py()),
                 (None, None, None),
@@ -261,7 +268,7 @@ class SeasonDatabaseTests(unittest.TestCase):
             store.close()
             build_season_database(
                 "S87", [SeasonVideoInput("reviewed", artifact)], output_path=output,
-                review_store=store_path, student_join=load_join(portraits_path=join_path),
+                calendar_season=_season("S87"), review_store=store_path, student_join=load_join(portraits_path=join_path),
             )
             connection = duckdb.connect(str(output), read_only=True)
             self.assertEqual(connection.execute("SELECT level FROM team_members").fetchone(), (91,))

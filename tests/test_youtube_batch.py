@@ -97,6 +97,59 @@ class YouTubeBatchTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_video_filter_limits_downloads_and_backlog_without_dropping_pending_ids(self) -> None:
+        for video_id, points in (("unselected", 13000000), ("selected", 12000000), ("other", 11000000)):
+            self.add_discovered_video(video_id, points)
+        self.paths.ensure_directories()
+        self.paths.video_path("unselected").write_bytes(b"existing download")
+        downloader = RecordingDownloader()
+        analyzed = []
+        runner = BatchRunner(
+            self.discovery_db, season=SEASON, paths=self.paths,
+            downloader=downloader,
+            analyzer=lambda candidate, *_: analyzed.append(candidate.video_id),
+            video_ids=("selected", "selected", "outside-season"),
+        )
+        result = runner.run_batch()
+        self.assertEqual(result.attempted_video_ids, ("selected",))
+        self.assertEqual(analyzed, ["selected"])
+        self.assertEqual([video_id for video_id, _ in downloader.calls], ["selected"])
+        self.assertEqual(set(self.paths.queue_path("not-analyzed").read_text().splitlines()),
+                         {"unselected", "other"})
+        self.assertEqual(runner.run_batch().attempted_video_ids, ())
+
+    def test_direct_ids_run_without_discovery_catalog(self) -> None:
+        downloader = RecordingDownloader()
+        analyzed = []
+        def analyze_direct(candidate, source, output):
+            analyzed.append(candidate)
+            output.write_bytes(b"analysis")
+        runner = BatchRunner(
+            self.discovery_db, season="S90", paths=self.paths,
+            downloader=downloader, analyzer=analyze_direct,
+            video_ids=("first", "second", "first"), direct_video_ids=True,
+            raid_boss="Gregorius",
+        )
+        result = runner.run_batch()
+        self.assertEqual(result.analyzed_video_ids, ("first", "second"))
+        self.assertFalse(result.discovery_ran)
+        self.assertFalse(self.discovery_db.exists())
+        self.assertTrue(all(candidate.raid_label == "Communio Sanctorum: Gregorius" for candidate in analyzed))
+        self.assertEqual(runner.run_batch().attempted_video_ids, ())
+
+    def test_direct_ids_use_local_season_boss(self) -> None:
+        connection = connect_database(self.discovery_db)
+        connection.execute("INSERT INTO raid_seasons VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (SEASON, "Communio Sanctorum: Gregorius", "", "", "", "", ""))
+        connection.commit()
+        connection.close()
+        runner = BatchRunner(
+            self.discovery_db, season=SEASON, paths=self.paths,
+            downloader=RecordingDownloader(), analyzer=lambda candidate, source, output: output.write_bytes(b"analysis"),
+            video_ids=("selected",), direct_video_ids=True,
+        )
+        self.assertEqual(runner.run_batch().analyzed_video_ids, ("selected",))
+
     def test_runner_orders_by_score_descending_and_caps_default_batch_at_twenty(self) -> None:
         for index in range(25):
             self.add_discovered_video(f"video-{index:02d}", 12_000_000 + index)
@@ -703,6 +756,10 @@ class YouTubeBatchTests(unittest.TestCase):
         ]
 
         args = parser.parse_args(required_arguments)
+        self.assertEqual(args.video_id, [])
+        self.assertFalse(args.no_discovery)
+        self.assertEqual(parser.parse_args(required_arguments + ["--video-id", "one", "--video-id", "two"]).video_id,
+                         ["one", "two"])
         self.assertFalse(args.cost_gauge_flash_experiment)
         self.assertTrue(parser.parse_args(required_arguments + ["--cost-gauge-flash-experiment"]).cost_gauge_flash_experiment)
 
@@ -724,6 +781,21 @@ class YouTubeBatchTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parser.parse_args(required_arguments[:-3])
 
+
+    def test_no_discovery_never_calls_api_when_catalog_is_empty(self) -> None:
+        from kronos_analyzer.cli import handle_youtube_batch
+
+        args = build_parser().parse_args([
+            "youtube-batch", "--raid-season", SEASON, "--no-discovery",
+            "--db-path", str(self.discovery_db), "--output-root", str(self.root),
+            "--raid-skill-yolo-model", "yolo.onnx", "--raid-skill-model", "skill.onnx",
+            "--raid-skill-cache", "cache.duckdb", "--battle-cost-model", "cost.onnx",
+        ])
+        with patch("kronos_analyzer.video_discovery.run_discovery_command") as discover, \
+             patch("kronos_analyzer.cli._create_video_analysis_runtime") as runtime:
+            self.assertEqual(handle_youtube_batch(args), 0)
+            discover.assert_not_called()
+            runtime.assert_not_called()
 
     def test_batch_forwards_flash_experiment_to_each_analysis(self) -> None:
         from kronos_analyzer.cli import handle_youtube_batch
@@ -768,7 +840,7 @@ class YouTubeBatchTests(unittest.TestCase):
                         self.assertEqual(call.kwargs["raid_skill_yolo_batch_size"], 1 if enabled else 8)
                         self.assertEqual(call.kwargs["raid_skill_arcface_batch_size"], 4 if enabled else 32)
                         self.assertEqual(call.kwargs["pipeline_profile_path"],
-                                         self.paths.analysis_dir / f"{video_id}.pipeline-trace.json" if enabled else None)
+                                         self.paths.analysis_dir / f"{video_id}.pipeline-trace.json.gz" if enabled else None)
                     source.assert_called_with("cuda" if enabled else "auto")
 
 
@@ -800,6 +872,7 @@ class YouTubeBatchTests(unittest.TestCase):
                      patch("kronos_analyzer.cli.create_ocr_engine", return_value=object()) as ocr, \
                      patch("kronos_analyzer.raid_skills.create_raid_skill_analyzer", side_effect=lambda **kw: SimpleNamespace(binding=object())) as skills, \
                      patch("kronos_analyzer.cli.BattleCostModelLayer", side_effect=lambda *a: SimpleNamespace(binding=object())) as costs, \
+                     patch("kronos_analyzer.cli._battle_cost_profile", return_value=None), \
                      patch("kronos_analyzer.cli.create_video_source"), \
                      patch("kronos_analyzer.cli.analyze_video", side_effect=analyze):
                     runner.return_value.run_batch.return_value.failures = ()

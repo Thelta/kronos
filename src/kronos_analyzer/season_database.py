@@ -27,6 +27,9 @@ SEASON_DATABASE_SCHEMA_VERSION = 2
 class SeasonVideoInput:
     youtube_video_id: str
     analysis_path: Path | str
+    # Where the video is hosted (`videos.source` and the per-source release
+    # folders). `--youtube-analysis` is the only input flag, so "youtube".
+    source: str = "youtube"
 
 
 @dataclass(frozen=True)
@@ -48,11 +51,22 @@ def build_season_database(
     student_join=None,
     progress=None,
     discovery_path: Path | str | None = None,
+    calendar_season=None,
 ) -> SeasonBuildResult:
-    """Import new analysis artifacts atomically (for a new database)."""
+    """Import new analysis artifacts atomically (for a new database).
+
+    A reviewed export (``review_store``) needs ``calendar_season``, the plana
+    calendar entry for ``season`` (``season_calendar.lookup_season``). Its
+    default output is ``outputs/plana-stats/<REGION>/<DATE>/season.duckdb``.
+    """
     normalized_season = _validate_season(season)
+    if review_store is not None:
+        if calendar_season is None:
+            raise ValueError("a reviewed season export needs the season's plana calendar entry")
+        if normalized_season not in (calendar_season.label, calendar_season.key):
+            raise ValueError(f"season {season!r} is not {calendar_season.label} ({calendar_season.key})")
     default_output = (
-        Path("outputs") / "plana-stats" / normalized_season / "season.duckdb"
+        Path("outputs") / "plana-stats" / calendar_season.region / calendar_season.date / "season.duckdb"
         if review_store is not None else
         Path("outputs") / "plana-stats" / f"{normalized_season}.duckdb"
     )
@@ -74,7 +88,7 @@ def build_season_database(
             )
         available_inputs = []
         missing_inputs: dict[str, str] = {}
-        for item in inputs:
+        for item in sorted(inputs, key=lambda item: item.youtube_video_id):  # team ids are numbered in this order
             path = Path(item.analysis_path).expanduser().resolve()
             if path.is_file():
                 available_inputs.append(item)
@@ -83,7 +97,7 @@ def build_season_database(
         prepared = _iter_prepared_inputs(available_inputs, effective_skill_use_config, infer_uses=False, progress=progress)
         from .reviewed_export import build_reviewed_season_database
         imported, attempts, uses = build_reviewed_season_database(
-            normalized_season, prepared, output_path=output,
+            calendar_season, prepared, output_path=output,
             review_store=review_store, student_join=student_join,
             skill_use_config=effective_skill_use_config,
             missing_inputs=missing_inputs, progress=progress, total_inputs=len(available_inputs), discovery_path=discovery_path,
@@ -171,9 +185,9 @@ def _iter_prepared_inputs(inputs, config, *, infer_uses=True, progress=None):
             raise ValueError("YouTube video ID must not be empty")
         path = Path(item.analysis_path).expanduser().resolve()
         loaded = load_video_analysis(path)  # validates schema before any write
-        if loaded.schema_version not in {9, 10} or loaded.raid_boss is None or loaded.raid_timer_max_ms is None:
+        if loaded.schema_version != 12 or loaded.raid_boss is None or loaded.raid_timer_max_ms is None:
             raise ValueError(
-                f"Season schema v2 requires normalized analysis schema v9 with raid-boss metadata: {path}"
+                f"Season schema v2 requires native-state normalized analysis schema v12 with raid-boss metadata; regenerate old analysis: {path}"
             )
         summaries = aggregate_video_attempts(path, loaded=loaded)
         uses = (
