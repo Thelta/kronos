@@ -43,12 +43,27 @@ class OrtRuntimeConfig:
     fp16: bool = False
     engine_cache_enable: bool = True
     timing_cache_enable: bool = True
+    # TensorRT builder effort, 0-5. ``None`` leaves the TensorRT default (3)
+    # untouched; a set level selects its own engine-cache namespace.
+    trt_builder_optimization_level: int | None = None
+    # Opt-in TensorRT CUDA graph replay; no runtime path enables it today.
+    # ORT only replays correctly for IO-bound, fixed-shape runs on stable
+    # device addresses, and a plain ``session.run`` on a graph-enabled session
+    # fails after the first call, so never set it on a config shared with
+    # numpy-fed layers. It leaves the built engines unchanged, so it does not
+    # affect the cache namespace.
+    trt_cuda_graph_enable: bool = False
 
     def __post_init__(self) -> None:
         if self.preferred_provider not in ("tensorrt", "cuda", "cpu"):
             raise ValueError(f"Unsupported ORT provider: {self.preferred_provider}")
         if self.cuda_device_id < 0:
             raise ValueError("cuda_device_id must be non-negative")
+        level = self.trt_builder_optimization_level
+        if level is not None and (
+            isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 5
+        ):
+            raise ValueError("trt_builder_optimization_level must be an integer from 0 to 5")
         object.__setattr__(self, "cache_root", Path(self.cache_root))
 
 
@@ -530,6 +545,67 @@ class _TensorRTCachePaths:
     timing: Path | None
 
 
+@dataclass(frozen=True, slots=True)
+class OnnxInputSignature:
+    """Name, declared shape, and custom metadata of a single-input ONNX model."""
+
+    name: str
+    shape: tuple[int | str | None, ...]
+    metadata: Mapping[str, str]
+
+
+def inspect_onnx_input(model_path: str | Path) -> OnnxInputSignature:
+    """Read a model's only input through an unoptimized CPU session.
+
+    Used to size a TensorRT profile before the real session exists; it never
+    builds or touches TensorRT engines.
+    """
+    resolved_path = _require_model_path(model_path)
+    # Keep the GPU DLL setup ahead of the first ORT import, as in create_ort_session.
+    preload_onnxruntime_gpu_dlls()
+    ort = _import_onnxruntime()
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    session = ort.InferenceSession(
+        str(resolved_path),
+        sess_options=options,
+        providers=["CPUExecutionProvider"],
+    )
+    inputs = list(session.get_inputs())
+    if len(inputs) != 1:
+        raise ValueError(f"{resolved_path} must expose exactly one input, found {len(inputs)}")
+    return OnnxInputSignature(
+        name=str(inputs[0].name),
+        shape=tuple(inputs[0].shape),
+        metadata=dict(session.get_modelmeta().custom_metadata_map),
+    )
+
+
+def batch_range_profile(
+    input_name: str,
+    item_shape: Sequence[int],
+    max_batch_size: int,
+) -> TensorRTShapeProfile:
+    """Cover every batch size from 1 to ``max_batch_size`` with one engine.
+
+    Without an explicit profile ORT records only the batch sizes seen so far
+    and rebuilds the engine whenever a call falls outside them. TensorRT's
+    tactic timing during such a rebuild deadlocks against concurrent
+    pageable device-to-host copies until its wait kernel times out (~6.8 s per
+    tactic), which stalled the burst post-pass for hours.
+    """
+    if max_batch_size < 1:
+        raise ValueError("max_batch_size must be at least 1")
+    item = tuple(int(value) for value in item_shape)
+    if not item or any(value <= 0 for value in item):
+        raise ValueError(f"item_shape must contain positive dimensions: {item}")
+    return TensorRTShapeProfile(
+        min_shapes={input_name: (1, *item)},
+        opt_shapes={input_name: (max_batch_size, *item)},
+        max_shapes={input_name: (max_batch_size, *item)},
+    )
+
+
 def create_ort_session(
     model_path: str | Path,
     config: OrtRuntimeConfig | None = None,
@@ -822,14 +898,17 @@ def _resolve_tensorrt_cache_paths(
     }
     runtime_hash = _hash_json(runtime_payload)[:16]
     profile_hash = profile.fingerprint() if profile is not None else "default-profile"
-    config_hash = _hash_json(
-        {
-            **runtime_payload,
-            "engine_cache": config.engine_cache_enable,
-            "timing_cache": config.timing_cache_enable,
-            "profile": profile_hash,
-        }
-    )[:16]
+    config_payload = {
+        **runtime_payload,
+        "engine_cache": config.engine_cache_enable,
+        "timing_cache": config.timing_cache_enable,
+        "profile": profile_hash,
+    }
+    if config.trt_builder_optimization_level is not None:
+        # Only a set level joins the hash, so existing default-level engine
+        # caches keep their namespace.
+        config_payload["builder_optimization_level"] = config.trt_builder_optimization_level
+    config_hash = _hash_json(config_payload)[:16]
     root = config.cache_root.expanduser().resolve()
     return _TensorRTCachePaths(
         model_sha256=model_sha256,
@@ -855,6 +934,10 @@ def _build_tensorrt_provider_options(
         "trt_timing_cache_enable": str(config.timing_cache_enable),
         "trt_fp16_enable": str(config.fp16),
     }
+    if config.trt_builder_optimization_level is not None:
+        options["trt_builder_optimization_level"] = str(config.trt_builder_optimization_level)
+    if config.trt_cuda_graph_enable:
+        options["trt_cuda_graph_enable"] = "True"
     if cache_paths.engine is not None:
         options["trt_engine_cache_path"] = str(cache_paths.engine)
     if cache_paths.timing is not None:
@@ -1055,14 +1138,17 @@ def _lazy_tensor_runtime() -> tuple[Any, Any]:
 
 
 __all__ = [
+    "OnnxInputSignature",
     "OrtCudaOutputLease",
     "OrtRuntimeConfig",
     "OrtSessionBinding",
     "TensorRTEngineCacheStatus",
     "TensorRTShapeProfile",
+    "batch_range_profile",
     "bind_ort_session",
     "create_ort_session",
     "get_available_providers",
+    "inspect_onnx_input",
     "inspect_tensorrt_engine_cache",
     "preload_onnxruntime_gpu_dlls",
 ]

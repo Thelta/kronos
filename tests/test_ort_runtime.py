@@ -461,6 +461,76 @@ class OrtRuntimeTests(unittest.TestCase):
         self.assertNotIn("trt_engine_cache_path", options)
         self.assertNotIn("trt_timing_cache_path", options)
 
+    def test_builder_optimization_level_is_validated(self) -> None:
+        self.assertIsNone(OrtRuntimeConfig().trt_builder_optimization_level)
+        for level in (0, 3, 5):
+            self.assertEqual(
+                OrtRuntimeConfig(trt_builder_optimization_level=level).trt_builder_optimization_level,
+                level,
+            )
+        for invalid in (-1, 6, True, 2.5, "3"):
+            with self.assertRaisesRegex(ValueError, "trt_builder_optimization_level"):
+                OrtRuntimeConfig(trt_builder_optimization_level=invalid)  # type: ignore[arg-type]
+
+    def test_builder_optimization_level_selects_its_own_engine_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            default = OrtRuntimeConfig(cache_root=root / "cache")
+            level_three = OrtRuntimeConfig(cache_root=root / "cache", trt_builder_optimization_level=3)
+            level_five = OrtRuntimeConfig(cache_root=root / "cache", trt_builder_optimization_level=5)
+
+            default_paths = ort_runtime._resolve_tensorrt_cache_paths(model_path, default, None)
+            three_paths = ort_runtime._resolve_tensorrt_cache_paths(model_path, level_three, None)
+            five_paths = ort_runtime._resolve_tensorrt_cache_paths(model_path, level_five, None)
+
+        self.assertNotEqual(default_paths.engine, five_paths.engine)
+        self.assertNotEqual(three_paths.engine, five_paths.engine)
+        self.assertNotEqual(default_paths.engine, three_paths.engine)
+        # Timing caches hold per-tactic timings that stay valid across levels.
+        self.assertEqual(default_paths.timing, five_paths.timing)
+
+    def test_default_provider_options_omit_builder_level_and_cuda_graph(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            config = OrtRuntimeConfig(cache_root=root / "cache")
+            paths = ort_runtime._resolve_tensorrt_cache_paths(model_path, config, None)
+
+            options = ort_runtime._build_tensorrt_provider_options(config, paths, None)
+
+        self.assertNotIn("trt_builder_optimization_level", options)
+        self.assertNotIn("trt_cuda_graph_enable", options)
+
+    def test_builder_level_and_cuda_graph_reach_tensorrt_provider_options(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_path = root / "model.onnx"
+            model_path.write_bytes(b"model")
+            config = OrtRuntimeConfig(
+                cache_root=root / "cache",
+                trt_builder_optimization_level=5,
+                trt_cuda_graph_enable=True,
+            )
+            paths = ort_runtime._resolve_tensorrt_cache_paths(model_path, config, None)
+
+            options = ort_runtime._build_tensorrt_provider_options(config, paths, None)
+            default_paths = ort_runtime._resolve_tensorrt_cache_paths(
+                model_path, OrtRuntimeConfig(cache_root=root / "cache"), None
+            )
+            graph_only_paths = ort_runtime._resolve_tensorrt_cache_paths(
+                model_path,
+                OrtRuntimeConfig(cache_root=root / "cache", trt_cuda_graph_enable=True),
+                None,
+            )
+
+        self.assertEqual(options["trt_builder_optimization_level"], "5")
+        self.assertEqual(options["trt_cuda_graph_enable"], "True")
+        # Graph replay does not change the built engine, only the builder level does.
+        self.assertEqual(graph_only_paths.engine, default_paths.engine)
+
     def test_engine_cache_status_requires_matching_engine_and_profile_pairs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

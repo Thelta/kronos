@@ -80,6 +80,7 @@ class OCRBackendConfig:
     # script or language classifier. Kronos only ever sees upright text in a fixed
     # game UI, so every crop costs a classifier inference to be told "0".
     use_cls: bool = False
+    det_postprocess: Literal["rapidocr", "torch_ccl"] = "rapidocr"
 
     def __post_init__(self) -> None:
         model_types = {
@@ -99,6 +100,8 @@ class OCRBackendConfig:
             raise ValueError("OCR classification batch size must be positive")
         if self.rec_batch_num <= 0:
             raise ValueError("OCR recognition batch size must be positive")
+        if self.det_postprocess not in ("rapidocr", "torch_ccl"):
+            raise ValueError(f"Unsupported OCR detection postprocessing: {self.det_postprocess}")
         if self.rec_preprocess not in ("opencv", "torch_two_stage", "torch_fused"):
             raise ValueError(f"Unsupported OCR recognition preprocessing: {self.rec_preprocess}")
 
@@ -165,7 +168,7 @@ class OCRDetectedBatch:
 
 @dataclass(frozen=True, slots=True)
 class OCRCompactDetectionResult:
-    """RapidOCR-compatible boxes produced without copying a full map to CPU."""
+    """RapidOCR-compatible boxes produced from CUDA masks and host probability maps."""
 
     boxes: np.ndarray
     scores: tuple[float, ...]
@@ -280,24 +283,21 @@ def _detector_masks_to_cpu(probabilities: Any, threshold: float) -> np.ndarray:
     return thresholded.to(dtype=torch.uint8).cpu().numpy()
 
 
-def _detector_probability_roi_to_cpu(
-    probability_map: Any,
+def _detector_probability_roi(
+    probability_map: np.ndarray,
     xmin: int,
     xmax: int,
     ymin: int,
     ymax: int,
 ) -> np.ndarray:
-    """Copy one inclusive scoring bound from a lease-scoped probability map."""
+    """Slice one inclusive scoring bound from a host probability map."""
 
-    roi = probability_map[ymin : ymax + 1, xmin : xmax + 1]
-    if isinstance(roi, np.ndarray):
-        return roi
-    return roi.cpu().numpy()
+    return np.ascontiguousarray(probability_map[ymin : ymax + 1, xmin : xmax + 1])
 
 
 def _rapidocr_compact_box_score(
     postprocess: Any,
-    probability_map: Any,
+    probability_map: np.ndarray,
     contour: np.ndarray,
     points: np.ndarray,
 ) -> float:
@@ -311,9 +311,7 @@ def _rapidocr_compact_box_score(
     xmax = int(np.clip(np.ceil(polygon[:, 0].max()), 0, w - 1))
     ymin = int(np.clip(np.floor(polygon[:, 1].min()), 0, h - 1))
     ymax = int(np.clip(np.ceil(polygon[:, 1].max()), 0, h - 1))
-    roi = _detector_probability_roi_to_cpu(
-        probability_map, xmin, xmax, ymin, ymax
-    )
+    roi = _detector_probability_roi(probability_map, xmin, xmax, ymin, ymax)
     polygon[:, 0] -= xmin
     polygon[:, 1] -= ymin
     if postprocess.score_mode == "fast":
@@ -323,70 +321,251 @@ def _rapidocr_compact_box_score(
 
 def _rapidocr_boxes_from_compact_bitmap(
     postprocess: Any,
-    probability_map: Any,
+    probability_map: np.ndarray,
     bitmap: np.ndarray,
     dest_width: int,
     dest_height: int,
 ) -> tuple[np.ndarray, list[float]]:
-    """Mirror DBPostProcess.boxes_from_bitmap with bounded score ROI copies."""
+    """Mirror DBPostProcess.boxes_from_bitmap with bounded score ROI slices.
+
+    The OpenCV, shapely and pyclipper calls are RapidOCR's, made in the same
+    order on the same values; only the per-box numpy scalar work around them is
+    done in plain Python, which keeps the results bit for bit identical.
+    """
+
+    import pyclipper
+    import shapely
 
     cv2 = _lazy_cv2()
     height, width = bitmap.shape
+    # findContours treats every non-zero pixel as 1, so a 0/1 mask needs no * 255.
     outs = cv2.findContours(
-        (bitmap * 255).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE
+        bitmap if bitmap.dtype == np.uint8 else bitmap.astype(np.uint8),
+        cv2.RETR_LIST,
+        cv2.CHAIN_APPROX_SIMPLE,
     )
     contours = outs[1] if len(outs) == 3 else outs[0]
-    boxes: list[np.ndarray] = []
-    scores: list[float] = []
+    fast = postprocess.score_mode == "fast"
+    candidates: list[np.ndarray] = []
+    candidate_scores: list[float] = []
     for contour in contours[: postprocess.max_candidates]:
-        points, short_side = postprocess.get_mini_boxes(contour)
-        if short_side < postprocess.min_size:
+        rect = cv2.minAreaRect(contour)
+        if min(rect[1]) < postprocess.min_size:
             continue
-        score = _rapidocr_compact_box_score(
-            postprocess, probability_map, contour, points
+        points = _rapidocr_mini_box_points(cv2, rect)
+        score = (
+            _rapidocr_fast_box_score(cv2, probability_map, points)
+            if fast
+            else _rapidocr_compact_box_score(postprocess, probability_map, contour, points)
         )
         if postprocess.box_thresh > score:
             continue
-        box = postprocess.unclip(points)
-        box, short_side = postprocess.get_mini_boxes(box)
-        if short_side < postprocess.min_size + 2:
+        candidates.append(points)
+        candidate_scores.append(score)
+    if not candidates:
+        return np.array([], dtype=np.int32), []
+    # DBPostProcess.unclip computes Polygon(box).area * ratio / .length per box.
+    polygons = shapely.polygons(np.stack(candidates))
+    distances = (
+        shapely.area(polygons) * postprocess.unclip_ratio / shapely.length(polygons)
+    ).tolist()
+    boxes: list[np.ndarray] = []
+    scores: list[float] = []
+    for points, distance, score in zip(candidates, distances, candidate_scores):
+        offset = pyclipper.PyclipperOffset()
+        offset.AddPath(points, pyclipper.JT_ROUND, pyclipper.ET_CLOSEDPOLYGON)
+        expanded = np.array(offset.Execute(distance)).reshape((-1, 1, 2))
+        rect = cv2.minAreaRect(expanded)
+        if min(rect[1]) < postprocess.min_size + 2:
             continue
-        box[:, 0] = np.clip(
-            np.round(box[:, 0] / width * dest_width), 0, dest_width
-        )
-        box[:, 1] = np.clip(
-            np.round(box[:, 1] / height * dest_height), 0, dest_height
-        )
-        boxes.append(box.astype(np.int32))
+        boxes.append(_rapidocr_mini_box_points(cv2, rect))
         scores.append(score)
-    return np.array(boxes, dtype=np.int32), scores
+    if not boxes:
+        return np.array([], dtype=np.int32), []
+    box_array = np.stack(boxes)
+    box_array[:, :, 0] = np.clip(
+        np.round(box_array[:, :, 0] / width * dest_width), 0, dest_width
+    )
+    box_array[:, :, 1] = np.clip(
+        np.round(box_array[:, :, 1] / height * dest_height), 0, dest_height
+    )
+    return box_array.astype(np.int32), scores
 
 
-def _compact_ort_detector_predictions(
+def _rapidocr_mini_box_points(cv2: Any, rect: Any) -> np.ndarray:
+    """DBPostProcess.get_mini_boxes corner order for one ``minAreaRect``."""
+
+    points = cv2.boxPoints(rect)
+    xs = points[:, 0].tolist()
+    ys = points[:, 1].tolist()
+    # RapidOCR's sorted(..., key=x) is stable; so is sorting the indices.
+    first, second, third, fourth = sorted(range(4), key=xs.__getitem__)
+    if ys[second] > ys[first]:
+        top_left, bottom_left = first, second
+    else:
+        top_left, bottom_left = second, first
+    if ys[fourth] > ys[third]:
+        top_right, bottom_right = third, fourth
+    else:
+        top_right, bottom_right = fourth, third
+    return points[[top_left, top_right, bottom_right, bottom_left]]
+
+
+def _rapidocr_fast_box_score(
+    cv2: Any,
+    probability_map: np.ndarray,
+    points: np.ndarray,
+) -> float:
+    """``_rapidocr_compact_box_score`` + ``box_score_fast`` on the same values."""
+
+    def bounds(polygon: np.ndarray, height: int, width: int) -> tuple[int, int, int, int]:
+        xs = polygon[:, 0].tolist()
+        ys = polygon[:, 1].tolist()
+        return (
+            min(max(math.floor(min(xs)), 0), width - 1),
+            min(max(math.ceil(max(xs)), 0), width - 1),
+            min(max(math.floor(min(ys)), 0), height - 1),
+            min(max(math.ceil(max(ys)), 0), height - 1),
+        )
+
+    xmin, xmax, ymin, ymax = bounds(points, *probability_map.shape)
+    roi = _detector_probability_roi(probability_map, xmin, xmax, ymin, ymax)
+    polygon = points.copy()
+    polygon[:, 0] -= xmin
+    polygon[:, 1] -= ymin
+    xmin, xmax, ymin, ymax = bounds(polygon, *roi.shape)
+    mask = np.zeros((ymax - ymin + 1, xmax - xmin + 1), dtype=np.uint8)
+    # box_score_fast subtracts np.int32 bounds: a float64 difference stored as float32.
+    if xmin:
+        polygon[:, 0] = polygon[:, 0] - np.int32(xmin)
+    if ymin:
+        polygon[:, 1] = polygon[:, 1] - np.int32(ymin)
+    cv2.fillPoly(mask, polygon.reshape(1, -1, 2).astype(np.int32), 1)
+    return cv2.mean(roi[ymin : ymax + 1, xmin : xmax + 1], mask)[0]
+
+
+class _PinnedHostBufferPool:
+    """Reusable page-locked byte buffers for lease-time detector map copies.
+
+    A buffer belongs to exactly one detector batch from ``acquire`` until
+    ``release``, so concurrent detector threads never share storage and a later
+    batch can never overwrite maps that an earlier CPU phase is still reading.
+    """
+
+    def __init__(self, max_idle: int = 3) -> None:
+        self._lock = threading.Lock()
+        self._idle: list[Any] = []
+        self._max_idle = max_idle
+
+    def acquire(self, nbytes: int) -> Any:
+        with self._lock:
+            best: int | None = None
+            for index, buffer in enumerate(self._idle):
+                if buffer.numel() >= nbytes and (
+                    best is None or buffer.numel() < self._idle[best].numel()
+                ):
+                    best = index
+            if best is not None:
+                return self._idle.pop(best)
+        torch, _functional = _lazy_torch_runtime()
+        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+
+    def release(self, buffer: Any) -> None:
+        with self._lock:
+            self._idle.append(buffer)
+            while len(self._idle) > self._max_idle:
+                smallest = min(
+                    range(len(self._idle)), key=lambda i: self._idle[i].numel()
+                )
+                self._idle.pop(smallest)
+
+
+_DETECTOR_HOST_BUFFERS = _PinnedHostBufferPool()
+
+
+class _DetectorHostMaps:
+    """Host copies of one detector batch taken while the CUDA lease was held.
+
+    ``probabilities`` and ``masks`` alias a pooled pinned buffer. Consumers must
+    finish reading them (and copy anything they return) before ``release``.
+    """
+
+    __slots__ = ("probabilities", "masks", "_buffer", "_pool")
+
+    def __init__(
+        self,
+        probabilities: np.ndarray,
+        masks: np.ndarray,
+        buffer: Any = None,
+        pool: _PinnedHostBufferPool | None = None,
+    ) -> None:
+        self.probabilities = probabilities
+        self.masks = masks
+        self._buffer = buffer
+        self._pool = pool
+
+    def release(self) -> None:
+        buffer, self._buffer = self._buffer, None
+        if buffer is not None and self._pool is not None:
+            self._pool.release(buffer)
+
+
+def _compact_ort_detector_to_host(
     outputs: Sequence[Any],
     device_id: int,
     detector: Any,
-    original_shapes: Sequence[tuple[int, int]],
-) -> tuple[OCRCompactDetectionResult, ...]:
-    """Threshold on CUDA, then perform exact RapidOCR geometry/score processing."""
+    batch_size: int,
+    pool: _PinnedHostBufferPool | None = None,
+) -> _DetectorHostMaps:
+    """Threshold on CUDA and copy masks plus probabilities to host in one sync.
+
+    This is the only work done while the detector's output lease is held; the
+    CPU contour/score phase runs on the returned arrays after the lease is gone.
+    """
 
     probabilities = _adapt_ort_cuda_tensor(outputs, device_id)
     if probabilities.ndim != 4 or int(probabilities.shape[1]) != 1:
         raise _CudaOutputAdaptationUnsupported(
             "detector output must have shape [batch, 1, height, width]"
         )
-    if int(probabilities.shape[0]) != len(original_shapes):
+    if int(probabilities.shape[0]) != batch_size:
         raise ValueError("OCR detector returned a different batch size")
+    torch, _functional = _lazy_torch_runtime()
+    maps = probabilities[:, 0, :, :]
+    masks = (maps > detector.postprocess_op.thresh).to(dtype=torch.uint8)
+    pool = _DETECTOR_HOST_BUFFERS if pool is None else pool
+    map_bytes = maps.numel() * maps.element_size()
+    buffer = pool.acquire(map_bytes + masks.numel())
+    try:
+        host_probabilities = buffer[:map_bytes].view(maps.dtype).view(maps.shape)
+        host_masks = buffer[map_bytes : map_bytes + masks.numel()].view(masks.shape)
+        host_probabilities.copy_(maps, non_blocking=True)
+        host_masks.copy_(masks, non_blocking=True)
+        torch.cuda.current_stream(maps.device).synchronize()
+    except BaseException:
+        pool.release(buffer)
+        raise
+    return _DetectorHostMaps(
+        host_probabilities.numpy(), host_masks.numpy(), buffer, pool
+    )
+
+
+def _detector_results_from_host_maps(
+    host_maps: _DetectorHostMaps,
+    detector: Any,
+    original_shapes: Sequence[tuple[int, int]],
+) -> tuple[OCRCompactDetectionResult, ...]:
+    """Run exact RapidOCR geometry/score processing on host-resident maps."""
+
     postprocess = detector.postprocess_op
-    masks = _detector_masks_to_cpu(probabilities[:, 0, :, :], postprocess.thresh)
     results: list[OCRCompactDetectionResult] = []
     for batch_index, (src_h, src_w) in enumerate(original_shapes):
-        mask = masks[batch_index]
+        mask = host_maps.masks[batch_index]
         if postprocess.dilation_kernel is not None:
             mask = _lazy_cv2().dilate(mask, postprocess.dilation_kernel)
         boxes, scores = _rapidocr_boxes_from_compact_bitmap(
             postprocess,
-            probabilities[batch_index, 0],
+            host_maps.probabilities[batch_index],
             mask,
             src_w,
             src_h,
@@ -399,6 +578,46 @@ def _compact_ort_detector_predictions(
                 mask_shape=(int(mask.shape[0]), int(mask.shape[1])),
             )
         )
+    return tuple(results)
+
+
+def _compact_ort_detector_ccl(
+    outputs: Sequence[Any], device_id: int, detector: Any,
+    original_shapes: Sequence[tuple[int, int]],
+) -> tuple[OCRCompactDetectionResult, ...]:
+    """Experimental staged CUDA path: transfer only component records."""
+    from .ocr_torch_ccl import component_records
+
+    probabilities = _adapt_ort_cuda_tensor(outputs, device_id)
+    if probabilities.ndim != 4 or int(probabilities.shape[1]) != 1:
+        raise _CudaOutputAdaptationUnsupported("detector output must have shape [batch, 1, height, width]")
+    if int(probabilities.shape[0]) != len(original_shapes):
+        raise ValueError("OCR detector returned a different batch size")
+    postprocess = detector.postprocess_op
+    height, width = map(int, probabilities.shape[-2:])
+    results = []
+    for probability, (src_h, src_w) in zip(probabilities[:, 0], original_shapes):
+        records = component_records(
+            probability, postprocess.thresh, postprocess.box_thresh,
+            postprocess.min_size, postprocess.max_candidates,
+            postprocess.dilation_kernel,
+        ).cpu().numpy()
+        boxes, scores = [], []
+        for record in records:
+            points = record[:8].reshape(4, 2)
+            box, short_side = postprocess.get_mini_boxes(postprocess.unclip(points))
+            if short_side < postprocess.min_size + 2:
+                continue
+            box[:, 0] = np.clip(np.round(box[:, 0] / width * src_w), 0, src_w)
+            box[:, 1] = np.clip(np.round(box[:, 1] / height * src_h), 0, src_h)
+            boxes.append(box.astype(np.int32))
+            scores.append(float(record[8]))
+        boxes, scores = postprocess.filter_det_res(
+            np.asarray(boxes, dtype=np.int32), scores, src_h, src_w,
+        )
+        results.append(OCRCompactDetectionResult(
+            boxes=boxes, scores=tuple(scores), mask_shape=(height, width),
+        ))
     return tuple(results)
 
 
@@ -580,40 +799,24 @@ def _prepare_scheduled_recognition_tensor(
 
     prepared: list[Any | None] = [None] * len(crops)
     if mode == "torch_fused":
-        source_groups: dict[int, list[tuple[int, OCRRecognitionCrop, np.ndarray]]] = {}
-        for index, item in enumerate(crops):
-            source_tensor = getattr(item.source, "tensor", None)
-            if (
-                isinstance(source_tensor, torch.Tensor)
-                and item.box is not None
-                and source_tensor.device == target_device
-            ):
-                _, _, rotated_points = _recognition_crop_geometry(item.box)
-                source_groups.setdefault(id(source_tensor), []).append(
-                    (index, item, rotated_points)
-                )
-        for group in source_groups.values():
-            source = group[0][1].source
-            sampled = _torch_perspective_sample_batch(
-                source,
-                [entry[2] for entry in group],
-                content_widths=[entry[1].width for entry in group],
+        fused_indices = [
+            index
+            for index, item in enumerate(crops)
+            if isinstance(getattr(item.source, "tensor", None), torch.Tensor)
+            and item.box is not None
+            and item.source.tensor.device == target_device
+        ]
+        if fused_indices:
+            fused = _torch_fused_recognition_batch(
+                [crops[index] for index in fused_indices],
                 output_height=48,
                 output_width=bucket_width,
-            )
-            sampled = sampled.clamp(0, 255).mul(1.0 / 255.0).sub(0.5).div(0.5)
-            widths = torch.as_tensor(
-                [entry[1].width for entry in group],
-                dtype=torch.int64,
                 device=target_device,
             )
-            padding_mask = (
-                torch.arange(bucket_width, device=target_device)[None, None, None, :]
-                >= widths[:, None, None, None]
-            )
-            sampled.masked_fill_(padding_mask, 0.0)
-            for group_index, (crop_index, _, _) in enumerate(group):
-                prepared[crop_index] = sampled[group_index]
+            if len(fused_indices) == len(crops):
+                return fused if fused.is_cuda else fused.numpy()
+            for row, crop_index in enumerate(fused_indices):
+                prepared[crop_index] = fused[row]
 
     for index, item in enumerate(crops):
         if prepared[index] is not None:
@@ -755,71 +958,147 @@ def _torch_perspective_sample(
     return sampled
 
 
-def _torch_perspective_sample_batch(
-    source: OCRFrameTensor,
-    points: Sequence[np.ndarray],
+_RECOGNITION_HOMOGENEOUS_GRIDS: dict[tuple[str, int, int], Any] = {}
+
+
+def _recognition_homogeneous_grid(device: Any, height: int, width: int) -> Any:
+    """Return the cached read-only (x, y, 1) destination grid for one bucket."""
+
+    key = (str(device), height, width)
+    grid = _RECOGNITION_HOMOGENEOUS_GRIDS.get(key)
+    if grid is None:
+        torch, _ = _lazy_torch_runtime()
+        ys, xs = torch.meshgrid(
+            torch.arange(height, dtype=torch.float32, device=device),
+            torch.arange(width, dtype=torch.float32, device=device),
+            indexing="ij",
+        )
+        grid = torch.stack((xs, ys, torch.ones_like(xs)), dim=-1)
+        _RECOGNITION_HOMOGENEOUS_GRIDS[key] = grid
+    return grid
+
+
+def _torch_fused_recognition_batch(
+    crops: Sequence[OCRRecognitionCrop],
     *,
-    content_widths: Sequence[int],
     output_height: int,
     output_width: int,
+    device: Any,
 ) -> Any:
-    """Sample same-frame quadrilaterals with one source conversion and CUDA launch."""
+    """Sample, normalize and pad source-backed crops with batch-wide operations.
+
+    All per-crop metadata travels in one pinned, non-blocking upload so no
+    pageable copy synchronizes the shared stream. Only the full-frame float
+    conversion and ``grid_sample`` remain per source frame. Every arithmetic
+    operation matches per-crop sampling element for element.
+    """
 
     cv2 = _lazy_cv2()
     torch, functional = _lazy_torch_runtime()
 
-    if len(points) != len(content_widths):
-        raise ValueError("OCR perspective points and widths differ in length")
-    image = source.tensor
-    if not isinstance(image, torch.Tensor):
-        image = torch.as_tensor(image)
-    if image.ndim != 3 or image.shape[-1] != 3:
-        raise ValueError("OCR recognition source must be HWC with three channels")
+    # Sources sharing a frame shape are adjacent so grid normalization can run
+    # once per shape; crops are grouped by source for one grid_sample each.
+    shape_groups: dict[tuple[int, int], dict[int, list[int]]] = {}
+    sources: dict[int, OCRFrameTensor] = {}
+    for index, item in enumerate(crops):
+        image = item.source.tensor
+        if image.ndim != 3 or image.shape[-1] != 3:
+            raise ValueError("OCR recognition source must be HWC with three channels")
+        shape = (int(image.shape[0]), int(image.shape[1]))
+        shape_groups.setdefault(shape, {}).setdefault(id(image), []).append(index)
+        sources[id(image)] = item.source
 
-    transforms = []
-    for crop_points, content_width in zip(points, content_widths, strict=True):
+    count = len(crops)
+    order: list[int] = []
+    source_slices: list[tuple[OCRFrameTensor, int, int]] = []
+    shape_slices: list[tuple[tuple[int, int], int, int]] = []
+    for shape, groups in shape_groups.items():
+        shape_start = len(order)
+        for source_id, indices in groups.items():
+            source_slices.append((sources[source_id], len(order), len(order) + len(indices)))
+            order.extend(indices)
+        shape_slices.append((shape, shape_start, len(order)))
+
+    transforms = np.empty((count, 3, 3), dtype=np.float32)
+    for row, index in enumerate(order):
+        item = crops[index]
+        _, _, points = _recognition_crop_geometry(item.box)
         destination = np.asarray(
             [
                 [0.0, 0.0],
-                [float(content_width), 0.0],
-                [float(content_width), float(output_height)],
+                [float(item.width), 0.0],
+                [float(item.width), float(output_height)],
                 [0.0, float(output_height)],
             ],
             dtype=np.float32,
         )
-        transforms.append(
-            cv2.getPerspectiveTransform(destination, crop_points.astype(np.float32))
+        # grid_sample requires destination -> source coordinates.
+        transforms[row] = cv2.getPerspectiveTransform(destination, points.astype(np.float32))
+    # One index_select restores caller order and converts RGB rows to BGR.
+    gather = np.empty((count, 3), dtype=np.int64)
+    channels = np.arange(3, dtype=np.int64)
+    for row, index in enumerate(order):
+        rgb = crops[index].source.channel_order == "rgb"
+        gather[index] = row * 3 + (channels[::-1] if rgb else channels)
+    widths = np.asarray([item.width for item in crops], dtype=np.int64)
+    padding = np.arange(output_width, dtype=np.int64)[None, :] >= widths[:, None]
+
+    gather_offset = -(-transforms.nbytes // 8) * 8
+    padding_offset = gather_offset + gather.nbytes
+    packed_host = np.zeros(padding_offset + padding.nbytes, dtype=np.uint8)
+    packed_host[: transforms.nbytes] = transforms.reshape(-1).view(np.uint8)
+    packed_host[gather_offset:padding_offset] = gather.reshape(-1).view(np.uint8)
+    packed_host[padding_offset:] = padding.reshape(-1).view(np.uint8)
+    packed = torch.from_numpy(packed_host)
+    if torch.device(device).type == "cuda":
+        packed = packed.pin_memory().to(device, non_blocking=True)
+    transform_tensor = packed[: transforms.nbytes].view(torch.float32).view(count, 3, 3)
+    gather_tensor = packed[gather_offset:padding_offset].view(torch.int64)
+    padding_mask = packed[padding_offset:].view(torch.bool).view(count, 1, 1, output_width)
+
+    homogeneous = _recognition_homogeneous_grid(device, output_height, output_width)
+    if transform_tensor.is_cuda:
+        mapped = torch.einsum("hwc,nkc->nhwk", homogeneous, transform_tensor)
+    else:
+        # CPU BLAS rounding varies with batch size; keep per-source shapes.
+        mapped = torch.cat(
+            [
+                torch.einsum("hwc,nkc->nhwk", homogeneous, transform_tensor[start:stop])
+                for _, start, stop in source_slices
+            ]
         )
-    transform_tensor = torch.as_tensor(
-        np.stack(transforms),
-        dtype=torch.float32,
-        device=image.device,
-    )
-    ys, xs = torch.meshgrid(
-        torch.arange(output_height, dtype=torch.float32, device=image.device),
-        torch.arange(output_width, dtype=torch.float32, device=image.device),
-        indexing="ij",
-    )
-    homogeneous = torch.stack((xs, ys, torch.ones_like(xs)), dim=-1)
-    mapped = torch.einsum("hwc,nkc->nhwk", homogeneous, transform_tensor)
-    denominator = mapped[..., 2].clamp_min(1e-8)
-    source_x = mapped[..., 0] / denominator
-    source_y = mapped[..., 1] / denominator
-    height, width = int(image.shape[0]), int(image.shape[1])
-    normalized_x = source_x.mul(2.0 / max(width - 1, 1)).sub(1.0)
-    normalized_y = source_y.mul(2.0 / max(height - 1, 1)).sub(1.0)
-    grid = torch.stack((normalized_x, normalized_y), dim=-1)
-    nchw = image.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
-    sampled = functional.grid_sample(
-        nchw.expand(len(points), -1, -1, -1),
-        grid,
-        mode="bicubic",
-        padding_mode="border",
-        align_corners=True,
-    )
-    if source.channel_order == "rgb":
-        sampled = sampled.flip(1)
-    return sampled
+    grids = []
+    for (height, width), start, stop in shape_slices:
+        shape_mapped = mapped[start:stop]
+        denominator = shape_mapped[..., 2].clamp_min(1e-8)
+        source_x = shape_mapped[..., 0] / denominator
+        source_y = shape_mapped[..., 1] / denominator
+        normalized_x = source_x.mul(2.0 / max(width - 1, 1)).sub(1.0)
+        normalized_y = source_y.mul(2.0 / max(height - 1, 1)).sub(1.0)
+        grids.append(torch.stack((normalized_x, normalized_y), dim=-1))
+    grid = grids[0] if len(grids) == 1 else torch.cat(grids)
+
+    samples = []
+    for source, start, stop in source_slices:
+        nchw = source.tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+        samples.append(
+            functional.grid_sample(
+                nchw.expand(stop - start, -1, -1, -1),
+                grid[start:stop],
+                mode="bicubic",
+                padding_mode="border",
+                align_corners=True,
+            )
+        )
+    sampled = samples[0] if len(samples) == 1 else torch.cat(samples)
+    batch = sampled.reshape(count * 3, output_height, output_width).index_select(
+        0, gather_tensor
+    ).view(count, 3, output_height, output_width)
+    # OpenCV's uint8 perspective result saturates cubic overshoot before
+    # the subsequent normalization. Match that observable boundary.
+    batch.clamp_(0, 255).mul_(1.0 / 255.0).sub_(0.5).div_(0.5)
+    batch.masked_fill_(padding_mask, 0.0)
+    return batch
 
 
 def _rounded_resize_shape(height: int, width: int, ratio: float) -> tuple[int, int]:
@@ -1394,6 +1673,11 @@ class OnDemandOCREngine:
         ).assemble_ocr_batch(recognized)
 
     @property
+    def config(self) -> OCRBackendConfig:
+        """Expose the selected backend policy without constructing sessions."""
+        return self._base_config
+
+    @property
     def classification_enabled(self) -> bool:
         """Report whether ``classify_crops`` would do any work.
 
@@ -1807,20 +2091,49 @@ class RapidOCREngine:
                                 tensor,
                                 wait_for_output_lease=True,
                             )
-                        with profile_span(
-                            getattr(self, "_profiler", None),
-                            "model",
-                            "model.ocr.detector.output_compact",
-                            {"batch_size": len(group.frame_indices)},
-                        ):
-                            predictions = lease.compact(
-                                lambda outputs, device_id: _compact_ort_detector_predictions(
-                                    outputs,
-                                    device_id,
-                                    detector,
-                                    original_shapes,
+                        if self.config.det_postprocess == "torch_ccl":
+                            with profile_span(
+                                getattr(self, "_profiler", None), "model",
+                                "model.ocr.detector.output_compact",
+                                {"batch_size": len(group.frame_indices),
+                                 "postprocess": "torch_ccl"},
+                            ):
+                                predictions = lease.compact(
+                                    lambda outputs, device_id: _compact_ort_detector_ccl(
+                                        outputs, device_id, detector, original_shapes,
+                                    )
                                 )
-                            )
+                        else:
+                            with profile_span(
+                                getattr(self, "_profiler", None),
+                                "model",
+                                "model.ocr.detector.output_compact",
+                                {"batch_size": len(group.frame_indices)},
+                            ):
+                                # Only thresholding and one host transfer run under
+                                # the lease; contours and scoring follow its release.
+                                host_maps = lease.compact(
+                                    lambda outputs, device_id: _compact_ort_detector_to_host(
+                                        outputs,
+                                        device_id,
+                                        detector,
+                                        len(original_shapes),
+                                    )
+                                )
+                            try:
+                                with profile_span(
+                                    getattr(self, "_profiler", None),
+                                    "model",
+                                    "model.ocr.detector.boxes_cpu",
+                                    {"batch_size": len(group.frame_indices)},
+                                ):
+                                    predictions = _detector_results_from_host_maps(
+                                        host_maps,
+                                        detector,
+                                        original_shapes,
+                                    )
+                            finally:
+                                host_maps.release()
                     except _CudaOutputAdaptationUnsupported:
                         # Unsupported ORT/DLPack adapters rerun through the
                         # established full-map CPU output path. The failed lease

@@ -30,9 +30,12 @@ from kronos_analyzer.ocr_engine import (  # noqa: E402
     OCRRun,
     OCRFrameTensor,
     RapidOCREngine,
+    _DetectorHostMaps,
+    _PinnedHostBufferPool,
     _bind_rapidocr_ort_sessions,
     _build_detector_tensor_groups,
     _detector_masks_to_cpu,
+    _detector_results_from_host_maps,
     _torch_detector_tensor,
     _ort_runtime_config_from_ocr,
     _normalize_box,
@@ -116,6 +119,112 @@ class OCREngineTests(unittest.TestCase):
                 np.testing.assert_array_equal(boxes, expected_boxes)
                 np.testing.assert_array_equal(np.asarray(scores), np.asarray(expected_scores))
 
+    def test_compact_boxes_are_bitwise_rapidocr_on_random_maps(self) -> None:
+        import cv2
+        from rapidocr.ch_ppocr_det.utils import DBPostProcess
+
+        rng = np.random.default_rng(4242)
+        compared = 0
+        for trial in range(48):
+            height, width = ((96, 160), (160, 288), (241, 383))[trial % 3]
+            probability = rng.uniform(0.0, 0.25, size=(height, width)).astype(np.float32)
+            for _ in range(int(rng.integers(0, 30))):
+                # Rotated blobs, some cut by the map border or holed.
+                center = (int(rng.integers(-10, width + 10)), int(rng.integers(-10, height + 10)))
+                axes = (int(rng.integers(1, 60)), int(rng.integers(1, 14)))
+                angle = float(rng.uniform(0, 180))
+                cv2.ellipse(probability, center, axes, angle, 0, 360, float(rng.uniform(0.25, 1.0)), -1)
+                if rng.random() < 0.2:
+                    inner = (max(1, axes[0] // 3), max(1, axes[1] // 3))
+                    cv2.ellipse(probability, center, inner, angle, 0, 360, 0.05, -1)
+            for score_mode in ("fast", "slow"):
+                postprocess = DBPostProcess(
+                    thresh=0.3,
+                    box_thresh=float(rng.choice([0.3, 0.5, 0.7])),
+                    unclip_ratio=float(rng.choice([1.5, 1.6, 2.0])),
+                    score_mode=score_mode,
+                    use_dilation=bool(trial % 2),
+                )
+                mask = _detector_masks_to_cpu(probability, postprocess.thresh)
+                if postprocess.dilation_kernel is not None:
+                    mask = cv2.dilate(mask, postprocess.dilation_kernel)
+                dest_width, dest_height = ((width, height), (width * 2, height * 2), (width - 8, height - 5))[trial % 3]
+                expected = postprocess.boxes_from_bitmap(probability, mask, dest_width, dest_height)
+                actual = _rapidocr_boxes_from_compact_bitmap(
+                    postprocess, probability, mask, dest_width, dest_height
+                )
+                self.assertEqual(actual[0].dtype, expected[0].dtype)
+                np.testing.assert_array_equal(actual[0], expected[0])
+                self.assertEqual(actual[1], expected[1])
+                compared += len(expected[1])
+        self.assertGreater(compared, 200)
+
+    def test_host_map_detector_results_match_rapidocr_for_batches(self) -> None:
+        from rapidocr.ch_ppocr_det.utils import DBPostProcess
+
+        rng = np.random.default_rng(2026)
+        maps = rng.uniform(0.0, 0.18, size=(3, 72, 96)).astype(np.float32)
+        maps[0, 8:24, 7:42] = 0.82
+        maps[1, 39:61, 51:89] = 0.67
+        maps[2, 10:20, 10:30] = 0.9
+        maps[2, 40:55, 60:90] = 0.55
+        shapes = [(144, 192), (144, 192), (216, 288)]
+
+        for score_mode in ("fast", "slow"):
+            for use_dilation in (False, True):
+                postprocess = DBPostProcess(
+                    thresh=0.3,
+                    box_thresh=0.5,
+                    max_candidates=1000,
+                    unclip_ratio=1.6,
+                    score_mode=score_mode,
+                    use_dilation=use_dilation,
+                )
+                masks = (maps > postprocess.thresh).astype(np.uint8)
+                host_maps = _DetectorHostMaps(maps, masks)
+
+                results = _detector_results_from_host_maps(
+                    host_maps, SimpleNamespace(postprocess_op=postprocess), shapes
+                )
+
+                self.assertEqual(len(results), 3)
+                for index, result in enumerate(results):
+                    expected_boxes, expected_scores = postprocess(
+                        maps[index][None, None], shapes[index]
+                    )
+                    np.testing.assert_array_equal(result.boxes, expected_boxes)
+                    self.assertEqual(result.scores, tuple(expected_scores))
+                    self.assertEqual(result.mask_shape, (72, 96))
+
+    def test_pinned_host_buffer_pool_never_shares_an_acquired_buffer(self) -> None:
+        class FakeBuffer:
+            def __init__(self, size: int) -> None:
+                self.size = size
+
+            def numel(self) -> int:
+                return self.size
+
+        pool = _PinnedHostBufferPool(max_idle=2)
+        small, medium, large = FakeBuffer(10), FakeBuffer(20), FakeBuffer(40)
+        for buffer in (large, small, medium):
+            pool.release(buffer)
+
+        # The smallest idle buffer is dropped when the pool overflows.
+        first = pool.acquire(15)
+        second = pool.acquire(15)
+
+        self.assertIs(first, medium)
+        self.assertIs(second, large)
+        host_maps = _DetectorHostMaps(
+            np.zeros((1, 1, 1), dtype=np.float32),
+            np.zeros((1, 1, 1), dtype=np.uint8),
+            first,
+            pool,
+        )
+        host_maps.release()
+        host_maps.release()
+        self.assertIs(pool.acquire(15), medium)
+
     def test_detector_cuda_fallback_releases_lease_and_preserves_frame_order(self) -> None:
         class FakeCudaTensor:
             is_cuda = True
@@ -154,7 +263,7 @@ class OCREngineTests(unittest.TestCase):
         )
 
         with patch(
-            "kronos_analyzer.ocr_engine._compact_ort_detector_predictions",
+            "kronos_analyzer.ocr_engine._compact_ort_detector_to_host",
             side_effect=Exception,
         ) as compact:
             from kronos_analyzer.ocr_engine import _CudaOutputAdaptationUnsupported
@@ -281,6 +390,92 @@ class OCREngineTests(unittest.TestCase):
         )
 
         np.testing.assert_allclose(combined, individual, rtol=0.0, atol=1e-6)
+
+    def test_fused_multi_source_batch_matches_per_source_batches(self) -> None:
+        import torch
+
+        values = torch.arange(96 * 160 * 3, dtype=torch.int64).reshape(96, 160, 3)
+        rgb_frame = ((values * 7) % 256).to(dtype=torch.uint8)
+        bgr_frame = ((values * 13) % 256).to(dtype=torch.uint8)
+        small_frame = ((values[:64, :120] * 5) % 256).to(dtype=torch.uint8)
+        rgb = OCRFrameTensor(rgb_frame, "rgb")
+        bgr = OCRFrameTensor(bgr_frame, "bgr")
+        small = OCRFrameTensor(small_frame, "bgr")
+
+        def item(source, box, width):
+            return OCRRecognitionCrop(
+                crop=np.empty((24, 72, 3), dtype=np.uint8),
+                source=source,
+                box=np.asarray(box, dtype=np.float32),
+                width=width,
+                aspect_ratio=width / 48.0,
+            )
+
+        rgb_items = [
+            item(rgb, [[8, 10], [78, 12], [76, 35], [6, 33]], 144),
+            # Tall box: exercises the rotated-corner path.
+            item(rgb, [[100, 5], [118, 5], [119, 90], [101, 90]], 60),
+        ]
+        bgr_items = [
+            item(bgr, [[42, 48], [142, 46], [144, 76], [44, 78]], 160),
+            item(bgr, [[-3, 70], [50, 70], [50, 99], [-3, 99]], 88),
+        ]
+        small_items = [item(small, [[10, 10], [110, 12], [108, 40], [9, 38]], 200)]
+        fallback = OCRRecognitionCrop(
+            crop=np.full((20, 60, 3), 200, dtype=np.uint8),
+            source=None,
+            box=None,
+            width=144,
+            aspect_ratio=3.0,
+        )
+        interleaved = [
+            rgb_items[0],
+            bgr_items[0],
+            small_items[0],
+            fallback,
+            rgb_items[1],
+            bgr_items[1],
+        ]
+
+        combined = _prepare_scheduled_recognition_tensor(
+            interleaved, 320, mode="torch_fused"
+        )
+        per_source = {
+            id(group[0]): _prepare_scheduled_recognition_tensor(
+                group, 320, mode="torch_fused"
+            )
+            for group in (rgb_items, bgr_items, small_items, [fallback])
+        }
+        expected = np.stack(
+            [
+                per_source[id(rgb_items[0])][0],
+                per_source[id(bgr_items[0])][0],
+                per_source[id(small_items[0])][0],
+                per_source[id(fallback)][0],
+                per_source[id(rgb_items[0])][1],
+                per_source[id(bgr_items[0])][1],
+            ]
+        )
+        np.testing.assert_array_equal(combined, expected)
+        for row, crop in enumerate(interleaved):
+            np.testing.assert_array_equal(combined[row, :, :, crop.width :], 0.0)
+
+        as_bgr = OCRFrameTensor(rgb_frame.flip(-1).contiguous(), "bgr")
+        reordered = _prepare_scheduled_recognition_tensor(
+            [
+                OCRRecognitionCrop(
+                    crop=entry.crop,
+                    source=as_bgr,
+                    box=entry.box,
+                    width=entry.width,
+                    aspect_ratio=entry.aspect_ratio,
+                )
+                for entry in rgb_items
+            ],
+            320,
+            mode="torch_fused",
+        )
+        np.testing.assert_array_equal(reordered, per_source[id(rgb_items[0])])
 
     def test_recognition_tensorrt_profile_tracks_configured_scheduler_batch(self) -> None:
         session = SimpleNamespace(

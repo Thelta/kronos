@@ -42,7 +42,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 
-DEFAULT_VIDEO = Path(r"D:\projects\kronos\samples\videos\raid_02.webm")
+DEFAULT_VIDEO = Path(__file__).resolve().parents[1] / "samples" / "videos" / "raid_02.webm"
 
 
 @dataclass(frozen=True)
