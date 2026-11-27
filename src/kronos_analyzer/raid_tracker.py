@@ -208,7 +208,8 @@ class RaidTracker:
                 try:
                     result.cost_gauge_raw, evidence = self.cost_gauge_tracker.read(
                         image_array, dump, video_time_ms=video_time_ms,
-                        timer_ms=parse_raid_timer_ms(result.timer))
+                        timer_ms=parse_raid_timer_ms(result.timer),
+                        badge_present=result.cost is not None)
                 except Exception as exc:
                     logger.warning("Experimental gauge reading failed: %s", exc)
                     evidence = {"accepted": False, "issue": "gauge_error", "detail": str(exc)}

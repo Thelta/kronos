@@ -22,6 +22,9 @@ def test_inspected_s89_use_sequences(case):
             detection_index=skill["detection_index"], box_xyxy=tuple(skill["box_xyxy"]),
             yolo_confidence=1, class_id=0, class_name="card", empty_probability=float(skill["empty_flag"]),
             empty_flag=skill["empty_flag"], skill_card_id=skill["skill_card_id"],
+            native_state="empty" if skill["empty_flag"] else "normal",
+            state_probabilities=(0., 0., 0., 0., 1.) if skill["empty_flag"] else (1., 0., 0., 0., 0.),
+            copy_probability=0., copy_flag=False,
             character_id=skill["character_id"], similarity=1, similarity_margin=1, x_slot=skill["x_slot"],
         ) for skill in raw["skills"]]
         rows.append(SceneObservation(
@@ -41,8 +44,10 @@ def test_inspected_s89_use_sequences(case):
         assert len(matching) == 1
         assert matching[0].cost_evidence == expected["cost_evidence"]
         if expected["video_time_ms"] in (69600, 141400, 304000):
-            assert matching[0].cost_before == (4 if expected["video_time_ms"] == 304000 else 3)
-            assert matching[0].cost_after == 0
+            # Since v7 the spend is measured on the gauge (fractional) where it is
+            # readable, instead of on whole badge numbers, so compare whole parts.
+            assert int(matching[0].cost_before) == (4 if expected["video_time_ms"] == 304000 else 3)
+            assert matching[0].cost_after < 1
     if case.get("case_id") == "6wAdicaJYZs-285000":
         assert not any(use.skill_card_id == "Skill_Portrait_CH0337" for use in result.uses)
     if case["video_id"] == "rbqzD0dlsLU":

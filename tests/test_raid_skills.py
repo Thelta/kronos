@@ -81,6 +81,8 @@ class FakeSkillLayer:
         return SimpleNamespace(
             embeddings=np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
             empty_probabilities=np.array([0.8, 0.1], dtype=np.float32),
+            state_probabilities=np.array([[0.05, 0.05, 0.05, 0.05, 0.8], [0.6, 0.1, 0.1, 0.1, 0.1]], dtype=np.float32),
+            native_states=("empty", "normal"), copy_probabilities=np.array([0.9, 0.8], dtype=np.float32),
         )
 
 
@@ -304,6 +306,9 @@ class RaidSkillTests(unittest.TestCase):
             embeddings = connection.execute(
                 "SELECT embedding FROM skill_detections ORDER BY detection_index"
             ).fetchall()
+            card_lumas = connection.execute(
+                "SELECT card_luma FROM skill_detections ORDER BY detection_index"
+            ).fetchall()
             connection.close()
             lifecycle = (
                 output_path.parent / f".{output_path.name}.lifecycle.jsonl"
@@ -314,8 +319,11 @@ class RaidSkillTests(unittest.TestCase):
         self.assertEqual(events[0].ocr_lines[0]["text"], "BATTLE BOSS")
         self.assertEqual(events[0].scene_diagnostics["fields"][0]["name"], "timer")
         self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1].native_state, "normal")
+        self.assertTrue(rows[1].copy_flag)
         self.assertTrue(rows[1].selected)
         np.testing.assert_allclose(embeddings[0][0], [1.0, 0.0])
+        self.assertEqual(card_lumas, [(0.0,), (0.0,)])
         self.assertIn('"phase": "connection_close_started"', lifecycle)
         self.assertIn('"phase": "connection_close_completed"', lifecycle)
         self.assertIn('"phase": "artifact_promoted"', lifecycle)
@@ -349,12 +357,13 @@ class RaidSkillTests(unittest.TestCase):
                 top = 752.0 if slot == raised_slot else 787.0
                 skills.append(
                     RaidSkillResult(
+                        native_state="normal", state_probabilities=(0.6, 0.1, 0.1, 0.1, 0.1), copy_probability=0.0, copy_flag=False,
                         detection_index=slot,
                         box_xyxy=(center_x - 75.0, top, center_x + 75.0, top + 131.0),
                         yolo_confidence=0.98,
                         class_id=0,
                         class_name="portrait",
-                        empty_probability=0.0,
+                        empty_probability=0.1,
                         empty_flag=False,
                         skill_card_id=f"Skill_{slot}",
                         character_id=None,
@@ -420,12 +429,13 @@ class RaidSkillTests(unittest.TestCase):
             for center_x in (100.0, 200.0, 300.0):
                 skills.append(
                     RaidSkillResult(
+                        native_state="normal", state_probabilities=(0.6, 0.1, 0.1, 0.1, 0.1), copy_probability=0.0, copy_flag=False,
                         detection_index=detection_index,
                         box_xyxy=(center_x - 50.0, y, center_x + 50.0, y + 80.0),
                         yolo_confidence=0.9,
                         class_id=0,
                         class_name="portrait",
-                        empty_probability=0.01,
+                        empty_probability=0.1,
                         empty_flag=False,
                         skill_card_id=f"Skill_{center_x}",
                         character_id=None,
@@ -437,12 +447,13 @@ class RaidSkillTests(unittest.TestCase):
             if frame_index == 1:
                 skills.append(
                     RaidSkillResult(
+                        native_state="normal", state_probabilities=(0.6, 0.1, 0.1, 0.1, 0.1), copy_probability=0.0, copy_flag=False,
                         detection_index=detection_index,
                         box_xyxy=(270.0, 0.0, 370.0, 80.0),
                         yolo_confidence=0.99,
                         class_id=0,
                         class_name="portrait",
-                        empty_probability=0.01,
+                        empty_probability=0.1,
                         empty_flag=False,
                         skill_card_id="Skill_Stray",
                         character_id=None,
@@ -546,7 +557,7 @@ class RaidSkillTests(unittest.TestCase):
             detector,
             layer,
             FakeRecognizer(layer),
-            RaidSkillConfig(empty_probability_threshold=0.5),
+            RaidSkillConfig(copy_probability_threshold=0.5),
         )
 
         with self.assertLogs("kronos_analyzer.raid_skills", level="INFO") as captured:
@@ -572,6 +583,30 @@ class RaidSkillTests(unittest.TestCase):
         self.assertIn("yolo_ms=", timing_log)
         self.assertIn("embedding_ms=", timing_log)
         self.assertIn("recognition_ms=", timing_log)
+
+    def test_card_luma_is_the_brightness_of_each_detected_card(self) -> None:
+        # While a card is held to target, every other card is dimmed: the held
+        # card is the bright one. Here the right card is bright, the left dark.
+        image = np.zeros((120, 220, 3), dtype=np.uint8)
+        image[30:65, 160:190] = 200
+
+        class BatchDetector(FakeDetector):
+            def predict_batch(self, images, profile_args=None):
+                return [self.predict(item) for item in images]
+
+        class BatchSkillLayer(FakeSkillLayer):
+            def predict_batch(self, images, profile_args=None):
+                return super().predict_batch(images)
+
+        layer = BatchSkillLayer()
+        analyzer = RaidSkillAnalyzer(BatchDetector(), layer, FakeRecognizer(layer))
+        single = analyzer.analyze_frame(image, (100, 10, 200, 100))
+        prepared = analyzer.prepare_frame(image, (100, 10, 200, 100))
+        batched = analyzer.recognize_detected_frames(analyzer.detect_prepared_frames([prepared]))[0]
+
+        for detections in (single, batched):
+            self.assertAlmostEqual(detections[0].result.card_luma, 0.0)
+            self.assertAlmostEqual(detections[1].result.card_luma, 200.0, places=3)
 
     def test_sidecar_persists_every_detection_and_metadata(self) -> None:
         detector = FakeDetector()
@@ -682,7 +717,7 @@ class RaidSkillTests(unittest.TestCase):
             finally:
                 database.close()
 
-        self.assertEqual(metadata[:3], (3, 2, 2))
+        self.assertEqual(metadata[:3], (4, 2, 2))
         self.assertEqual(json.loads(metadata[3])["top_k"], 5)
         self.assertEqual(json.loads(metadata[3])["yolo_roi_canvas_scale"], 1.5)
         self.assertEqual(metadata[4], 1)
@@ -700,7 +735,7 @@ class RaidSkillTests(unittest.TestCase):
         self.assertEqual(rows[1][11], True)
         self.assertAlmostEqual(rows[1][12], 0.25)
 
-        self.assertEqual(viewer_metadata.schema_version, 3)
+        self.assertEqual(viewer_metadata.schema_version, 4)
         self.assertEqual(viewer_metadata.selected_detection_count, 1)
         self.assertEqual(viewer_metadata.selected_x_centers, (175.0,))
         self.assertEqual(len(viewer_frames), 1)
@@ -708,6 +743,12 @@ class RaidSkillTests(unittest.TestCase):
         self.assertFalse(viewer_rows[0].selected)
         self.assertIsNone(viewer_rows[0].similarity)
         self.assertEqual(viewer_rows[1].x_slot, 0)
+        self.assertEqual(viewer_rows[0].native_state, "empty")
+        self.assertFalse(viewer_rows[0].copy_flag)
+        self.assertEqual(viewer_rows[1].native_state, "normal")
+        self.assertTrue(viewer_rows[1].copy_flag)
+        self.assertAlmostEqual(viewer_rows[1].copy_probability, .8)
+        np.testing.assert_allclose(viewer_rows[1].state_probabilities, [.6,.1,.1,.1,.1])
         self.assertTrue(viewer_rows[1].raised_flag)
         self.assertEqual(viewer_rows[1].top_matches[0].skill_card_id, "Skill_Right")
         self.assertEqual(viewer_rows[1].top_matches[0].character_id, "Character_Right")
@@ -762,17 +803,9 @@ class RaidSkillTests(unittest.TestCase):
             )
             connection.close()
 
-            database = SkillEmbeddingDatabase(path)
-            try:
-                metadata = database.metadata()
-                detection = database.detections(1)[0]
-            finally:
-                database.close()
+            with self.assertRaisesRegex(ValueError, "Regenerate analysis"):
+                SkillEmbeddingDatabase(path)
 
-        self.assertEqual(metadata.schema_version, 1)
-        self.assertEqual(metadata.selected_detection_count, 1)
-        self.assertTrue(detection.selected)
-        self.assertIsNone(detection.x_slot)
 
 
 if __name__ == "__main__":

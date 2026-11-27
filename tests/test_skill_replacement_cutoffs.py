@@ -16,15 +16,17 @@ from kronos_analyzer.cost_correction import ResolvedCostPoint
 
 
 
-def observation(index, timer_ms, card="A", raised=False, cost=None):
+def observation(index, timer_ms, card="A", raised=False, cost=None, second="B"):
     timer = "" if timer_ms is None else f"{timer_ms // 60000:02}:{timer_ms // 1000 % 60:02}.{timer_ms % 1000:03}"
     skills = []
-    for slot, identity in enumerate((card, "B", "C")):
+    for slot, identity in enumerate((card, second, "C")):
         top = 70 if raised and slot == 0 else 100
         skills.append(RaidSkillResult(
             slot, (slot * 100, top, slot * 100 + 80, top + 100),
             .9, 0, "card", 0, False, identity, identity, .9, .2,
             x_slot=slot,
+            native_state="normal", state_probabilities=(1., 0., 0., 0., 0.),
+            copy_probability=0., copy_flag=False,
         ))
     return SceneObservation(index * 12, index * 200, "raid", raid=RaidResult(
         None, None, timer, cost=cost, skills=skills,
@@ -64,8 +66,10 @@ class PositionProximityTests(unittest.TestCase):
         rows = [observation(i, 120000, "A" if i < 12 else "D", raised=i == 1) for i in range(15)]
         self.assertEqual(len(self.result(rows).uses), 1)
 
-    def test_cost_supported_replacement_has_no_horizon(self):
-        rows = [observation(i, 120000 - i * 200, "A" if i < 30 else "D", raised=i == 1)
+    def test_stateful_card_may_pay_and_stay(self):
+        # Rio's card stays 2-4 s after her EX until it becomes the copy (and
+        # Aris/Toki stay up to 45 s on 6wAdicaJYZs): the spend is hers in place.
+        rows = [observation(i, 120000 - i * 200, "Skill_Portrait_CH0158" if i < 30 else "D", raised=i == 1)
                 for i in range(33)]
         points = [ResolvedCostPoint(row.frame_index, row.video_time_ms, row.video_time_ms,
                                    value, None, value, "gauge", "ok", True)
@@ -74,6 +78,32 @@ class PositionProximityTests(unittest.TestCase):
         self.assertEqual(len(result.uses), 1)
         self.assertEqual(result.uses[0].video_time_ms, 400)
         self.assertTrue(result.uses[0].cost_evidence)
+
+    def test_normal_card_put_back_does_not_pay(self):
+        # hlRVktpP7mc team 9: CH0258 was held over CH0188's spend at 14:50.6,
+        # put back, and only played at 15:12.1. A is held over B's spend, stays
+        # 6.6 s, then is played; B leaves at its spend without a raise.
+        rows = [observation(i, 120000 - i * 200, "A" if i < 35 else "D", raised=i in (1, 34),
+                            second="B" if i < 3 else "E")
+                for i in range(40)]
+        costs = [9, 9] + [7] * 33 + [4] * 5
+        points = [ResolvedCostPoint(row.frame_index, row.video_time_ms, row.video_time_ms,
+                                   value, None, value, "gauge", "ok", True)
+                  for row, value in zip(rows, costs)]
+        result = _infer_team_detailed(rows, 1, 1, SkillCardUseInferenceConfig(), points)
+        self.assertEqual([(use.skill_card_id, use.video_time_ms) for use in result.uses],
+                         [("B", 400), ("A", 7000)])
+        first = result.diagnostics[0]["deductions"][0]
+        self.assertEqual(len(first["stayed_transition_ids"]), 1)
+
+    def test_normal_card_that_stays_gets_no_spend(self):
+        rows = [observation(i, 120000 - i * 200, "A" if i < 30 else "D", raised=i == 1)
+                for i in range(33)]
+        points = [ResolvedCostPoint(row.frame_index, row.video_time_ms, row.video_time_ms,
+                                   value, None, value, "gauge", "ok", True)
+                  for row, value in zip(rows, [5, 5, 1] + [1] * 30)]
+        result = _infer_team_detailed(rows, 1, 1, SkillCardUseInferenceConfig(), points)
+        self.assertFalse(any(use.cost_evidence for use in result.uses))
 
     def test_configurable_position_threshold(self):
         self.assertEqual(len(self.result(self.rows(1400), position_only_proximity_ms=1500).uses), 1)

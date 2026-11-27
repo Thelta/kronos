@@ -13,6 +13,8 @@ from .inference_layers import (
     SkillArcFaceLayer,
     YOLOModelConfig,
     YOLOModelLayer,
+    static_image_batch_profile,
+    yolo_batch_profile,
 )
 from .ort_runtime import OrtRuntimeConfig
 from .pipeline_profiler import PipelineProfiler, profile_span
@@ -276,6 +278,9 @@ class RaidSkillAnalyzer:
 
         embedding_parts: list[Any] = []
         probability_parts: list[Any] = []
+        state_parts: list[Any] = []
+        native_states: list[str] = []
+        copy_parts: list[Any] = []
         crops = [crop for _, crop in all_cards]
         for chunk_index, start in enumerate(range(0, len(crops), card_batch_size)):
             chunk = crops[start : start + card_batch_size]
@@ -288,11 +293,16 @@ class RaidSkillAnalyzer:
             )
             embedding_parts.append(output.embeddings)
             probability_parts.append(output.empty_probabilities)
+            state_parts.append(output.state_probabilities)
+            native_states.extend(output.native_states)
+            copy_parts.append(output.copy_probabilities)
         with profile_span(self._profiler, "model", "model.skill.arcface.output_concat", {"card_count": len(crops)}):
             embeddings = np.concatenate(embedding_parts, axis=0)
             empty_probabilities = np.concatenate(probability_parts, axis=0)
+            state_probabilities = np.concatenate(state_parts, axis=0)
+            copy_probabilities = np.concatenate(copy_parts, axis=0)
         with profile_span(self._profiler, "model", "model.skill.arcface.empty_filter", {"card_count": len(crops)}):
-            empty_flags = [float(probability) >= self.config.empty_probability_threshold for probability in empty_probabilities]
+            empty_flags = [state == "empty" for state in native_states]
             nonempty_indices = [index for index, empty_flag in enumerate(empty_flags) if not empty_flag]
         recognition_by_index: dict[int, Any] = {}
         if nonempty_indices:
@@ -306,7 +316,7 @@ class RaidSkillAnalyzer:
          for frame in frames:
             left, top, _, _ = frame.prepared.roi_xyxy
             frame_results: list[RaidSkillFrameDetection] = []
-            for detection_index, (detection, _) in enumerate(frame.cards):
+            for detection_index, (detection, crop) in enumerate(frame.cards):
                 embedding = embeddings[global_index]
                 probability = float(empty_probabilities[global_index])
                 empty_flag = empty_flags[global_index]
@@ -324,6 +334,11 @@ class RaidSkillAnalyzer:
                     class_name=detection.class_name,
                     empty_probability=probability,
                     empty_flag=empty_flag,
+                    native_state=native_states[global_index],
+                    state_probabilities=tuple(float(v) for v in state_probabilities[global_index]),
+                    copy_probability=float(copy_probabilities[global_index]),
+                    copy_flag=bool(copy_probabilities[global_index] >= self.config.copy_probability_threshold) and not empty_flag,
+                    card_luma=_card_luma(crop),
                     skill_card_id=(
                         recognition.skill_card_id if recognition is not None else None
                     ),
@@ -438,10 +453,7 @@ class RaidSkillAnalyzer:
         model_output = self.skill_layer.predict_batch([crop for _, crop in valid])
         embedding_ms = _elapsed_ms(stage_started)
         stage_started = time.perf_counter()
-        empty_flags = [
-            float(probability) >= self.config.empty_probability_threshold
-            for probability in model_output.empty_probabilities
-        ]
+        empty_flags = [state == "empty" for state in model_output.native_states]
         nonempty_indices = [
             index for index, empty_flag in enumerate(empty_flags) if not empty_flag
         ]
@@ -453,7 +465,7 @@ class RaidSkillAnalyzer:
             recognition_by_index = dict(zip(nonempty_indices, recognized, strict=True))
         recognition_ms = _elapsed_ms(stage_started)
         frame_results: list[RaidSkillFrameDetection] = []
-        for detection_index, ((detection, _), embedding, empty_probability, empty_flag) in enumerate(
+        for detection_index, ((detection, crop), embedding, empty_probability, empty_flag) in enumerate(
             zip(
                 valid,
                 model_output.embeddings,
@@ -478,6 +490,11 @@ class RaidSkillAnalyzer:
                 class_name=detection.class_name,
                 empty_probability=probability,
                 empty_flag=empty_flag,
+                native_state=model_output.native_states[detection_index],
+                state_probabilities=tuple(float(v) for v in model_output.state_probabilities[detection_index]),
+                copy_probability=float(model_output.copy_probabilities[detection_index]),
+                copy_flag=bool(model_output.copy_probabilities[detection_index] >= self.config.copy_probability_threshold) and not empty_flag,
+                card_luma=_card_luma(crop),
                 skill_card_id=recognition.skill_card_id if recognition is not None else None,
                 character_id=recognition.character_id if recognition is not None else None,
                 similarity=recognition.similarity if recognition is not None else None,
@@ -567,6 +584,9 @@ class RaidSkillDetectionOwner:
     def release_runtime_session(self) -> None:
         self.detector.release_runtime_session()
 
+    def release_runtime_owner(self) -> None:
+        self.detector.release_runtime_owner()
+
 
 class RaidSkillRecognitionOwner:
     """The ArcFace-only half of a raid-skill analyzer's runtime ownership."""
@@ -603,6 +623,9 @@ class RaidSkillRecognitionOwner:
     def release_runtime_session(self) -> None:
         self.skill_layer.release_runtime_session()
 
+    def release_runtime_owner(self) -> None:
+        self.skill_layer.release_runtime_owner()
+
 
 def create_raid_skill_analyzer(
     *,
@@ -611,17 +634,31 @@ def create_raid_skill_analyzer(
     canonical_cache_path: str | Path,
     config: RaidSkillConfig = RAID_SKILL_CONFIG,
     runtime: OrtRuntimeConfig | None = None,
+    yolo_max_batch_size: int = 8,
+    arcface_max_batch_size: int = 32,
 ) -> RaidSkillAnalyzer:
     runtime = runtime or OrtRuntimeConfig()
+    # Fixed batch ranges keep TensorRT from rebuilding engines mid-analysis
+    # when a pass produces batch sizes the earlier passes never used.
+    use_tensorrt = runtime.preferred_provider == "tensorrt"
     detector = YOLOModelLayer(
         YOLOModelConfig(
             model_path=Path(yolo_model_path),
             runtime=runtime,
+            profile=yolo_batch_profile(yolo_model_path, yolo_max_batch_size) if use_tensorrt else None,
             confidence_threshold=config.yolo_confidence_threshold,
         )
     )
     skill_layer = SkillArcFaceLayer(
-        ArcFaceModelConfig(model_path=Path(skill_model_path), runtime=runtime)
+        ArcFaceModelConfig(
+            model_path=Path(skill_model_path),
+            runtime=runtime,
+            profile=(
+                static_image_batch_profile(skill_model_path, arcface_max_batch_size)
+                if use_tensorrt
+                else None
+            ),
+        )
     )
     recognizer = SkillRecognizer.from_cache(
         skill_layer,
@@ -652,6 +689,26 @@ def _crop_detection_for_recognition(
     if bottom <= top:
         return None
     return np.ascontiguousarray(roi[top:bottom, left:right])
+
+
+def _card_luma(crop: Any) -> float | None:
+    """Mean Rec.601 luma of the card's centre (middle 60% each way), BGR like ``frame_luma``.
+
+    The centre keeps the card art and leaves out its frame and the background,
+    which dim with the screen whether or not the card is held.
+    """
+    import numpy as np
+
+    array = np.asarray(crop)
+    if array.ndim != 3 or array.shape[2] < 3:
+        return None
+    height, width = array.shape[:2]
+    top, left = int(height * .2), int(width * .2)
+    centre = array[top:max(int(height * .8), top + 1), left:max(int(width * .8), left + 1), :3]
+    if centre.size == 0:
+        return None
+    centre = centre.astype(np.float32)
+    return float((0.114 * centre[..., 0] + 0.587 * centre[..., 1] + 0.299 * centre[..., 2]).mean())
 
 
 def _place_roi_on_canvas(

@@ -23,8 +23,8 @@
         },
         {
           "skill_card_id": "Skill_Portrait_CH0307",
-          "video_time_ms": 764600,
-          "cost_evidence": false
+          "video_time_ms": 764800,
+          "cost_evidence": true
         }
       ],
       "observations": [

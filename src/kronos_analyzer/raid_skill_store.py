@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .session_aggregator import SessionSummary
 
 
-RAID_SKILL_STORE_SCHEMA_VERSION = 3
+RAID_SKILL_STORE_SCHEMA_VERSION = 4
 
 
 class RaidSkillEmbeddingStore:
@@ -137,6 +137,7 @@ class RaidSkillEmbeddingStore:
                     result.rejection_reason,
                     result.raised_flag,
                     result.raised_offset_ratio,
+                    result.native_state, list(result.state_probabilities), result.copy_probability, result.copy_flag,
                 ]
             )
         self._detection_count += len(detections)
@@ -159,7 +160,7 @@ class RaidSkillEmbeddingStore:
                 connection.executemany(
                     """
                     INSERT INTO skill_detections VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     self._pending_detection_rows,
@@ -349,6 +350,8 @@ class RaidSkillEmbeddingStore:
                 rejection_reason VARCHAR,
                 raised_flag BOOLEAN NOT NULL,
                 raised_offset_ratio FLOAT,
+                native_state VARCHAR NOT NULL, state_probabilities FLOAT[5] NOT NULL,
+                copy_probability FLOAT NOT NULL, copy_flag BOOLEAN NOT NULL,
                 PRIMARY KEY (frame_index, detection_index)
             )
             """

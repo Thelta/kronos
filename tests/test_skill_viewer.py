@@ -28,6 +28,18 @@ class _Tensor:
         self.moved_to_cpu = True
         return self
 
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.image.shape
+
+    def flip(self, dim: int) -> _Tensor:
+        self.image = np.flip(self.image, dim)
+        return self
+
+    def contiguous(self) -> _Tensor:
+        self.image = np.ascontiguousarray(self.image)
+        return self
+
     def numpy(self) -> np.ndarray:
         return self.image
 

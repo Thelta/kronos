@@ -40,7 +40,7 @@ def _artifact(
     path = Path(directory) / "uses.analysis.duckdb"
     connection = duckdb.connect(str(path))
     connection.execute("CREATE TABLE analysis_run (schema_version INTEGER, source_video_path VARCHAR, analysis_fps INTEGER, raid_boss VARCHAR, raid_timer_max_ms BIGINT)")
-    connection.execute("INSERT INTO analysis_run VALUES (9, 'video.mp4', 5, 'Decagrammaton: Binah', 180000)")
+    connection.execute("INSERT INTO analysis_run VALUES (12, 'video.mp4', 5, 'Decagrammaton: Binah', 180000)")
     connection.execute("""
         CREATE TABLE frame_events (
           frame_index BIGINT, video_time_ms BIGINT, scene VARCHAR, combined_text VARCHAR,
@@ -58,7 +58,8 @@ def _artifact(
           class_name VARCHAR, empty_probability FLOAT, empty_flag BOOLEAN,
           skill_card_id VARCHAR, character_id VARCHAR, similarity FLOAT,
           similarity_margin FLOAT, selected BOOLEAN, x_slot INTEGER,
-          rejection_reason VARCHAR, raised_flag BOOLEAN, raised_offset_ratio FLOAT
+          rejection_reason VARCHAR, raised_flag BOOLEAN, raised_offset_ratio FLOAT,
+          native_state VARCHAR, state_probabilities FLOAT[], copy_probability FLOAT, copy_flag BOOLEAN
         )
     """)
     for frame, (time_ms, cost, identities, raised_slot, darkened) in enumerate(rows, 1):
@@ -74,7 +75,7 @@ def _artifact(
         for slot, identity in enumerate(identities):
             top = 70.0 if slot == raised_slot else 100.0
             connection.execute(
-                "INSERT INTO skill_detections VALUES (?, ?, ?, ?, ?, ?, .9, 0, 'card', 0, false, ?, ?, .9, .2, true, ?, NULL, false, NULL)",
+                "INSERT INTO skill_detections VALUES (?, ?, ?, ?, ?, ?, .9, 0, 'card', 0, false, ?, ?, .9, .2, true, ?, NULL, false, NULL, 'normal', [1,0,0,0,0], 0, false)",
                 [frame, slot, slot * 100.0, top, slot * 100.0 + 80.0, top + 100.0,
                  identity, identity, slot],
             )

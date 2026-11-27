@@ -31,7 +31,7 @@ def align_uses(old, new):
         for j in range(1, m + 1):
             before, after = old[i - 1], new[j - 1]
             delta = abs(before["video_time_ms"] - after["video_time_ms"])
-            same = before["skill_card_id"] == after["skill_card_id"]
+            same = before["skill_card"] == after["skill_card"]
             choices = [(costs[i-1][j]+1, "removed"), (costs[i][j-1]+1, "added")]
             if same and delta <= 10000:
                 choices.insert(0, (costs[i-1][j-1]+delta/10000, "matched"))
@@ -50,24 +50,33 @@ def align_uses(old, new):
 
 def compare(baseline: Path, output: Path, videos=None):
     import duckdb
+    from kronos_analyzer.reviewed_export import (
+        SKILL_INFERENCE_DIR, release_files, skill_card_uses_source, strip_portrait_prefix,
+    )
 
     def read(path):
+        # Either layout: a skill_card_uses table (v4, prefixed skill_card_id) or the
+        # per-video skill_card_uses/[<source>/]*.parquet files (v5, skill_card). Teams are keyed by bounds
+        # because team ids differ between layouts.
         with duckdb.connect(str(path), read_only=True) as db:
+            source = skill_card_uses_source(db, path)
+            column = "skill_card" if "skill_card" in {row[0] for row in db.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()} else "skill_card_id"
             team_rows = db.execute("SELECT team_id,video_id,start_frame,end_frame FROM teams").fetchall()
-            teams = {row[0]: {"team_id": row[0], "video_id": row[1], "start_frame": row[2], "end_frame": row[3]}
+            teams = {(row[1], row[2], row[3]): {"team_id": row[0], "video_id": row[1], "start_frame": row[2], "end_frame": row[3]}
                      for row in team_rows if videos is None or row[1] in videos}
-            uses = {team_id: [] for team_id in teams}
+            by_id = {team["team_id"]: key for key, team in teams.items()}
+            uses = {key: [] for key in teams}
             for team_id, frame, time, card in db.execute(
-                "SELECT team_id,frame_index,video_time_ms,skill_card_id FROM skill_card_uses ORDER BY video_time_ms,frame_index,skill_card_id"
+                f"SELECT team_id,frame_index,video_time_ms,{column} FROM {source} ORDER BY video_time_ms,frame_index,{column}"
             ).fetchall():
-                if team_id in uses:
-                    uses[team_id].append({"frame_index": frame, "video_time_ms": time, "skill_card_id": card})
+                if team_id in by_id:
+                    uses[by_id[team_id]].append({"frame_index": frame, "video_time_ms": time, "skill_card": strip_portrait_prefix(card)})
             return teams, uses
 
     old_teams, old_uses = read(baseline)
     new_teams, new_uses = read(output)
     reasons, evidence = Counter(), Counter()
-    for path in (output.parent / "skill-inference").glob("*.json"):
+    for path in release_files(output.parent / SKILL_INFERENCE_DIR, ".json"):
         if videos is not None and path.stem not in videos:
             continue
         detail = json.loads(path.read_text(encoding="utf-8"))
@@ -91,7 +100,7 @@ def compare(baseline: Path, output: Path, videos=None):
                 removed.append(before)
             else:
                 added.append(after)
-        reports.append({**(old_teams.get(team_id) or new_teams[team_id]),
+        reports.append({**(new_teams.get(team_id) or old_teams[team_id]),
                         "eligibility": "both" if team_id in old_teams and team_id in new_teams else
                                        "baseline_only" if team_id in old_teams else "new_only",
                         "baseline_uses":len(old), "new_uses":len(new), "added":added,
@@ -112,10 +121,11 @@ def compare(baseline: Path, output: Path, videos=None):
     print(json.dumps(summary,indent=2),flush=True)
 
 
-def _replay_video(video_id, analysis_dir, exported, rosters, diagnostic_dir):
+def _replay_video(video_id, source, analysis_dir, exported, rosters, diagnostic_dir):
     from dataclasses import replace
     from kronos_analyzer.analysis_reader import load_video_analysis, aggregate_video_attempts
     from kronos_analyzer.downstream import apply_cost_corrections
+    from kronos_analyzer.reviewed_export import release_video_path, strip_portrait_prefix, use_sid
     from kronos_analyzer.roster_review.join import load_join
     from kronos_analyzer.roster_skill_recognition import reconcile_roster_skills
     from kronos_analyzer.skill_card_use_inference import SkillCardUseInferenceConfig, infer_video_skill_card_uses_detailed
@@ -134,10 +144,12 @@ def _replay_video(video_id, analysis_dir, exported, rosters, diagnostic_dir):
         point for frame, point in sorted(points.items())
         if team.started_at_frame_index <= frame <= team.ended_at_frame_index)
         for summary in summaries for team in summary.team_segments}
-    observations, unresolved = reconcile_roster_skills(path, loaded.observations, reviewed_rosters, load_join())
+    join = load_join()
+    observations, unresolved = reconcile_roster_skills(path, loaded.observations, reviewed_rosters, join)
     result = infer_video_skill_card_uses_detailed(
         path, config=replace(SkillCardUseInferenceConfig(), skill_recognition_fps=loaded.analysis_fps),
-        resolved_costs_by_team=resolved, observations=observations, summaries=summaries)
+        resolved_costs_by_team=resolved, observations=observations, summaries=summaries,
+        rosters=reviewed_rosters)
     evidence = result.to_dict()
     evidence["video_id"] = video_id
     evidence["roster_source"] = "frozen_baseline_export"
@@ -152,10 +164,15 @@ def _replay_video(video_id, analysis_dir, exported, rosters, diagnostic_dir):
         for transition in team["transitions"]:
             use = transition["use"]
             if use is not None:
-                use_rows.append([team_id,use["frame_index"],use["video_time_ms"],use["skill_card_id"],use["character_id"]])
+                use_rows.append([team_id,use["frame_index"],use["video_time_ms"],
+                                 use_sid(join,use["skill_card_id"],rosters[team_id]),strip_portrait_prefix(use["skill_card_id"]),
+                                 use["copy"],use["auto"],use["dim_start_video_time_ms"],use["dim_end_video_time_ms"],
+                                 use["cost_reduction"]])
     evidence["uses"] = [use for use in evidence["uses"]
                         if (use["attempt_index"],use["team_index"]) in accepted]
-    (diagnostic_dir / f"{video_id}.json").write_text(json.dumps(evidence,separators=(",",":"))+"\n",encoding="utf-8")
+    path = release_video_path(diagnostic_dir, source, video_id, ".json")
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(evidence,separators=(",",":"))+"\n",encoding="utf-8")
     return use_rows
 
 
@@ -166,45 +183,70 @@ def replay(baseline, output, analysis_dir, videos, workers=4):
     import tempfile
     import os
     import duckdb
+    from kronos_analyzer.reviewed_export import (
+        SKILL_CARD_USES_DIR, SKILL_INFERENCE_DIR, V5_SCHEMA_VERSION, migrate_release_to_v5,
+        release_video_path, write_skill_card_uses,
+    )
     from kronos_analyzer.skill_card_use_inference import SkillCardUseInferenceConfig
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    target_diagnostics = output.parent / "skill-inference"
-    if output.exists() or target_diagnostics.exists():
+    target_diagnostics = output.parent / SKILL_INFERENCE_DIR
+    target_uses = output.parent / SKILL_CARD_USES_DIR
+    if output.exists() or target_diagnostics.exists() or target_uses.exists():
         raise FileExistsError("Choose a new replay output or use --compare-only")
-    with duckdb.connect(str(baseline), read_only=True) as source:
-        teams = source.execute("SELECT team_id,video_id,start_frame,end_frame FROM teams").fetchall()
-        members = source.execute("SELECT team_id,student_id FROM team_members ORDER BY slot").fetchall()
-    rosters = {}
-    for team_id, sid in members:
-        rosters.setdefault(team_id, []).append(str(sid))
     with tempfile.TemporaryDirectory(prefix=".replay-", dir=output.parent) as staging:
         stage = Path(staging)
         database = stage / "season.duckdb"
         shutil.copyfile(baseline, database)
-        diagnostics = stage / "skill-inference"
+        diagnostics = stage / SKILL_INFERENCE_DIR
         diagnostics.mkdir()
+        uses = stage / SKILL_CARD_USES_DIR
+        uses.mkdir()
         with duckdb.connect(str(database)) as db:
-            db.execute("DELETE FROM skill_card_uses")
-            for video_id, in db.execute("SELECT video_id FROM videos").fetchall():
+            # A v4 / earlier-v5 baseline copy is converted to the current layout first, so rosters read from sid.
+            # Its own uses are discarded: only the replayed inference is kept.
+            migrate_release_to_v5(db, uses_dir=stage / "baseline-uses")
+            teams = db.execute("SELECT team_id,video_id,start_frame,end_frame FROM teams").fetchall()
+            rosters = {}
+            for team_id, sid in db.execute("SELECT team_id,sid FROM team_members ORDER BY slot").fetchall():
+                rosters.setdefault(team_id, []).append(str(sid))
+            # v4/v5 copies are now v5 (season_metadata); v6 copies keep their seasons table.
+            metadata_table = "seasons" if "seasons" in {
+                str(row[0]) for row in db.execute("SHOW TABLES").fetchall()} else "season_metadata"
+            if metadata_table == "season_metadata":
+                db.execute("UPDATE season_metadata SET schema_version=?", [V5_SCHEMA_VERSION])
+            sources = {}
+            for video_id, source in db.execute("SELECT video_id, CAST(source AS VARCHAR) FROM videos").fetchall():
+                sources[video_id] = source
                 if video_id not in videos:
                     db.execute("DELETE FROM team_members WHERE team_id IN (SELECT team_id FROM teams WHERE video_id=?)", [video_id])
                     db.execute("DELETE FROM teams WHERE video_id=?", [video_id])
                     db.execute("DELETE FROM videos WHERE video_id=?", [video_id])
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                jobs = {pool.submit(_replay_video, video_id, analysis_dir,
+                jobs = {pool.submit(_replay_video, video_id, sources[video_id], analysis_dir,
                                     {(start,end):team_id for team_id,video,start,end in teams if video==video_id},
                                     rosters,diagnostics):video_id for video_id in videos}
                 for ordinal, job in enumerate(as_completed(jobs), 1):
                     rows = job.result()
-                    if rows:
-                        db.executemany("INSERT INTO skill_card_uses VALUES (?,?,?,?,?)", rows)
+                    # One uses file per video, like the export (empty when it has none).
+                    path = release_video_path(uses, sources[jobs[job]], jobs[job], ".parquet")
+                    path.parent.mkdir(exist_ok=True)
+                    write_skill_card_uses(path, rows)
                     print(f"Replayed {ordinal}/{len(videos)}: {jobs[job]} ({len(rows)} uses)", flush=True)
-            db.execute("UPDATE season_metadata SET exported_at=current_timestamp, skill_use_inference_config_json=?", [json.dumps(SkillCardUseInferenceConfig().to_dict(),sort_keys=True)])
+            if metadata_table == "seasons":  # v6 keeps no inference config in the database
+                db.execute("UPDATE seasons SET exported_at=current_timestamp")
+            else:
+                db.execute("UPDATE season_metadata SET exported_at=current_timestamp, skill_use_inference_config_json=?", [json.dumps(SkillCardUseInferenceConfig().to_dict(),sort_keys=True)])
         # The replay only replaces inference, preserving frozen team/review data.
+        # The database is the publication marker and moves last.
         os.replace(diagnostics, target_diagnostics)
         try:
-            os.replace(database, output)
+            os.replace(uses, target_uses)
+            try:
+                os.replace(database, output)
+            except BaseException:
+                os.replace(target_uses, uses)
+                raise
         except BaseException:
             os.replace(target_diagnostics, diagnostics)
             raise

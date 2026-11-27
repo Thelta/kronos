@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 from difflib import SequenceMatcher
 import json
 import re
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -32,16 +33,17 @@ FieldClass = Literal[
 ValueSource = Literal["exact", "interpreted"]
 REPAIR_THINKING_MIN_MAX_TOKENS = 32768
 
-PARSER_VERSION = "line_hybrid_v4"
-LINE_CLASSIFIER_PROMPT_VERSION = "line-labeler-v4"
-MEMBER_REPAIR_PROMPT_VERSION = "member-repair-v2"
+PARSER_VERSION = "line_hybrid_v5"
+LINE_CLASSIFIER_PROMPT_VERSION = "line-labeler-v5"
+MEMBER_REPAIR_PROMPT_VERSION = "member-repair-v3"
 LINE_CLASSIFIER_SHAPE_RULES = """
 JSON shape rules:
 - Top-level keys must be exactly: status, lines, warnings.
 - status must be exactly one of: present, uncertain, not_present.
-- Each lines item must have exactly these keys: line_id, label, team_hint, confidence, reason.
-- label must be exactly one of: team_begin, member_start, member_continuation, irrelevant.
-- Do not emit extra keys such as explanation, notes, comment, confidence_summary, or metadata.
+- Each lines item must have exactly these keys: line_id, label, team_hint.
+- label must be exactly one of: team_begin, member_start, member_continuation.
+- List only lines with one of those labels. Every unlisted line is irrelevant.
+- Do not emit extra keys such as reason, confidence, explanation, notes, comment, or metadata.
 """.strip()
 FIELD_DRAFT_SHAPE_RULES = """
 JSON shape rules:
@@ -393,7 +395,9 @@ def parse_member_group_legacy(
     source_text = _member_group_source_text(group, line_by_id)
     parse_line = _member_group_parse_line(group, line_by_id)
     member = extract.parse_member_line(
-        parse_line,
+        # Fullwidth build tokens (★４, ＭＭＭＭ, Ｔ１０) only match the token
+        # regexes after NFKC; name resolution already normalizes on its own.
+        unicodedata.normalize("NFKC", parse_line),
         fallback_slot,
         student_alias_index=student_alias_index,
         use_style_aliases=True,
@@ -489,6 +493,9 @@ def group_classified_lines(lines: list[SourceLine], classification: LineClassifi
     current_members: list[MemberGroup] = []
     current_line_ids: list[str] = []
     next_implicit_index = 1
+    # Line number of the open header or of the last member line; a jump means
+    # blank or non-roster lines sit in between (empty lines are not SourceLines).
+    anchor_line_number: int | None = None
 
     def flush() -> None:
         nonlocal current_index, current_header, current_header_id, current_members, current_line_ids, next_implicit_index
@@ -519,19 +526,34 @@ def group_classified_lines(lines: list[SourceLine], classification: LineClassifi
             current_header = line.text
             current_header_id = line.line_id
             current_line_ids = [line.line_id]
+            anchor_line_number = line.line_number
             continue
         if label == "member_start":
+            hint = item.team_hint if item is not None else None
+            detached = anchor_line_number is not None and line.line_number - anchor_line_number > 1
+            if hint is not None and hint != current_index and detached and (current_header or current_members):
+                # A separated member row whose team hint disagrees with the open
+                # team starts a new team. This covers chapter lists such as
+                # "0:00 1凸目 / 2:24 2凸目" labeled team_begin: the last chapter
+                # entry would otherwise swallow every roster below it.
+                if current_members:
+                    flush()
+                current_header = ""
+                current_header_id = None
+                current_line_ids = []
             if not current_header and not current_members:
-                current_index = item.team_hint if item is not None and item.team_hint is not None else next_implicit_index
+                current_index = hint if hint is not None else next_implicit_index
                 current_header = f"{current_index}凸目"
             current_members.append(MemberGroup(line_ids=(line.line_id,)))
             current_line_ids.append(line.line_id)
+            anchor_line_number = line.line_number
             continue
         if label == "member_continuation":
             if current_members:
                 previous = current_members[-1]
                 current_members[-1] = MemberGroup(line_ids=(*previous.line_ids, line.line_id))
                 current_line_ids.append(line.line_id)
+                anchor_line_number = line.line_number
             continue
         if label == "irrelevant" and current_members and _is_hard_gap(line.text):
             flush()
@@ -555,56 +577,62 @@ def _source_lines(text: str) -> list[SourceLine]:
 
 
 def _build_line_classifier_prompt(lines: list[SourceLine]) -> str:
-    source = "\n".join(f"{line.line_id}: {line.text}" for line in lines)
+    source = "\n".join(_classifier_prompt_lines(lines))
     return f"""
-Assign one label to each line from a Blue Archive raid video description.
+Label the team-roster lines of a Blue Archive raid video description.
 
 {LINE_CLASSIFIER_SHAPE_RULES}
 
-Allowed label values:
-- team_begin: line introduces an actual roster of member rows, such as 1凸目, 2部隊目, or Team 3. A roster header may also contain a timestamp.
-- member_start: line starts an actual team member row.
-- member_continuation: line provides additional information about the immediately previous member.
-- irrelevant: commentary, URLs, tags, credits, score notes, explanations, or empty/non-team text.
+Labels:
+- team_begin: a header that introduces member rows, such as 1凸目, 2部隊目, TEAM 3, 編成1.
+- member_start: a line that starts one team member row.
+- member_continuation: a line that adds build fields to the immediately previous member row.
+- Everything else is irrelevant and is not listed: commentary, URLs, tags, credits, score notes, chapter lists, rotations.
 
 Rules:
-- Return exactly one line item for every input line_id.
-- Every line item must use the field name "label" for the assigned label value.
-- team_hint is the 1-based team index. Use a positive integer only when the team index is known; otherwise use null. team_hint is null for irrelevant lines and unknown cases. Do not use 0.
-- Use surrounding context to distinguish roster headers from chapter/timestamp references. A timestamp or team number alone is insufficient evidence for team_begin.
-- Chapter entries such as "TEAM 1 - 3:45" and "TEAM 2 - 8:33" that point to video sections are irrelevant, with team_hint null. They do not establish roster boundaries or supply team indices to later member rows.
-- If chapter references appear earlier and "TEAM 1" later introduces the actual member list, only the later roster header is team_begin.
-- A timestamped header such as "TEAM 1 - 3:45" that itself introduces actual member rows is team_begin with team_hint 1. Do not reject a roster header merely because it contains a timestamp.
-- Student names in commentary are irrelevant unless the line functions as a team member row.
-- Rotation/timeline/action-order lines are irrelevant, not member rows. Examples: cost or time followed by skill users, arrows (A→B), ns/NS notes, activation notes, © markers, 〆, or timing notes such as "3:00までに".
-- Lines like "6 コタマ", "9.9 ネル", "キサキ→コタマ→リオ", and "ネル(ns後)" are rotation lines unless they also contain roster build evidence such as Lv, 星, 固有, UE, equipment tiers, WB, or 絆.
-- Irrelevant even right after a member row: "9.9 ネル" (rotation), "キサキ→コタマ→リオ" (rotation arrows), "ネル(ns後)" (timing note), "ミカは固有3で十分" (commentary sentence).
-- member_continuation is valid only after member_start or another member_continuation in the same team.
-- member_continuation provides additional fields about the previous member.
-- member_continuation does not introduce a new student-name span.
-- member_continuation is not a rotation, timeline, or commentary line.
-- member_continuation surface form is not fixed; do not require a particular layout.
-- A member row usually has nearby build evidence: Lv, 星, 固有, UE, skill string, equipment, WB, 絆, HP, 攻撃, 治癒.
-- A line that starts with a plausible student-name span and has any build token is member_start, even if it only has 固有, skills, or bonus stats.
-- Be cautious before the first actual roster header (team_begin). Chapter/timestamp references do not end this caution. Do not mark early standalone lines as member_start unless they are clearly part of a team list, not intro text, score notes, references, or comments.
-- If there is no team_begin nearby, require stronger evidence for member_start: a name-like prefix plus multiple build/stat tokens, or several adjacent member-like rows.
-- Assist/borrowed characters may appear as roster member rows with little or no build stats. This does not apply inside rotation/timeline/action-order blocks.
-- Skill strings include MMMM, 5MMM, M777, MM1M, 4714, and similar four-character skill builds.
+- Descriptions may be Japanese, Chinese, Korean, or English; apply the same rules.
+- Lines with only a line_id are blank lines. Blank lines separate blocks.
+- team_begin requires member rows after it: the next non-blank lines (a score/damage line in between is fine) must include member_start rows before any other header-like line.
+- Header-like lines ("1凸目", "TEAM 2", "2部隊目 3:47", "0:00 1凸目") followed by another header-like line, a URL, commentary, or rotation lines are chapter/section references: irrelevant.
+- Timestamps (3:45) and score ranges (1.1億～1.2億, 5000万) on a header line are neutral; they neither make nor break team_begin.
+- team_hint is the 1-based team index when known, otherwise null. Do not use 0. Member rows take the team_hint of their roster block.
+- A run of more than 6 member rows split by blank lines is several teams: give each block its own team_hint.
+- A member row starts with a student name and has build tokens: Lv, 星/★/☆, 固有, UE, a four-character skill string (MMMM, 5MMM, M777, 4714), equipment (T10/10/10), WB, 絆, HP, 攻撃, 治癒. A name plus any one build token is member_start.
+- Assist/borrowed students (助っ人, フレ, assist) may be member rows with few or no build tokens.
+- Owned-student lists (育成状況, 所持, 編成候補) are not teams: irrelevant.
+- Before the first team_begin, require stronger evidence for member_start: several build tokens, or several adjacent member-like rows.
+- Student names in commentary are irrelevant.
+- Rotation/timeline lines are irrelevant unless they carry build tokens: cost/time + student ("9.9 ネル", "6 コタマ"), arrows ("キサキ→コタマ→リオ"), timing notes ("ネル(ns後)", "3:00までに"), 〆.
+- member_continuation adds build fields to the immediately previous member row; it never contains a new student name and is never rotation or commentary.
 - Do not parse fields here. Only assign line labels.
 
 Lines:
 {source}
 
-Return JSON in exactly this shape:
+Return JSON in exactly this shape (status is not_present when no lines are listed):
 {{
   "status": "present",
   "lines": [
-    {{"line_id": "L0001", "label": "team_begin", "team_hint": 1, "confidence": 1.0, "reason": "team header"}},
-    {{"line_id": "L0002", "label": "member_start", "team_hint": 1, "confidence": 1.0, "reason": "member row"}}
+    {{"line_id": "L0004", "label": "team_begin", "team_hint": 1}},
+    {{"line_id": "L0005", "label": "member_start", "team_hint": 1}},
+    {{"line_id": "L0006", "label": "member_continuation", "team_hint": 1}}
   ],
   "warnings": []
 }}
 """.strip()
+
+
+def _classifier_prompt_lines(lines: list[SourceLine]) -> list[str]:
+    # Empty lines are not SourceLines, but the classifier needs them to see
+    # block boundaries, so render line-number gaps as bare line ids.
+    rendered: list[str] = []
+    previous_number: int | None = None
+    for line in lines:
+        if previous_number is not None:
+            rendered.extend(f"L{number:04d}:" for number in range(previous_number + 1, line.line_number))
+        rendered.append(f"{line.line_id}: {line.text}" if line.text else f"{line.line_id}:")
+        previous_number = line.line_number
+    return rendered
 
 
 def _build_member_repair_prompt(
@@ -617,14 +645,9 @@ def _build_member_repair_prompt(
     legacy_validation: dict[str, Any],
     student_alias_index: dict[str, str] | None,
 ) -> str:
-    source = "\n".join(f"{line_id}: {line_by_id[line_id].text}" for line_id in group.line_ids if line_id in line_by_id)
     source_text = _member_group_source_text(group, line_by_id)
     name_candidates = _repair_name_candidates(group, line_by_id, legacy_member, legacy_validation, student_alias_index)
-    legacy_payload = {
-        "validation": legacy_validation,
-    }
-    if legacy_member is not None:
-        legacy_payload["member"] = _member_trace_payload(legacy_member)
+    legacy_issues = [str(issue) for issue in legacy_validation.get("issues") or []]
     return f"""
 Parse one Blue Archive team member.
 
@@ -632,45 +655,35 @@ Parse one Blue Archive team member.
 
 Rules:
 - Return exactly one member object, not a team.
-- Parse only the provided source_line_ids: {list(group.line_ids)}.
-- source_line_ids must be exactly {list(group.line_ids)}.
-- source_text must exactly equal this text, with newline separators: {json.dumps(source_text, ensure_ascii=False)}.
 - slot_index should be {fallback_slot} unless the source has an explicit slot marker such as 1番, ①, or slot 1.
-- Each field must be ordered in source order.
-- raw_text must be copied exactly from source_text.
-- field_class=student_name is only the name span. It must not include Lv, 固有, UE, MMMM, equipment, 絆, HP, 攻撃, 治癒, or WB.
-- Never translate Japanese source text. raw_text and value for value_source="exact" must be character-for-character from source_text except for field-specific numeric normalization.
-- field_class=exclusive_weapon_level is 固有/固有武器/UE notation; value should be the star/rank number as text, e.g. raw_text="固有2", value="2".
-- Do not infer star from 固有/UE. Use star only for explicit 星/★/☆.
-- skill_levels is MMMM, 5MMM, M777, MM1M, 4714, and similar four-character builds. It is not equipment.
-- equipment_levels is numeric equipment only, such as T10/10/10, 10-10-10, 10/10/10/2. 愛用品/unique item is the 4th equipment value, not a separate field. Omit if absent.
-- affection is 絆/bond text. Do not put 絆 into bonus_stats.
-- bonus_stats is WB, HP, 攻撃, 治癒, and similar stat bonuses.
-- Missing values should be omitted as fields, not invented.
-- student_name: raw_text must be the exact source name span.
-- student_name: if value equals raw_text, use value_source="exact".
-- student_name: if value is a canonical student_name from the candidate list, use value_source="interpreted" and set note to explain the mapping from raw_text.
-- student_name: never invent a name not in source_text and not in the candidate list.
+- raw_text must be copied exactly from the source text. Never translate it.
+- value_source="exact" means value is raw_text or a pure format normalization of it (as described below); otherwise "interpreted".
+- Missing values are omitted, never invented.
+- student_name is only the name span; it never includes Lv, 固有, UE, skills, equipment, 絆, HP, 攻撃, 治癒, or WB.
+- student_name: if value equals raw_text, value_source="exact". If value is a canonical name from the candidate list, value_source="interpreted" and note explains the mapping. Never use a name that is neither in the source nor in the candidate list.
+- star is only explicit 星/★/☆; do not infer it from 固有/UE (except 完凸, below).
+- exclusive_weapon_level value is the weapon star 1-5: "固有2" → "2". UE levels map UE30→"1", UE40→"2", UE50→"3", UE60→"4". Never output 30/40/50/60.
+- 完凸 means the student is fully upgraded: emit star "5" and exclusive_weapon_level "4" with value_source="interpreted" and note "完凸". Do not infer skill_levels or equipment_levels from 完凸 unless the source spells them out.
+- skill_levels value is exactly four characters from 1-9 and M: "MMMM", "5MM7"; "スキルMAX"/"MAX" → "MMMM"; "M/M/7/M" → "MM7M". It is not equipment.
+- equipment_levels value is 3 or 4 numbers joined by "/" (the 4th is 愛用品/unique item): "T8T10T8" → "8/10/8"; "装備MAX" → "10/10/10".
+- An unlabeled triple of 0/25 values after the equipment ("T10/T10/T10 0/25/0") is WB → bonus_stats, not equipment.
+- affection value is the bond levels joined by "/": "絆36-35" → "36/35"; "絆全50"/"ALL50" → "50/50/50".
+- bonus_stats is WB/HP/攻撃/治癒 bonus levels only ("WB25-0-25", "攻撃25"). Raw stat totals ("攻撃力10154") and commentary go to note.
+- assist marks a borrowed student (助っ人, フレ, レンタル, assist); value is the marker text.
 
-Team context:
-team_index={team.team_index}
-header={team.header}
-fallback_slot={fallback_slot}
+Team context: team_index={team.team_index}, header={team.header}
 
 Closest student-name candidates for naming repair:
 {json.dumps(name_candidates, ensure_ascii=False, indent=2)}
 
-Legacy parse that needs repair:
-{json.dumps(legacy_payload, ensure_ascii=False, indent=2)}
+Legacy parser issues: {json.dumps(legacy_issues, ensure_ascii=False)}
 
-Lines:
-{source}
+Source text:
+{source_text}
 
-Return JSON in exactly this shape:
+Return JSON in exactly this shape (example for source "ハレキャン△/☆5固有2/lv90/5MM7/T8T10T8"):
 {{
   "slot_index": {fallback_slot},
-  "source_line_ids": {json.dumps(list(group.line_ids), ensure_ascii=False)},
-  "source_text": "ハレキャン△/☆5固有2/lv90/5MM7/T8T10T8",
   "fields": [
     {{"field_class": "student_name", "raw_text": "ハレキャン△", "value": "Hare (Camp)", "value_source": "interpreted", "note": "raw_text is a nickname/abbreviation for Hare (Camp)"}},
     {{"field_class": "star", "raw_text": "☆5", "value": "5", "value_source": "exact", "note": ""}},
@@ -1013,13 +1026,15 @@ def _normalize_member_repair_json(
         return response_text
     if not isinstance(payload, dict):
         return response_text
-    if {"source_line_ids", "source_text", "fields"}.issubset(payload):
+    if "fields" in payload:
+        # The prompt no longer asks the model to echo source ids/text; the
+        # group is authoritative either way.
         normalized = {
             "slot_index": payload.get("slot_index") or payload.get("slot") or fallback_slot,
-            "source_line_ids": payload.get("source_line_ids") or list(group.line_ids),
-            "source_text": payload.get("source_text") or _member_group_source_text(group, line_by_id),
+            "source_line_ids": list(group.line_ids),
+            "source_text": _member_group_source_text(group, line_by_id),
             "fields": [_normalize_repair_field(field) for field in payload.get("fields") or []],
-            "notes": _normalize_notes(payload, "repair_returned_loose_draft_object"),
+            "notes": _normalize_notes(payload, None),
         }
         return json.dumps(normalized, ensure_ascii=False)
 
@@ -1093,7 +1108,7 @@ def _translated_field_note(raw_field_class: str, field_class: FieldClass, note: 
     return "; ".join(parts)
 
 
-def _normalize_notes(payload: dict[str, object], marker: str) -> list[str]:
+def _normalize_notes(payload: dict[str, object], marker: str | None) -> list[str]:
     notes: list[str] = []
     for key in ("notes", "issues"):
         value = payload.get(key)
@@ -1101,7 +1116,8 @@ def _normalize_notes(payload: dict[str, object], marker: str) -> list[str]:
             notes.extend(str(item) for item in value)
         elif value:
             notes.append(str(value))
-    notes.append(marker)
+    if marker is not None:
+        notes.append(marker)
     return notes
 
 
@@ -1170,19 +1186,14 @@ def _complete_classifications(
         or LineClassification(
             line_id=line.line_id,
             label="irrelevant",
-            confidence=0.0,
-            reason="model omitted line_id",
+            reason="unlisted",
         )
         for line in lines
     ]
-    warnings = list(parsed.warnings)
-    missing = [line.line_id for line in lines if line.line_id not in seen]
-    if missing:
-        warnings.append(f"classifier_omitted_lines:{','.join(missing)}")
     return LineClassificationResponse(
         status=parsed.status,
         lines=completed,
-        warnings=warnings,
+        warnings=list(parsed.warnings),
     )
 
 
@@ -1274,7 +1285,12 @@ def _member_values_from_fields(draft: ParsedMemberDraft) -> dict[str, Any]:
         raw_text = field.raw_text.strip()
         text_value = field.value.strip()
         if field.value_source == "exact" and text_value and text_value not in source and raw_text in source:
-            text_value = raw_text
+            # An "exact" value missing from the source is distrusted, but a
+            # reformatted build value ("T8T10T8" -> "8/10/8", "ＭＭＭＭ" ->
+            # "MMMM") keeps the same digits and parses better than the raw
+            # text, so only fall back there when the numbers changed.
+            if field.field_class not in _REFORMATTABLE_FIELDS or _digits(text_value) != _digits(raw_text):
+                text_value = raw_text
         if field.field_class == "student_name" and not values["student_name"]:
             values["student_name"] = text_value or raw_text
         elif field.field_class == "level" and values["level"] is None:
@@ -1300,6 +1316,13 @@ def _member_values_from_fields(draft: ParsedMemberDraft) -> dict[str, Any]:
     if not values["bonus_stats"]:
         values["bonus_stats"] = None
     return values
+
+
+_REFORMATTABLE_FIELDS = frozenset({"equipment_levels", "skill_levels"})
+
+
+def _digits(value: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFKC", value) if char.isdigit())
 
 
 def _first_int(value: str) -> int | None:

@@ -47,12 +47,14 @@ def _script_json(value: Any) -> str:
 
 def _validate_schema(connection: duckdb.DuckDBPyConnection, database_path: Path) -> int:
     tables = {row[0] for row in connection.execute("SHOW TABLES").fetchall()}
-    if "season_metadata" not in tables:
-        raise GraphGenerationError("the database has no season_metadata table")
+    # v6 releases keep one `seasons` row per season; earlier databases one `season_metadata` row.
+    metadata_table = "seasons" if "seasons" in tables else "season_metadata"
+    if metadata_table not in tables:
+        raise GraphGenerationError("the database has no seasons or season_metadata table")
 
-    version = connection.execute("SELECT schema_version FROM season_metadata").fetchone()
-    version = int(version[0]) if version else -1
-    if version == 4:
+    version = connection.execute(f"SELECT max(schema_version) FROM {metadata_table}").fetchone()
+    version = int(version[0]) if version and version[0] is not None else -1
+    if version >= 4:
         if not {"videos", "teams"}.issubset(tables):
             raise GraphGenerationError("the release database is missing videos or teams")
         if not (database_path.parent / "timelines").is_dir():
@@ -130,13 +132,24 @@ def generate_graph(
 
     try:
         version = _validate_schema(connection, database_path)
-        release = version == 4
+        release = version >= 4
         selected_video_id = _select_video_id(connection, video_id, release=release)
         if release:
             timer_max_ms = int(connection.execute(
+                "SELECT s.battle_timer_max_ms FROM seasons s JOIN videos v USING (season_id) "
+                "WHERE v.video_id = ?", [selected_video_id]
+            ).fetchone()[0] if version >= 6 else connection.execute(
                 "SELECT battle_timer_max_ms FROM season_metadata"
             ).fetchone()[0])
-            timeline = database_path.parent / "timelines" / f"{selected_video_id}.parquet"
+            # timelines/<source>/<id>.parquet; v4 and earlier v5 releases keep a flat timelines/<id>.parquet.
+            has_source = "source" in {row[0] for row in connection.execute("DESCRIBE videos").fetchall()}
+            source = connection.execute(
+                "SELECT CAST(source AS VARCHAR) FROM videos WHERE video_id = ?", [selected_video_id]
+            ).fetchone()[0] if has_source else None
+            timelines = database_path.parent / "timelines"
+            timeline = timelines / source / f"{selected_video_id}.parquet" if source else None
+            if timeline is None or not timeline.is_file():
+                timeline = timelines / f"{selected_video_id}.parquet"
             if not timeline.is_file():
                 raise GraphGenerationError(f"timeline file is missing for video ID {selected_video_id!r}")
             rows = [list(row) for row in connection.execute("""

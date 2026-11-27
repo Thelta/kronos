@@ -1,0 +1,742 @@
+{
+  "schema_version": 1,
+  "source": {
+    "assdown_version": "r96_kksi5yi57y3zi63nky2h",
+    "ex_level": 5,
+    "generator": "app/tools/generate_stateful_cards.py"
+  },
+  "copy_rules": {
+    "source": "SkillCard.SetCopy/UseCopyCard/GetBaseCost, PlayerSkillCardManager.SwapNewCard/UpdateUsedHand, ExSkillCardRedrawGaugeEffect.CheckRedrawSlot (Android libil2cpp 1.68)",
+    "live_link": true,
+    "counts_as_ally_use": true,
+    "cost_from": "ally_card_current_cost",
+    "redraw": "ally_original_from_deck",
+    "rio_card_returns_in_place": false,
+    "charges_gauges_as": "ally"
+  },
+  "families": {
+    "aris_armed": {
+      "student_id": "10134",
+      "dev_name": "CH0334",
+      "initial": "L0",
+      "variants": {
+        "L0": {
+          "card_id": "Skill_Portrait_CH0334",
+          "cost": 4,
+          "skill_group": "CH0334SelectEx01"
+        },
+        "L1": {
+          "card_id": "Skill_Portrait_CH0334_01",
+          "cost": 4,
+          "skill_group": "CH0334SelectEx02"
+        },
+        "L2": {
+          "card_id": "Skill_Portrait_CH0334_02",
+          "cost": 4,
+          "skill_group": "CH0334Ex03"
+        }
+      },
+      "on_use": {
+        "L0": [
+          {
+            "name": "sword_of_light",
+            "skill_group": "CH0334Ex04",
+            "cost": 4,
+            "redraw": true,
+            "next": "L1",
+            "copy": {
+              "cost": 3,
+              "redraw": "original_from_deck"
+            }
+          },
+          {
+            "name": "supernova",
+            "skill_group": "CH0334Ex01",
+            "cost": 4,
+            "redraw": false,
+            "next": "L0",
+            "copy": {
+              "cost": 3,
+              "redraw": false
+            }
+          }
+        ],
+        "L1": [
+          {
+            "name": "sword_of_light",
+            "skill_group": "CH0334Ex05",
+            "cost": 4,
+            "redraw": true,
+            "next": "L2",
+            "copy": {
+              "cost": 3,
+              "redraw": "original_from_deck"
+            }
+          },
+          {
+            "name": "supernova",
+            "skill_group": "CH0334Ex02",
+            "cost": 4,
+            "redraw": false,
+            "next": "L0",
+            "copy": {
+              "cost": 3,
+              "redraw": false
+            }
+          }
+        ],
+        "L2": [
+          {
+            "name": "supernova",
+            "skill_group": "CH0334Ex03",
+            "cost": 4,
+            "redraw": false,
+            "next": "L0",
+            "copy": {
+              "cost": 3,
+              "redraw": false
+            }
+          }
+        ]
+      }
+    },
+    "toki": {
+      "student_id": "10062",
+      "dev_name": "CH0187",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0187",
+          "cost": 2,
+          "skill_group": "CH0187Ex01"
+        },
+        "mod": {
+          "card_id": "Skill_Portrait_CH0187Mod",
+          "cost": 5,
+          "skill_group": "CH0187Ex02"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "start_mod",
+            "skill_group": "CH0187Ex01",
+            "cost": 2,
+            "redraw": "maybe",
+            "next": "mod",
+            "redraw_requires": {
+              "gear_tier": 2,
+              "condition": "since Toki's last EX: a Basic+ hit in base form, or her Mod state ended"
+            },
+            "copy": {
+              "cost": 1,
+              "redraw": "maybe_original_from_deck"
+            }
+          }
+        ],
+        "mod": [
+          {
+            "name": "mod_ex",
+            "skill_group": "CH0187Ex02",
+            "cost": 5,
+            "redraw": false,
+            "next": "mod",
+            "copy": {
+              "cost": 4,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "counter": {
+        "name": "mod_uses",
+        "start": 3,
+        "on_zero": "base"
+      }
+    },
+    "hina_dress": {
+      "student_id": "10086",
+      "dev_name": "CH0230",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0230",
+          "cost": 6,
+          "skill_group": "CH0230Ex01"
+        },
+        "note1": {
+          "card_id": "Skill_Portrait_CH0230_01",
+          "cost": 0,
+          "skill_group": "CH0230Ex02"
+        },
+        "note2": {
+          "card_id": "Skill_Portrait_CH0230_02",
+          "cost": 0,
+          "skill_group": "CH0230Ex03"
+        },
+        "final": {
+          "card_id": "Skill_Portrait_CH0230_03",
+          "cost": 0,
+          "skill_group": "CH0230Ex04"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "opening_ishbosheth",
+            "skill_group": "CH0230Ex01",
+            "cost": 6,
+            "redraw": true,
+            "next": "note1",
+            "copy": {
+              "cost": 5,
+              "redraw": "original_from_deck"
+            }
+          }
+        ],
+        "note1": [
+          {
+            "name": "first_note",
+            "skill_group": "CH0230Ex02",
+            "cost": 0,
+            "redraw": true,
+            "next": "note2",
+            "copy": {
+              "cost": 0,
+              "redraw": "original_from_deck"
+            }
+          }
+        ],
+        "note2": [
+          {
+            "name": "second_note",
+            "skill_group": "CH0230Ex03",
+            "cost": 0,
+            "redraw": true,
+            "next": "final",
+            "copy": {
+              "cost": 0,
+              "redraw": "original_from_deck"
+            }
+          }
+        ],
+        "final": [
+          {
+            "name": "final_song",
+            "skill_group": "CH0230Ex04",
+            "cost": 0,
+            "redraw": false,
+            "next": "base",
+            "copy": {
+              "cost": 0,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "timer": {
+        "ms": 10500,
+        "renew_on_use": true,
+        "on_expire": "base",
+        "card": "shuffle_out"
+      },
+      "may_end_early": true
+    },
+    "hanako_swimsuit": {
+      "student_id": "10074",
+      "dev_name": "CH0209",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0209",
+          "cost": 2,
+          "skill_group": "CH0209Ex01"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "ex",
+            "skill_group": "CH0209Ex01",
+            "cost": 2,
+            "redraw": "maybe",
+            "next": "base",
+            "copy": {
+              "cost": 1,
+              "redraw": "maybe_original_from_deck"
+            }
+          }
+        ]
+      }
+    },
+    "hiyori_swimsuit": {
+      "student_id": "10102",
+      "dev_name": "CH0269",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0269",
+          "cost": 4,
+          "skill_group": "CH0269Ex01"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "ex",
+            "skill_group": "CH0269Ex01",
+            "cost": 4,
+            "redraw": "maybe",
+            "next": "base",
+            "copy": {
+              "cost": 3,
+              "redraw": "maybe_original_from_deck"
+            }
+          }
+        ]
+      }
+    },
+    "neru_school": {
+      "student_id": "10111",
+      "dev_name": "CH0280",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0280",
+          "cost": 1,
+          "skill_group": "CH0280Ex01"
+        },
+        "dueling": {
+          "card_id": "Skill_Portrait_CH0280_01",
+          "cost": 4,
+          "skill_group": "CH0280Ex02"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "duel_start",
+            "skill_group": "CH0280Ex01",
+            "cost": 1,
+            "redraw": true,
+            "next": "dueling",
+            "copy": {
+              "cost": 0,
+              "redraw": "original_from_deck"
+            }
+          }
+        ],
+        "dueling": [
+          {
+            "name": "thisll_hurt",
+            "skill_group": "CH0280Ex02",
+            "cost": 4,
+            "redraw": false,
+            "next": "dueling",
+            "copy": {
+              "cost": 3,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "timer": {
+        "ms": 70000,
+        "renew_on_use": false,
+        "on_expire": "base",
+        "card": "revert_in_place"
+      },
+      "may_end_early": false
+    },
+    "shun_swimsuit": {
+      "student_id": "10143",
+      "dev_name": "CH0355_01",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0355",
+          "cost": 3,
+          "skill_group": "CH0355_01Ex01"
+        },
+        "buffed": {
+          "card_id": "Skill_Portrait_CH0355_01_01",
+          "cost": 3,
+          "skill_group": "CH0355_01Ex02"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "ex",
+            "skill_group": "CH0355_01Ex01",
+            "cost": 3,
+            "redraw": true,
+            "next": "buffed",
+            "copy": {
+              "cost": 2,
+              "redraw": "original_from_deck"
+            }
+          }
+        ],
+        "buffed": [
+          {
+            "name": "buffed_ex",
+            "skill_group": "CH0355_01Ex02",
+            "cost": 3,
+            "redraw": false,
+            "next": "base",
+            "copy": {
+              "cost": 2,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "timer": {
+        "ms": 9000,
+        "renew_on_use": false,
+        "on_expire": "base",
+        "card": "shuffle_out"
+      }
+    },
+    "kisaki_swimsuit": {
+      "student_id": "10145",
+      "dev_name": "CH0356",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0356",
+          "cost": 2,
+          "skill_group": "CH0356Ex01"
+        },
+        "stretch": {
+          "card_id": "Skill_Portrait_CH0356_01",
+          "cost": 0,
+          "skill_group": "CH0356Ex03"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "ex",
+            "skill_group": "CH0356Ex01",
+            "cost": 2,
+            "redraw": false,
+            "next": "stretch",
+            "copy": {
+              "cost": 1,
+              "redraw": false
+            }
+          }
+        ],
+        "stretch": [
+          {
+            "name": "banzai_stretches",
+            "skill_group": "CH0356Ex03",
+            "cost": 0,
+            "redraw": false,
+            "next": "stretch",
+            "copy": {
+              "cost": 0,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "counter": {
+        "name": "stretches",
+        "start": 2,
+        "on_zero": "base"
+      }
+    },
+    "mika_swimsuit": {
+      "student_id": "10122",
+      "dev_name": "CH0294",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0294",
+          "cost": 4,
+          "skill_group": "CH0294SelectEx01",
+          "secondary_cost": 2
+        },
+        "stance": {
+          "card_id": "Skill_Portrait_CH0294_01",
+          "cost": 4,
+          "skill_group": "CH0294SelectEx02"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "silent_resolve",
+            "skill_group": "CH0294Ex01",
+            "cost": 2,
+            "redraw": true,
+            "next": "stance",
+            "copy": {
+              "cost": 1,
+              "redraw": "original_from_deck"
+            }
+          },
+          {
+            "name": "unforgettable_memory",
+            "skill_group": "CH0294Ex02",
+            "cost": 4,
+            "redraw": false,
+            "next": "base",
+            "copy": {
+              "cost": 3,
+              "redraw": false
+            }
+          }
+        ],
+        "stance": [
+          {
+            "name": "nights_falling_star",
+            "skill_group": "CH0294Ex02",
+            "cost": 4,
+            "redraw": true,
+            "next": "stance",
+            "cost_ladder": [
+              4,
+              4,
+              6,
+              6,
+              10
+            ],
+            "copy": {
+              "cost": 3,
+              "redraw": "original_from_deck",
+              "cost_ladder": [
+                3,
+                3,
+                5,
+                5,
+                9
+              ]
+            }
+          },
+          {
+            "name": "relax_a_little",
+            "skill_group": "CH0294Ex03",
+            "cost": 0,
+            "redraw": false,
+            "next": "base",
+            "copy": {
+              "cost": 0,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "timer": {
+        "ms": 30000,
+        "renew_on_use": false,
+        "on_expire": "base",
+        "card": "shuffle_out"
+      }
+    },
+    "rio": {
+      "student_id": "20041",
+      "dev_name": "CH0158",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0158",
+          "cost": 2,
+          "skill_group": "CH0158Ex01"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "ex",
+            "skill_group": "CH0158Ex01",
+            "cost": 2,
+            "redraw": true,
+            "next": "base",
+            "copy_of_ally": true
+          }
+        ]
+      },
+      "copy_of_ally": {
+        "uses": 1,
+        "cost_ratio": 1.0,
+        "cost_delta": -1,
+        "min_cost": 0,
+        "deduct_redraw_when_original_in_hand": false
+      }
+    },
+    "noa_pajamas": {
+      "student_id": "10109",
+      "dev_name": "CH0285",
+      "initial": "base",
+      "variants": {
+        "base": {
+          "card_id": "Skill_Portrait_CH0285",
+          "cost": 5,
+          "skill_group": "CH0285Ex01"
+        },
+        "boosted": {
+          "card_id": "Skill_Portrait_CH0285_01",
+          "cost": 3,
+          "skill_group": "CH0285Ex02"
+        }
+      },
+      "on_use": {
+        "base": [
+          {
+            "name": "ex",
+            "skill_group": "CH0285Ex01",
+            "cost": 5,
+            "redraw": false,
+            "next": "base",
+            "copy": {
+              "cost": 4,
+              "redraw": false
+            }
+          }
+        ],
+        "boosted": [
+          {
+            "name": "boosted_ex",
+            "skill_group": "CH0285Ex02",
+            "cost": 3,
+            "redraw": false,
+            "next": "base",
+            "copy": {
+              "cost": 2,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "counter": {
+        "name": "boosted_uses",
+        "start": 1,
+        "on_zero": "base"
+      },
+      "enter_on": {
+        "state": "boosted",
+        "trigger": "public_skill",
+        "card": "convert_in_place",
+        "note": "Entered by her auto (Public) skill after a few of its uses, not by an EX use; ExSkillCardRedrawInHand converts a card already in hand."
+      }
+    },
+    "kokoro": {
+      "student_id": "10149",
+      "dev_name": "CH0368",
+      "initial": "surface",
+      "variants": {
+        "surface": {
+          "card_id": "Skill_Portrait_CH0368",
+          "cost": 2,
+          "skill_group": "CH0368Ex01"
+        },
+        "dived": {
+          "card_id": "Skill_Portrait_CH0368",
+          "cost": 2,
+          "skill_group": "CH0368Ex02"
+        }
+      },
+      "on_use": {
+        "surface": [
+          {
+            "name": "dive_start",
+            "skill_group": "CH0368Ex01",
+            "cost": 2,
+            "redraw": false,
+            "next": "dived",
+            "copy": {
+              "cost": 1,
+              "redraw": false
+            }
+          }
+        ],
+        "dived": [
+          {
+            "name": "back_to_surface",
+            "skill_group": "CH0368Ex02",
+            "cost": 2,
+            "redraw": false,
+            "next": "surface",
+            "copy": {
+              "cost": 1,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "note": "Both states use the same portrait (no TextureSkillCardForFormConversion) and cost; only the state machine can tell them apart."
+    },
+    "ibuki_swimsuit": {
+      "student_id": "20060",
+      "dev_name": "CH0347",
+      "initial": "start",
+      "variants": {
+        "start": {
+          "card_id": "Skill_Portrait_CH0347",
+          "cost": 0,
+          "skill_group": "CH0347Ex01"
+        },
+        "shells": {
+          "card_id": "Skill_Portrait_CH0347_01",
+          "cost": 3,
+          "skill_group": "CH0347Ex02"
+        },
+        "bloom": {
+          "card_id": "Skill_Portrait_CH0347_02",
+          "cost": 3,
+          "skill_group": "CH0347Ex03"
+        }
+      },
+      "on_use": {
+        "start": [
+          {
+            "name": "first_ex",
+            "skill_group": "CH0347Ex01",
+            "cost": 0,
+            "redraw": true,
+            "next": "shells",
+            "copy": {
+              "cost": 0,
+              "redraw": "original_from_deck"
+            }
+          }
+        ],
+        "shells": [
+          {
+            "name": "ex",
+            "skill_group": "CH0347Ex02",
+            "cost": 3,
+            "redraw": false,
+            "next": "shells",
+            "copy": {
+              "cost": 2,
+              "redraw": false
+            }
+          }
+        ],
+        "bloom": [
+          {
+            "name": "ex",
+            "skill_group": "CH0347Ex03",
+            "cost": 3,
+            "redraw": false,
+            "next": "bloom",
+            "copy": {
+              "cost": 2,
+              "redraw": false
+            }
+          }
+        ]
+      },
+      "enter_on": {
+        "state": "bloom",
+        "trigger": "personal resource reaches 12",
+        "card": "convert_in_place"
+      }
+    }
+  }
+}

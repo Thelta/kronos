@@ -145,11 +145,17 @@ def test_cost_before_is_sample_before_deduction_even_when_selection_started_earl
     assert (use.video_time_ms, use.cost_before, use.cost_after, use.inferred_use_cost) == (600, 5.4, 1.4, 4)
 
 
-def test_form_change_is_not_vetoed():
+def test_form_change_is_not_vetoed_for_cards_outside_stateful_families():
     rows = rows_for(["Skill_Portrait_CH0187Mod"] * 3 + ["Skill_Portrait_CH0187"] * 3, (2,))
     for row in rows:
         row.raid.skills[0].character_id = "10062"
-    assert len(infer(rows).uses) == 1
+    assert len(infer(rows, stateful_families=()).uses) == 1
+
+
+def test_mod_turning_into_base_in_hand_is_not_a_use():
+    # Toki's Mod ends while her card waits in the hand; the game never redraws a Mod card.
+    rows = rows_for(["Skill_Portrait_CH0187Mod"] * 3 + ["Skill_Portrait_CH0187"] * 3, (2,))
+    assert not infer(rows).uses
 
 
 def test_character_metadata_change_is_not_card_change():
@@ -210,39 +216,26 @@ def reliable_badge_rows():
     return rows, points
 
 
-def test_reliable_badge_drop_is_independent_of_gauge_source_barrier():
+def test_badge_drop_after_source_barrier_is_found_as_cost_drop():
+    """Updated for v7 (badge-gauge costs).
+
+    Before v7 a separate helper added a "reliable_badge" spend at the gauge-to-badge
+    switch, because the source barrier made the badge reading unusable (and its
+    sibling test checked the helper's extra safeguards, now removed with it). The
+    badge is now combined with the last gauge value (3.1 -> 0 + .1) in the normal
+    cost path, so the spend is an ordinary "resolved" deduction with fractional costs.
+    """
     rows, points = reliable_badge_rows()
     result = inference._infer_team_detailed(rows, 1, 1, inference.SkillCardUseInferenceConfig(), points)
     assert [(use.skill_card_id, use.video_time_ms) for use in result.uses] == [("A", 400)]
     use = result.uses[0]
-    assert (use.cost_before, use.cost_after, use.inferred_use_cost) == (3, 0, 3)
+    assert (use.cost_before, use.cost_after) == pytest.approx((3.1, .1))
+    assert use.inferred_use_cost == pytest.approx(3.0)
     assert not use.raised_evidence
     deduction = result.diagnostics[0]["deductions"][0]
-    assert deduction["source"] == "reliable_badge"
+    assert deduction["source"] == "resolved"
     assert deduction["reason"] == "unique_disappearance_match"
     assert decisions(result)[0]["disappearance_evidence"]
-
-
-@pytest.mark.parametrize("problem", ["unreliable_classifier", "unresolved", "other_barrier", "single_spike", "different_gauge_integer", "time_gap"])
-def test_badge_evidence_cannot_bypass_other_uncertainties(problem):
-    from dataclasses import replace
-    rows, points = reliable_badge_rows()
-    if problem == "unreliable_classifier":
-        rows[2].scene_diagnostics["fields"][0]["classifier"]["accepted"] = False
-    elif problem == "unresolved":
-        points[2] = replace(points[2], value=None, source="unresolved", reason="gauge_missing")
-    elif problem == "other_barrier":
-        points[2] = replace(points[2], reason=points[2].reason + ";unexplained_jump")
-    elif problem == "single_spike":
-        rows[3].raid.cost = 3
-    elif problem == "different_gauge_integer":
-        points[1] = replace(points[1], value=4.1)
-    elif problem == "time_gap":
-        for i in range(2, len(rows)):
-            rows[i] = replace(rows[i], video_time_ms=rows[i].video_time_ms + 1000)
-            points[i] = replace(points[i], video_time_ms=rows[i].video_time_ms)
-    result = inference._infer_team_detailed(rows, 1, 1, inference.SkillCardUseInferenceConfig(), points)
-    assert not any(d["source"] == "reliable_badge" for d in result.diagnostics[0]["deductions"])
 
 
 def test_overlapping_lowering_card_does_not_hide_newly_raised_slot():

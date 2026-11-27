@@ -85,6 +85,10 @@ class DetectionRow:
     rejection_reason: str | None
     raised_flag: bool
     raised_offset_ratio: float | None
+    native_state: str
+    state_probabilities: tuple[float, ...]
+    copy_probability: float
+    copy_flag: bool
 
 
 class SkillEmbeddingDatabase:
@@ -102,6 +106,12 @@ class SkillEmbeddingDatabase:
                 "SELECT schema_version FROM run_metadata"
             ).fetchone()[0]
         )
+
+        self._is_analysis = bool(self._connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='analysis_run'").fetchone()[0])
+        expected = 12 if self._is_analysis else 4
+        if self._schema_version != expected:
+            self._connection.close()
+            raise ValueError(f"Unsupported skill database schema {self._schema_version}; expected {expected}. Regenerate analysis using the native-state skill model.")
 
     def metadata(self) -> RunMetadata:
         if self._schema_version >= 3:
@@ -174,7 +184,7 @@ class SkillEmbeddingDatabase:
         return parsed if isinstance(parsed, dict) else None
 
     def frames(self) -> list[FrameInfo]:
-        if self._schema_version >= 4:
+        if self._is_analysis:
             rows = self._connection.execute(
                 """
                 SELECT frames.frame_index, frames.video_time_ms,
@@ -217,27 +227,27 @@ class SkillEmbeddingDatabase:
                 video_time_ms=int(row[1]),
                 detection_count=int(row[2]),
                 scene=(
-                    str(row[3]) if self._schema_version >= 4 and row[3] is not None else None
+                    str(row[3]) if self._is_analysis and row[3] is not None else None
                 ),
                 frame_brightness=(
-                    float(row[4 if self._schema_version >= 4 else 3])
+                    float(row[4 if self._is_analysis else 3])
                     if self._schema_version >= 3
-                    and row[4 if self._schema_version >= 4 else 3] is not None
+                    and row[4 if self._is_analysis else 3] is not None
                     else None
                 ),
                 brightness_state=(
-                    str(row[5 if self._schema_version >= 4 else 4])
+                    str(row[5 if self._is_analysis else 4])
                     if self._schema_version >= 3
-                    and row[5 if self._schema_version >= 4 else 4] is not None
+                    and row[5 if self._is_analysis else 4] is not None
                     else None
                 ),
                 brightness_darkened_triggered=(
-                    bool(row[6 if self._schema_version >= 4 else 5])
+                    bool(row[6 if self._is_analysis else 5])
                     if self._schema_version >= 3
                     else False
                 ),
                 brightness_recovery_triggered=(
-                    bool(row[7 if self._schema_version >= 4 else 6])
+                    bool(row[7 if self._is_analysis else 6])
                     if self._schema_version >= 3
                     else False
                 ),
@@ -262,7 +272,8 @@ class SkillEmbeddingDatabase:
                    roi_left, roi_top, roi_right, roi_bottom,
                    yolo_confidence, class_name, empty_probability, empty_flag,
                    skill_card_id, character_id, similarity, similarity_margin,
-                   top_matches_json{selection_columns}{raised_columns}
+                   top_matches_json{selection_columns}{raised_columns},
+                   native_state, state_probabilities, copy_probability, copy_flag
             FROM skill_detections
             WHERE frame_index = ?
             ORDER BY detection_index
@@ -290,7 +301,7 @@ class SkillEmbeddingDatabase:
 
     def events(self) -> list[FrameEvent]:
         """Return every sampled frame from a unified analysis database."""
-        if self._schema_version < 4:
+        if not self._is_analysis:
             raise ValueError("Frame events are unavailable in legacy skill databases")
         diagnostic_columns = (
             ", ocr_lines_json, scene_diagnostics_json"
@@ -347,6 +358,8 @@ def _detection_from_row(
         class_name=str(row[10]),
         empty_probability=float(row[11]),
         empty_flag=bool(row[12]),
+        native_state=str(row[23]), state_probabilities=tuple(float(v) for v in row[24]),
+        copy_probability=float(row[25]), copy_flag=bool(row[26]),
         skill_card_id=str(row[13]) if row[13] is not None else None,
         character_id=str(row[14]) if row[14] is not None else None,
         similarity=float(row[15]) if row[15] is not None else None,
@@ -644,7 +657,7 @@ class SkillViewerApp:
             raise ValueError("Analysis database has no frames to display")
         self.events_by_frame = (
             {event.frame_index: event for event in database.events()}
-            if self.metadata.schema_version >= 4
+            if database._is_analysis
             else {}
         )
         self.rejected_skill_frames = database.rejected_frame_indices()
@@ -1021,12 +1034,7 @@ class SkillViewerApp:
         tk, ttk = self._tk, self._ttk
         diagnostics = event.scene_diagnostics
         if diagnostics is None:
-            message = (
-                "OCR geometry and extraction provenance were not recorded in this "
-                "schema-v5 artifact. Re-analyze the video to produce schema v7."
-                if self.metadata.schema_version == 5
-                else "No scene-specific extraction diagnostics on this frame."
-            )
+            message = "No scene-specific extraction diagnostics on this frame."
             ttk.Label(
                 self._panel_inner,
                 text=message,
@@ -1158,8 +1166,8 @@ class SkillViewerApp:
         empty_text = (
             f"EMPTY (p={detection.empty_probability:.3f})"
             if detection.empty_flag
-            else f"filled (p_empty={detection.empty_probability:.3f})"
-        )
+            else f"{detection.native_state} (p_empty={detection.empty_probability:.3f})"
+        ) + f" | copy={detection.copy_flag} (p={detection.copy_probability:.3f})"
         margin_text = (
             f"{detection.similarity_margin:.4f}"
             if detection.similarity_margin is not None

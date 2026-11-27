@@ -74,37 +74,87 @@ def normalize_label(text: str) -> str:
 
 
 def find_ranking_point(lines: list[OCRLine], label: OCRLine | None) -> int | None:
+    """Read the ranking point beside its label, or None if the digits look partial.
+
+    OCR sometimes splits the number into touching fragments ("49," + "616,905"),
+    so fragments that continue the value are joined before it is validated.
+    """
     if label is None:
         return None
-    inline_value = parse_inline_ranking_point(label.text)
-    if inline_value is not None:
-        return inline_value
+    inline_text = parse_inline_ranking_text(label.text)
     if not label.box:
-        return None
+        return _validated_ranking_number(inline_text) if inline_text is not None else None
     _, anchor_top, anchor_right, anchor_bottom = bounds_from_box(label.box)
     anchor_center_y = (anchor_top + anchor_bottom) / 2.0
-    candidates: list[tuple[float, int]] = []
+    candidates: list[tuple[float, float, OCRLine]] = []
     for line in lines:
-        if line is label or not line.box:
-            continue
-        value = parse_ranking_value(line.text)
-        if value is None:
+        if line is label or not line.box or parse_ranking_value(line.text) is None:
             continue
         left, top, _, bottom = bounds_from_box(line.box)
         center_y = (top + bottom) / 2.0
         x_gap = left - anchor_right
         if x_gap < -30 or abs(center_y - anchor_center_y) > 80:
             continue
-        candidates.append((abs(center_y - anchor_center_y) + x_gap, value))
-    if not candidates:
+        candidates.append((abs(center_y - anchor_center_y) + x_gap, left, line))
+    if inline_text is not None:
+        # The value starts inside the label line; only fragments after it can continue it.
+        anchor, prefix = label, inline_text
+    elif candidates:
+        anchor, prefix = min(candidates, key=lambda item: item[0])[2], ""
+    else:
         return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1]
+    chain = [anchor] + [line for _, _, line in candidates
+                        if line is not anchor and _same_row(line, anchor)]
+    chain.sort(key=lambda line: bounds_from_box(line.box)[0])
+    # Keep the run of horizontally touching fragments that contains the anchor.
+    start = end = next(index for index, line in enumerate(chain) if line is anchor)
+    while start > 0 and anchor is not label and _touching(chain[start - 1], chain[start]):
+        start -= 1
+    while end + 1 < len(chain) and _touching(chain[end], chain[end + 1]):
+        end += 1
+    pieces = [prefix if line is label else line.text.strip() for line in chain[start:end + 1]]
+    return _validated_ranking_number("".join(pieces))
+
+
+def _same_row(line: OCRLine, anchor: OCRLine) -> bool:
+    _, top, _, bottom = bounds_from_box(line.box)
+    _, anchor_top, _, anchor_bottom = bounds_from_box(anchor.box)
+    return abs((top + bottom) - (anchor_top + anchor_bottom)) / 2.0 <= (anchor_bottom - anchor_top) / 2.0
+
+
+def _touching(left_line: OCRLine, right_line: OCRLine) -> bool:
+    gap = bounds_from_box(right_line.box)[0] - bounds_from_box(left_line.box)[2]
+    return abs(gap) <= _RANKING_FRAGMENT_MAX_GAP_PX
+
+
+_RANKING_FRAGMENT_MAX_GAP_PX = 30
+# OCR renders the comma as "," "." or occasionally "-" ("52.048-104").
+_RANKING_SEPARATORS = "[,.\\-]"
+_RANKING_NUMBER_PATTERN = re.compile(rf"\d+(?:{_RANKING_SEPARATORS}\d+)*")
+
+
+def _validated_ranking_number(text: str) -> int | None:
+    """Digits with thousands separators, of which OCR may drop some ("52.048104").
+
+    Every group after a separator must hold a multiple of three digits, so
+    truncated fade-in/out reads such as "39.9" or "49," are rejected.
+    """
+    compact = re.sub(r"\s+", "", text)
+    if not _RANKING_NUMBER_PATTERN.fullmatch(compact):
+        return None
+    if any(len(group) % 3 for group in re.split(_RANKING_SEPARATORS, compact)[1:]):
+        return None
+    return normalize_number(compact)
+
+
+def parse_inline_ranking_text(text: str) -> str | None:
+    match = _INLINE_RANKING_POINT_PATTERN.search(text)
+    return match.group(1).strip() if match is not None else None
 
 
 def parse_inline_ranking_point(text: str) -> int | None:
-    match = _INLINE_RANKING_POINT_PATTERN.search(text)
-    return normalize_number(match.group(1)) if match is not None else None
+    value = parse_inline_ranking_text(text)
+    return _validated_ranking_number(value) if value is not None else None
 
 
 def parse_ranking_value(text: str) -> int | None:

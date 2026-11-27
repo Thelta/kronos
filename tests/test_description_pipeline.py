@@ -14,11 +14,13 @@ from kronos_analyzer.description_parser.pipeline import (
     ParsedFieldDraft,
     ParsedMemberDraft,
     SourceLine,
+    TeamDraft,
     _build_line_classifier_prompt,
     _build_member_repair_prompt,
     _closest_student_name_candidates,
     _member_values_from_fields,
     group_classified_lines,
+    parse_member_group_legacy,
     parse_team_compositions,
 )
 
@@ -49,25 +51,83 @@ def test_group_classified_lines_handles_multiline_members() -> None:
     assert [group.line_ids for group in teams[0].member_groups] == [("L0002", "L0003"), ("L0004",)]
 
 
+def test_group_classified_lines_ignores_chapter_headers_mislabeled_as_team_begin() -> None:
+    # Shape of S87 1PmFE0zrB_A: a chapter list labeled team_begin, real roster
+    # headers labeled irrelevant, member rows carrying the correct team hints.
+    texts = {
+        1: "0:00 1凸目",
+        2: "2:24 2凸目",
+        4: "1凸目 5000万～6000万",
+        5: "アリス（臨戦） Lv90 MMMM",
+        6: "ケイ Lv90 MMMM",
+        8: "2凸目 1億4000万～5000万",
+        9: "シロコ＊テラー Lv90 MMMM",
+        10: "リツ Lv90 MMMM",
+    }
+    lines = [SourceLine(f"L{n:04d}", text, text, n) for n, text in texts.items()]
+    labels = {
+        1: ("team_begin", 1),
+        2: ("team_begin", 2),
+        4: ("irrelevant", None),
+        5: ("member_start", 1),
+        6: ("member_start", 1),
+        8: ("irrelevant", None),
+        9: ("member_start", 2),
+        10: ("member_start", 2),
+    }
+    classification = LineClassificationResponse(
+        status="present",
+        lines=[
+            LineClassification(line_id=f"L{n:04d}", label=label, team_hint=hint)
+            for n, (label, hint) in labels.items()
+        ],
+    )
+
+    teams = group_classified_lines(lines, classification)
+
+    assert [(team.team_index, team.header_line_id) for team in teams] == [(1, None), (2, None)]
+    assert [group.line_ids for group in teams[0].member_groups] == [("L0005",), ("L0006",)]
+    assert [group.line_ids for group in teams[1].member_groups] == [("L0009",), ("L0010",)]
+
+
+def test_group_classified_lines_keeps_contiguous_rows_despite_hint_noise() -> None:
+    texts = {1: "2凸目 3:45", 2: "ミカ Lv90 MMMM", 3: "ケイ Lv90 MMMM", 4: "リツ Lv90 MMMM"}
+    lines = [SourceLine(f"L{n:04d}", text, text, n) for n, text in texts.items()]
+    classification = LineClassificationResponse(
+        status="present",
+        lines=[
+            LineClassification(line_id="L0001", label="team_begin", team_hint=2),
+            LineClassification(line_id="L0002", label="member_start", team_hint=1),
+            LineClassification(line_id="L0003", label="member_start", team_hint=2),
+            LineClassification(line_id="L0004", label="member_start", team_hint=3),
+        ],
+    )
+
+    teams = group_classified_lines(lines, classification)
+
+    assert len(teams) == 1
+    assert teams[0].team_index == 2
+    assert teams[0].header_line_id == "L0001"
+    assert len(teams[0].member_groups) == 3
+
+
 def test_classifier_prompt_explains_weak_member_rows() -> None:
     lines = [SourceLine("L0001", "セイア 固有2 MMMM 治癒25", "セイア 固有2 MMMM 治癒25", 1)]
     classification_prompt = _build_line_classifier_prompt(lines)
 
     assert "Known student aliases" not in classification_prompt
-    assert "plausible student-name span and has any build token is member_start" in classification_prompt
-    assert "Be cautious before the first actual roster header (team_begin)" in classification_prompt
-    assert "require stronger evidence for member_start" in classification_prompt
-    assert "Rotation/timeline/action-order lines are irrelevant" in classification_prompt
+    assert "A name plus any one build token is member_start" in classification_prompt
+    assert "Before the first team_begin, require stronger evidence for member_start" in classification_prompt
+    assert "Rotation/timeline lines are irrelevant unless they carry build tokens" in classification_prompt
     assert "team_hint is the 1-based team index" in classification_prompt
-    assert "member_continuation is valid only after member_start" in classification_prompt
-    assert "surface form is not fixed" in classification_prompt
-    assert '"ミカは固有3で十分" (commentary sentence)' in classification_prompt
-    assert "Assist/borrowed characters may appear as roster member rows with little or no build stats" in classification_prompt
+    assert "team_begin requires member rows after it" in classification_prompt
+    assert "chapter/section references: irrelevant" in classification_prompt
+    assert "Owned-student lists (育成状況, 所持, 編成候補) are not teams" in classification_prompt
+    assert "Assist/borrowed students" in classification_prompt
     assert "Top-level keys must be exactly: status, lines, warnings" in classification_prompt
-    assert '"lines"' in classification_prompt
+    assert "Every unlisted line is irrelevant" in classification_prompt
     assert '"label": "team_begin"' in classification_prompt
-    assert 'field name "label"' in classification_prompt
-    assert "classification object" not in classification_prompt
+    assert '"confidence"' not in classification_prompt
     assert "classify" not in classification_prompt.lower()
 
 
@@ -103,15 +163,18 @@ def test_member_repair_prompt_includes_fuzzy_name_candidates_for_unknown() -> No
     assert "Closest student-name candidates" in prompt
     assert "Hare (Camp)" in prompt
     assert "チアレ" in prompt
-    assert "raw_text must be the exact source name span" in prompt
-    assert "canonical student_name from the candidate list" in prompt
+    assert "raw_text must be copied exactly from the source text" in prompt
+    assert "canonical name from the candidate list" in prompt
+    assert 'Legacy parser issues: ["legacy_no_parse"]' in prompt
+    assert "完凸 means the student is fully upgraded" in prompt
+    assert "source_text must exactly equal" not in prompt
     assert 'value_source="interpreted"' in prompt
-    assert "Never translate Japanese source text" in prompt
+    assert "Never translate it" in prompt
     assert "\tTeam context:" not in prompt
-    assert '"member"' not in prompt.split("Legacy parse that needs repair:", 1)[1].split("Lines:", 1)[0]
+    assert "Legacy parse that needs repair" not in prompt
     assert '"score"' not in prompt
     assert '"best_match": true' in prompt
-    assert prompt.rfind("Return JSON in exactly this shape") > prompt.rfind("Lines:")
+    assert prompt.rfind("Return JSON in exactly this shape") > prompt.rfind("Source text:")
 
 
 def test_repair_name_candidates_are_trimmed_for_prompt() -> None:
@@ -593,7 +656,7 @@ def test_member_repair_accepts_loose_draft_response(monkeypatch) -> None:
 
     assert result.teams[0].members[0].student == "Hare (Camp)"
     repair = trace["team_parse_calls"][0]["repairs"][0]
-    assert repair["parsed"]["notes"] == ["repair_returned_loose_draft_object"]
+    assert repair["parsed"]["notes"] == []
     assert repair["parsed"]["fields"][1]["raw_text"] == "5"
     assert repair["parsed"]["fields"][1]["value"] == "5"
     assert repair["parsed"]["fields"][0]["note"] == "Variant of Hare (Camp)"
@@ -685,6 +748,54 @@ def test_model_exact_value_uses_raw_text_when_value_is_not_source_grounded() -> 
     assert values["bonus_stats"] == ["攻撃25"]
 
 
+def test_model_exact_build_value_keeps_reformatting_with_same_digits() -> None:
+    def draft(*fields: ParsedFieldDraft) -> ParsedMemberDraft:
+        return ParsedMemberDraft(
+            slot_index=1,
+            source_line_ids=["L0001"],
+            source_text="ミカ 固有3 ＭＭＭＭ T8T10T8",
+            fields=[ParsedFieldDraft(field_class="student_name", raw_text="ミカ", value="ミカ"), *fields],
+        )
+
+    values = _member_values_from_fields(
+        draft(
+            ParsedFieldDraft(field_class="equipment_levels", raw_text="T8T10T8", value="8/10/8"),
+            ParsedFieldDraft(field_class="skill_levels", raw_text="ＭＭＭＭ", value="MMMM"),
+        )
+    )
+    assert values["equipment_levels"] == [8, 10, 8]
+    assert values["skill_levels"] == "MMMM"
+
+    # Changed numbers are still distrusted.
+    values = _member_values_from_fields(
+        draft(ParsedFieldDraft(field_class="equipment_levels", raw_text="T8T10T8", value="10/10/10"))
+    )
+    assert values["equipment_levels"] == [8]
+
+
+def test_legacy_parse_reads_fullwidth_build_tokens() -> None:
+    text = "クルミ　☆４ Lv90 ＭＭＭＭ T10/10/8"
+    lines = [SourceLine("L0001", text, text, 1)]
+    group = MemberGroup(line_ids=("L0001",))
+    team = TeamDraft(team_index=1, header="1凸目", header_line_id=None, member_groups=(group,), line_ids=("L0001",))
+
+    member, _, _ = parse_member_group_legacy(
+        group,
+        team=team,
+        fallback_slot=1,
+        line_by_id={"L0001": lines[0]},
+        student_alias_index={"クルミ": "Kurumi"},
+        student_roles_by_name=None,
+        student_ids_by_name=None,
+    )
+
+    assert member is not None
+    assert member.student == "Kurumi"
+    assert member.star == 4
+    assert member.skill_levels == "MMMM"
+    assert member.raw_line == text
+
+
 def test_pipeline_logs_and_writes_request_debug(monkeypatch, tmp_path, capsys) -> None:
     responses = [
         {
@@ -711,7 +822,7 @@ def test_pipeline_logs_and_writes_request_debug(monkeypatch, tmp_path, capsys) -
     response_files = list(tmp_path.glob("*/response.json"))
     assert len(prompt_files) == 1
     assert len(response_files) == 1
-    assert "Assign one label to each line" in prompt_files[0].read_text(encoding="utf-8")
+    assert "Label the team-roster lines" in prompt_files[0].read_text(encoding="utf-8")
     assert list(tmp_path.glob("*/response.full.json"))
     assert not list(tmp_path.glob("*/thinking.txt"))
 
