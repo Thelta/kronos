@@ -91,6 +91,27 @@ class CostBarRecognitionTests(unittest.TestCase):
         self.assertEqual(result.sign_source, "bar_orange")
         self.assertAlmostEqual(result.value, -2.3, delta=0.2)
 
+    def test_debt_with_hidden_empty_segments_over_blue_stage(self) -> None:
+        # In debt the game draws only the orange segments; a bright blue stage
+        # shows where the empty segments would be.  Geometry is cached from an
+        # earlier normal bar, as in the tracker.
+        from kronos_analyzer.cost_bar_recognition import geometry_from_detection, read_cost_bar_geometry
+
+        padding, capacity, pitch, height = (30, 14, 24, 16), 11.0, 40, 28
+        acquired = detect_cost_bar(_render_crop(padding=padding, capacity=capacity, cost=3.0, pitch=pitch))
+        self.assertTrue(acquired.accepted, acquired.diagnostics())
+        geometry = geometry_from_detection(acquired)
+        for debt in (-5.0, -3.4):
+            with self.subTest(debt=debt):
+                crop = _render_crop(padding=padding, capacity=capacity, cost=debt, pitch=pitch)
+                left, top = padding[0], padding[1]
+                front = int(round(left + abs(debt) * pitch))
+                crop[top:top + height, front:left + int(capacity * pitch)] = (235, 175, 60)  # blue floor (BGR)
+                result = read_cost_bar_geometry(crop, geometry)
+                self.assertTrue(result.accepted, result.diagnostics())
+                self.assertEqual(result.color_state, "negative")
+                self.assertAlmostEqual(result.raw_value, debt, delta=0.25)
+
     def test_cost_badge_and_uneven_left_padding_do_not_move_bar(self) -> None:
         result = detect_cost_bar(
             _render_crop(

@@ -165,10 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="TorchCodec decode device; auto selects CUDA when available.",
     )
-    video_parser.add_argument("--battle-cost-known-threshold", type=float, default=0.70,
-                              help="Provisional known-color magnitude confidence threshold.")
     video_parser.add_argument("--battle-cost-unknown-threshold", type=float, default=0.70,
-                              help="Provisional unknown-color class confidence threshold.")
+                              help="Provisional confidence threshold for the model's signed cost class.")
     video_parser.add_argument("--battle-cost-min-value", type=int, default=-5)
     video_parser.add_argument("--battle-cost-max-value", type=int, default=11)
     video_parser.set_defaults(handler=handle_analyze_video)
@@ -346,7 +344,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write Perfetto/Chrome pipeline trace and bottleneck summary sidecars.",
     )
-    batch_parser.add_argument("--battle-cost-known-threshold", type=float, default=0.70)
     batch_parser.add_argument("--battle-cost-unknown-threshold", type=float, default=0.70)
     batch_parser.add_argument("--battle-cost-min-value", type=int, default=-5)
     batch_parser.add_argument("--battle-cost-max-value", type=int, default=11)
@@ -719,7 +716,6 @@ def handle_analyze_video(args: argparse.Namespace) -> int:
             policy=BattleCostAcceptancePolicy(
                 min_value=args.battle_cost_min_value,
                 max_value=args.battle_cost_max_value,
-                known_color_magnitude_threshold=args.battle_cost_known_threshold,
                 unknown_color_value_threshold=args.battle_cost_unknown_threshold,
             ),
         )
@@ -1042,7 +1038,6 @@ def _create_video_analysis_runtime(args: argparse.Namespace, *, engine: Any = No
             policy=BattleCostAcceptancePolicy(
                 min_value=args.battle_cost_min_value,
                 max_value=args.battle_cost_max_value,
-                known_color_magnitude_threshold=args.battle_cost_known_threshold,
                 unknown_color_value_threshold=args.battle_cost_unknown_threshold,
             ),
         )

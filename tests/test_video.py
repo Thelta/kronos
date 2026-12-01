@@ -880,7 +880,6 @@ class VideoPipelineTests(unittest.TestCase):
                 battle_cost_provider="cpu",
                 battle_cost_device_id=0,
                 mobile_ocr_batch_size=8,
-                battle_cost_known_threshold=0.95,
                 battle_cost_unknown_threshold=0.95,
                 battle_cost_min_value=-5,
                 battle_cost_max_value=11,

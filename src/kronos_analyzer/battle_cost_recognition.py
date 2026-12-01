@@ -1,4 +1,10 @@
-"""Direct 45-class battle-cost ONNX inference and color-aware decoding."""
+"""Direct 45-class battle-cost ONNX inference and signed decoding.
+
+The model's own signed class is the decision.  Badge color evidence is kept
+only as a diagnostic: it is wrong whenever the badge body is not orange/blue
+(the red debt badge on a blue floor, full-screen pink flashes), whereas the
+model reads those correctly.
+"""
 
 from __future__ import annotations
 
@@ -20,17 +26,17 @@ CostColorState = Literal["negative", "nonnegative", "unknown"]
 class BattleCostAcceptancePolicy:
     min_value: int = -5
     max_value: int = 11
-    # Provisional real-video gates.  They are deliberately surfaced by the
-    # analyzer CLI because softmax confidence is not an OOD detector.
-    known_color_magnitude_threshold: float | None = 0.70
+    # Provisional real-video gate on the signed class confidence.  It is
+    # deliberately surfaced by the analyzer CLI because softmax confidence is
+    # not an OOD detector.
     unknown_color_value_threshold: float | None = 0.70
 
     def __post_init__(self) -> None:
         if self.min_value > self.max_value:
             raise ValueError("battle-cost minimum must not exceed maximum")
-        for value in (self.known_color_magnitude_threshold, self.unknown_color_value_threshold):
-            if value is not None and not 0.0 <= value <= 1.0:
-                raise ValueError("battle-cost acceptance thresholds must be between 0 and 1")
+        value = self.unknown_color_value_threshold
+        if value is not None and not 0.0 <= value <= 1.0:
+            raise ValueError("battle-cost acceptance thresholds must be between 0 and 1")
 
 
 @dataclass(frozen=True)
@@ -46,7 +52,8 @@ class CostDecision:
     final_value: int | None
     accepted: bool
     issue: str | None
-    color_changed_sign: bool
+    # Diagnostic only: decisive badge color evidence contradicts the model's sign.
+    color_disagrees: bool
 
     def diagnostics(self) -> dict[str, Any]:
         return asdict(self)
@@ -114,31 +121,26 @@ def decode_battle_cost_probabilities(
     ordered = np.sort(magnitudes)
     magnitude_confidence = float(magnitudes[magnitude])
     entropy = float(-(magnitudes[magnitudes > 0] * np.log(magnitudes[magnitudes > 0])).sum())
-    final_value: int | None
-    confidence: float
-    if color_state == "negative":
-        final_value = None if magnitude == 0 else -magnitude
-        confidence = magnitude_confidence
-        issue = "orange_zero_invalid" if magnitude == 0 else None
-    elif color_state == "nonnegative":
-        final_value, confidence, issue = magnitude, magnitude_confidence, None
-    else:
-        final_value, confidence, issue = raw_value, raw_confidence, None
-    threshold = policy.known_color_magnitude_threshold if color_state != "unknown" else policy.unknown_color_value_threshold
-    if issue is None and threshold is None:
+    final_value: int | None = raw_value
+    issue: str | None = None
+    threshold = policy.unknown_color_value_threshold
+    if threshold is None:
         issue = "acceptance_threshold_unconfigured"
-    elif issue is None and confidence < threshold:
+    elif raw_confidence < threshold:
         issue = "low_calibrated_confidence"
-    elif issue is None and final_value is not None and not policy.min_value <= final_value <= policy.max_value:
+    elif not policy.min_value <= raw_value <= policy.max_value:
         issue = "outside_game_mode_range"
-    accepted = issue is None and final_value is not None
+    accepted = issue is None
+    color_disagrees = raw_value != 0 and (
+        (color_state == "negative" and raw_value > 0)
+        or (color_state == "nonnegative" and raw_value < 0)
+    )
     return CostDecision(
         raw_class_id=raw_class, raw_value=raw_value, raw_confidence=raw_confidence,
         magnitude=magnitude, magnitude_confidence=magnitude_confidence,
         magnitude_margin=float(ordered[-1] - ordered[-2]), magnitude_entropy=entropy,
         color_state=color_state, final_value=final_value if accepted else None,
-        accepted=accepted, issue=issue,
-        color_changed_sign=accepted and final_value is not None and raw_value != 0 and (raw_value < 0) != (final_value < 0),
+        accepted=accepted, issue=issue, color_disagrees=color_disagrees,
     )
 
 

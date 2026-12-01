@@ -309,7 +309,7 @@ class LegacyCostTracking:
                 return decode_battle_cost_probabilities(
                     probabilities,
                     color_state=color_state,
-                    policy=BattleCostAcceptancePolicy(known_color_magnitude_threshold=0.5),
+                    policy=BattleCostAcceptancePolicy(unknown_color_value_threshold=0.5),
                 )
 
         tracker = RaidTracker(cost_classifier=Classifier())
@@ -816,7 +816,6 @@ class TestClassifierOnlyCost:
             if not self.accepted:
                 probabilities[22] = 0.1
             policy = BattleCostAcceptancePolicy(
-                known_color_magnitude_threshold=0.5 if self.accepted else 0.95,
                 unknown_color_value_threshold=0.5 if self.accepted else 0.95,
             )
             return decode_battle_cost_probabilities(
@@ -1063,14 +1062,16 @@ class TestClassifierOnlyCost:
         assert engine.detect_text.call_count == 0
         assert engine.recognize_crops.call_count == 0
 
-    def test_current_box_color_is_authoritative_for_classifier_sign(self):
+    def test_classifier_sign_is_kept_when_badge_color_disagrees(self):
+        # A red debt badge on a blue floor reads as "nonnegative" color; the
+        # model's signed class is the decision and the conflict is recorded.
         classifier = self._Classifier(-5)
         tracker = RaidTracker(cost_classifier=classifier)
         result = tracker.extract(_make_dump(cost_text="2"), self._cost_image("nonnegative"), _make_engine())
-        assert result.cost == 5
+        assert result.cost == -5
         evidence = tracker.last_field_diagnostics["cost"]
         assert evidence["color_evidence"]["anchor_source"] == "current"
-        assert evidence["classifier"]["color_changed_sign"] is True
+        assert evidence["classifier"]["color_disagrees"] is True
 
     def test_established_anchor_prevents_undersized_current_crop(self):
         classifier = self._Classifier(2)

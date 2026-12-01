@@ -15,6 +15,14 @@ from typing import Any, Literal
 CostBarColorState = Literal["negative", "nonnegative", "unknown"]
 CostBarSignSource = Literal["bar_orange", "bar_blue", "luminance_nonnegative", "none"]
 
+# A debt bar is recognised from its first segment: weighted orange coverage must
+# reach this level and dominate blue by this factor.
+_LEADING_ORANGE_MIN_SUPPORT = 0.05
+_LEADING_ORANGE_DOMINANCE = 2.0
+# Orange coverage at which a column of a debt bar counts fully as fill; below
+# it, the column's brightness is progressively treated as background.
+_DEBT_ORANGE_FULL_PRESENCE = 0.10
+
 
 @dataclass(frozen=True)
 class CostBarConfig:
@@ -667,10 +675,22 @@ def _fit_fill(image: Any, geometry: _GeometryFit, config: CostBarConfig) -> _Fil
     light = contrast_weight * relative_light + (1.0 - contrast_weight) * absolute_light
     # One evidence model and one prefix fit for every crop. Navy opposes fill;
     # weak chroma reduces its influence continuously without changing methods.
-    color_fill = blue_fraction + orange_fraction
-    fill_probability = np.clip(
-        (color_fill + 0.85 * light) / (color_fill + navy_fraction + 0.85), 0.0, 1.0
-    )
+    if _orange_leading_segment(blue_fraction, orange_fraction, usable, geometry.pitch):
+        # The fill is drawn in one colour.  During cost debt the game hides the
+        # empty segments, so whatever lies behind the bar shows through (a blue
+        # stage, a pale bloom).  Brightness there is background, not fill: it
+        # only counts as fill evidence where orange is present.
+        orange_presence = np.clip(orange_fraction / _DEBT_ORANGE_FULL_PRESENCE, 0.0, 1.0)
+        fill_probability = np.clip(
+            (orange_fraction + 0.85 * light * orange_presence)
+            / (orange_fraction + blue_fraction + navy_fraction + 0.85),
+            0.0, 1.0,
+        )
+    else:
+        color_fill = blue_fraction + orange_fraction
+        fill_probability = np.clip(
+            (color_fill + 0.85 * light) / (color_fill + navy_fraction + 0.85), 0.0, 1.0
+        )
     fill_probability = cv2.GaussianBlur(
         fill_probability.reshape(1, -1), (0, 0), max(0.5, geometry.pitch * 0.025)
     )[0]
@@ -706,6 +726,18 @@ def _fit_fill(image: Any, geometry: _GeometryFit, config: CostBarConfig) -> _Fil
         color_confidence=color_confidence,
         confidence=confidence,
     )
+
+
+def _orange_leading_segment(blue_fraction: Any, orange_fraction: Any, usable: Any, pitch: float) -> bool:
+    """Whether the first segment is filled orange, i.e. the bar shows cost debt."""
+    import numpy as np
+
+    lead = np.asarray(usable, dtype=bool) & (np.arange(len(usable)) < pitch * 0.9)
+    if not lead.any():
+        return False
+    orange = float(np.mean(orange_fraction[lead]))
+    blue = float(np.mean(blue_fraction[lead]))
+    return orange >= _LEADING_ORANGE_MIN_SUPPORT and orange >= _LEADING_ORANGE_DOMINANCE * blue
 
 
 def _refine_front_from_luminance(

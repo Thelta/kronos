@@ -45,16 +45,25 @@ class BattleCostRecognitionTests(unittest.TestCase):
         label = SimpleNamespace(left=2, top=2, right=20, bottom=12)
         self.assertIsNone(resolve_cost_badge_roi(image, label, CostBadgeROIConfig()))
 
-    def test_known_color_uses_magnitude_mass_without_renormalizing(self) -> None:
-        probabilities = np.zeros(45); probabilities[21], probabilities[23], probabilities[22] = 0.35, 0.40, 0.25
-        decision = decode_battle_cost_probabilities(probabilities, color_state="negative", policy=BattleCostAcceptancePolicy(-11, 11, 0.70, 0.9))
-        self.assertEqual(decision.final_value, -1); self.assertTrue(decision.accepted)
-        self.assertAlmostEqual(decision.magnitude_confidence, 0.75); self.assertTrue(decision.color_changed_sign)
+    def test_model_sign_wins_over_contradicting_color(self) -> None:
+        probabilities = np.zeros(45); probabilities[17] = 0.98; probabilities[27] = 0.02  # -5 vs +5
+        decision = decode_battle_cost_probabilities(probabilities, color_state="nonnegative", policy=BattleCostAcceptancePolicy())
+        self.assertTrue(decision.accepted); self.assertEqual(decision.final_value, -5)
+        self.assertTrue(decision.color_disagrees)
 
-    def test_orange_zero_is_rejected(self) -> None:
+    def test_split_sign_is_rejected_instead_of_guessed(self) -> None:
+        # Magnitude 1 is certain but the sign is not; color must not break the tie.
+        probabilities = np.zeros(45); probabilities[21], probabilities[23], probabilities[22] = 0.35, 0.40, 0.25
+        decision = decode_battle_cost_probabilities(probabilities, color_state="negative", policy=BattleCostAcceptancePolicy(-11, 11, 0.70))
+        self.assertAlmostEqual(decision.magnitude_confidence, 0.75)
+        self.assertFalse(decision.accepted); self.assertEqual(decision.issue, "low_calibrated_confidence")
+        self.assertIsNone(decision.final_value)
+
+    def test_zero_is_accepted_whatever_the_color(self) -> None:
         probabilities = np.zeros(45); probabilities[22] = 1.0
-        decision = decode_battle_cost_probabilities(probabilities, color_state="negative", policy=BattleCostAcceptancePolicy(known_color_magnitude_threshold=0.5))
-        self.assertFalse(decision.accepted); self.assertEqual(decision.issue, "orange_zero_invalid")
+        decision = decode_battle_cost_probabilities(probabilities, color_state="negative", policy=BattleCostAcceptancePolicy(unknown_color_value_threshold=0.5))
+        self.assertTrue(decision.accepted); self.assertEqual(decision.final_value, 0)
+        self.assertFalse(decision.color_disagrees)
 
     def test_default_game_mode_range_is_negative_five_through_eleven(self) -> None:
         probabilities = np.zeros(45); probabilities[16] = 1.0  # value -6
@@ -69,7 +78,7 @@ class BattleCostRecognitionTests(unittest.TestCase):
     def test_layer_preprocesses_bgr_to_shared_contract(self) -> None:
         session = _Session()
         binding = OrtSessionBinding(session, Path("cost.onnx"), "hash", ("CPUExecutionProvider",), None, None)
-        layer = BattleCostModelLayer(BattleCostModelConfig(Path("cost.onnx"), policy=BattleCostAcceptancePolicy(known_color_magnitude_threshold=0.5)), binding=binding)
+        layer = BattleCostModelLayer(BattleCostModelConfig(Path("cost.onnx"), policy=BattleCostAcceptancePolicy(unknown_color_value_threshold=0.5)), binding=binding)
         image = np.zeros((160, 192, 3), dtype=np.uint8); image[:, :, 2] = 255
         layer.predict(image, "nonnegative")
         self.assertEqual(session.tensor.shape, (1, 3, 160, 192))
